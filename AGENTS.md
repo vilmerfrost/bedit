@@ -33,6 +33,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Rules for changes
 
 - **0% Python.** Blood only: no other language, wrapper or test script.
+- Keep Python examples in memory or use a temporary `.pyi` fixture for the CLI. Never write a `.py` file.
+- Use `--new=--flag` for literal option text. A separate `--flag` must never be consumed as a missing value.
 - Functions stay at 450 lines or less, with the smallest `needs` that works.
 - **Only `commit.blood` writes to disk**, and only what `apply` has checked in full. MCP and the command line share `apply`.
 - **Exchange only under the folder lock.** Without it, an exchange back can take away what a third writer has just written.
@@ -50,8 +52,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                            # 0 findings, 27/27
-blood build --release -o ./bedit && ./bedit torture-check --all    # 30/30
+blood check && blood lint && blood test                            # 0 findings, 32/32
+blood build --release -o ./bedit && ./bedit torture-check --all    # 31/31
 bsynth scan --repo . --json                                        # 0 hazards
 ```
 

@@ -23,13 +23,13 @@ pub fn Lines.at(l: Lines, at: u64) -> u64 {
     std.num.max(lo, 1)
 }
 
-/// Whether the line at `at` ends in CRLF. The last line follows the one before it.
-fn crlf_at(src: [u8], at: u64) -> bool {
-    let end = line_end(src, at)
-    if end == src.len() {
-        end = std.bytes.rfind_byte(src[0..std.num.min(at, src.len())], '\n') ?? return false
-    }
-    end > 0 && src[end - 1] == '\r'
+/// A last line without a terminator follows the preceding line. Reuse the
+/// offsets already computed for the file, even for many hits in one line.
+fn crlf_at(src: [u8], lines: Lines, line: u64) -> bool {
+    let end = lines.end(line)
+    if end == 0 { return false }
+    if src[end - 1] != '\n' { end = lines.begin(line) }
+    end >= 2 && src[end - 2] == '\r'
 }
 
 /// `text` with every line end written as CRLF.

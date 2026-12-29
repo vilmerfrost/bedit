@@ -206,7 +206,7 @@ fn rust_at(c: Code, i: u64, mut out: Vec<Symbol>) {
     let kind = spell(c, i)
     if kind == "union" && kind_at(c, at + 1) != '{' && kind_at(c, at + 1) != '<' { return }
     if kind == "const" || kind == "static" || kind == "type" {
-        if (kind == "const" && kind_at(c, i - 1) == '*') || (kind_at(c, at + 1) != ':' && kind_at(c, at + 1) != '=' && kind_at(c, at + 1) != '<') { return }
+        if (kind == "const" && i > 0 && kind_at(c, i - 1) == '*') || (kind_at(c, at + 1) != ':' && kind_at(c, at + 1) != '=' && kind_at(c, at + 1) != '<') { return }
         out.push(symbol(c, kind, spell(c, at), start_of(c, i), statement_from(c, at + 1, false), true))
         return
     }
@@ -296,6 +296,8 @@ fn script_body(c: Code, open: u64) -> u64 {
         j += 1
         while j < c.toks.len() {
             let k = c.toks[j].kind
+            // Commas inside a generic return type do not end a method.
+            if k == '<' { j = std.num.max(past_angles(c, j), j + 1); continue }
             if k == '{' {
                 let p = kind_at(c, j - 1)
                 if !(p == ':' || p == '|' || p == '&' || p == ',' || p == '<' || is_arrow(c, j - 1) || says_any(c, j - 1, "keyof extends infer readonly")) { break }

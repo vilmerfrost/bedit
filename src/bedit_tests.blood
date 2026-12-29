@@ -158,7 +158,7 @@ test "a batch is read strictly" {
 fn parsed(args: Vec<str>) -> str { try { let a = parse(args)?; check_shape(a)?; "ok" } catch { r => r.message.clone() } }
 
 test "flags" {
-    assert parsed(["replace", "f", "--old=a=b", "--new", "--old"]) == "ok"
+    assert parsed(["replace", "f", "--old=a=b", "--new=--old"]) == "ok"
     assert parsed(["replace", "f", "--nwe", "x"]).contains("unknown flag --nwe")
     assert parsed(["lines", "f", "--old", "x"]).contains("unknown flag --old")
     assert parsed(["replace", "f", "--all=yes"]).contains("takes no value")
@@ -166,6 +166,23 @@ test "flags" {
     assert parsed(["mcp", "--root", "a", "--root", "b"]) == "ok"
     assert parsed(["batch", "a", "--root", "a", "--root", "b"]).contains("twice")
     assert parsed(["batch"]).contains("needs one SPEC.json")
+}
+
+test "a missing flag value cannot swallow the next option" {
+    assert parsed(["replace", "f", "--old", "x", "--new", "--dry-run"]).contains("--new needs a value")
+    assert parsed(["lines", "f", "--start", "--delete"]).contains("--start needs a value")
+    assert parsed(["batch", "-", "--root", "--json"]).contains("--root needs a value")
+    assert parsed(["mcp", "--root", "-h"]).contains("--root needs a value")
+    assert parsed(["mcp", "--root="]).contains("--root")
+}
+
+test "line breaks follow the target even when the input uses CRLF" {
+    assert at("a\nb\n", .Lines, 1, 1, "é\r\n字") == "é\n字\nb\n"
+    assert at("a\r\nb", .After, 0, 2, "é\n字") == "a\r\nb\r\né\r\n字"
+    assert at("", .After, 0, 0, "字") == "字\n"
+    let e = Edit { file: "a", op: .Replace, old: "é", text: "a\r\nb", all: true }
+    assert planned("é\né\r\né", "a", e) == "a\nb\na\r\nb\r\na\r\nb"
+    assert planned("ééé", "a", Edit { text: "字", ..e }) == "字字字"
 }
 
 test "file types" {
@@ -231,6 +248,16 @@ test "MCP answers" {
         assert respond(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}").text == ""
         assert respond(a, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").text.contains("-32600")
         assert respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rm\"}}").text.contains("\"isError\":true")
+    }
+}
+
+test "MCP skips blank frames and keeps the id on invalid call parameters" {
+    assert blank_frame("") && blank_frame(" \t\r\n") && !blank_frame("  {}")
+    provide { std.sys.Host, std.os.Libc } {
+        let a = Access { roots: [], base: "/" }
+        let answer = respond(a, r#"{"jsonrpc":"2.0","id":"abc","method":"tools/call","params":{}}"#)
+        assert answer.text.contains("\"id\":\"abc\"") && answer.text.contains("-32602")
+        assert answer.label == ""
     }
 }
 

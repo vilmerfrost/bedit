@@ -180,6 +180,20 @@ function two { n=${#x}; echo $((1<<3)); }
     assert listing("a.sh", src)? == "say-hi:2-8 two:9-9"
 }
 
+test "Rust files can begin with a constant" {
+    let src = "const X: i32 = 1;\nfn f() { x(1); }\n"
+    assert listing("a.rs", src)? == "X:1-1 f:2-2"
+}
+
+test "generic return types and nested JavaScript functions keep their scopes" {
+    let src = "class A { run(): Map<string, number> { return call(1) } }\nclass B { run(): Map<string, Map<string, number>> { return call(1) } }\n"
+    let e = Edit { file: "a.ts", op: .Replace, symbol: "B.run", old: "call(1)", text: "call(2)" }
+    assert planned(src, "a.ts", e) == src.replace(">> { return call(1)", ">> { return call(2)")
+    assert planned(src, "a.ts", Edit { symbol: "run", ..e.clone() }).starts_with("symbol_ambiguous")
+    let js = "function wrap() { function run() { /* } */ call(1) } }\nfunction run() { call(1) }\n"
+    assert planned(js, "a.js", Edit { symbol: "wrap.run", ..e }) == js.replace("*/ call(1)", "*/ call(2)")
+}
+
 test "unclear source is refused" {
     let got = try { listing("a.c", "int f(void) {\n")? } catch { Refusal { code, .. } => code.clone() }
     assert got == "symbols_unclear"

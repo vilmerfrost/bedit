@@ -32,6 +32,8 @@ claude mcp add bedit -- /path/to/bedit mcp --root /path/to/repo
 ```
 
 The tools are `bedit_replace`, `bedit_lines` and `bedit_batch`.
+Send one JSON-RPC message per line. Blank lines and notifications have no reply.
+If `tools/call` lacks a nonempty string in `params.name`, the server returns error `-32602` with the request ID.
 
 ## replace
 
@@ -50,10 +52,11 @@ bedit: a.c: the old text is not in the file
 ```
 
 `--symbol` takes a name or `Outer.inner` (`Outer::inner` works too). It reads `.blood`, `.py`, `.ts`, `.tsx`, `.js`,
-`.jsx`, `.mjs`, `.cjs`, `.go`, `.rs`, `.c`, `.h`, `.sh`, `.bash` and `.zsh`. Brackets and names inside strings, comments,
+`.pyi`, `.mts`, `.cts`, `.jsx`, `.mjs`, `.cjs`, `.go`, `.rs`, `.c`, `.h`, `.sh`, `.bash` and `.zsh`. Brackets and names inside strings, comments,
 regular expressions, templates and here-documents do not count. Decorators, attributes and comments above a declaration
 are outside its range. When several symbols share a name, the error lists them. When the brackets of a file do not add up,
 `--symbol` refuses instead of guessing. In C, only the first branch of an `#if` is read, or the `#else` of an `#if 0`.
+TypeScript methods can return nested generic types such as `Map<string, Set<number>>`. A Rust file can start with `const`.
 
 ## lines
 
@@ -88,6 +91,10 @@ error. Unknown fields are an error. Edits are numbered from 0, and all failures 
 
 ## Every command
 
+Use `--name=value` for values that start with `--` or equal `-h`. For example, `--new=--dry-run` inserts the
+literal text `--dry-run`. Writing `--new --dry-run` instead exits 2 and leaves the file alone.
+Only `mcp` accepts multiple `--root` options.
+
 | Option | Meaning |
 |---|---|
 | `--dry-run` | Prints a unified diff and the totals. Writes nothing. |
@@ -107,7 +114,8 @@ error. Unknown fields are an error. Edits are numbered from 0, and all failures 
 
 After 2, 3 and 4 no file has changed.
 
-LF in the old text matches CRLF in the file, and new text takes the line ends of the place it goes to. All other bytes of
+LF in the old text matches CRLF in the file. New text takes the local line endings in either direction, including
+CRLF pasted into an LF file. An unterminated last line uses the previous line's style, or LF if there is none. All other bytes of
 the file stay as they are, also when they are not UTF-8.
 
 ## How a write works
@@ -142,6 +150,13 @@ This keeps an agent from an accident. It is no sandbox: whoever runs `bedit` can
 
 ## Speed
 
+For `replace --all`, single-line replacements skip line-ending lookups. Multiline replacements reuse the line
+index and prepare the LF and CRLF forms once across matches. On a single 64 KiB line containing `old,` 16,384
+times without a final newline, the median time for `bedit replace row.txt --old old --new new --all --dry-run --json`
+fell from 13.373 to 3.840 ms on macOS arm64 and from 14.727 to 4.301 ms on Linux x86_64. This compares
+commit `8612a2a` with the optimized build over 21 alternating pairs after one warm-up pair, with telemetry
+disabled and identical JSON required for each pair.
+
 Median of 41 cold processes, start and exit included, as `bedit torture-check --all` prints it:
 
 | | macOS arm64 | Linux x86_64 |
@@ -165,6 +180,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && blood test`, then `./bedit torture-check --all` (30 checks). See [AGENTS.md](AGENTS.md).
+`blood check && blood lint && blood test` (32 tests), then `./bedit torture-check --all` (31 checks). The batch
+checks include a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
 
 MIT. See [LICENSE](LICENSE).

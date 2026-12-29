@@ -69,6 +69,7 @@ fn respond(a: Access, frame: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock, 
         "tools/list" => TOOLS.replace("\n", ""),
         "tools/call" => {
             let name = (params.get("name") ?? .Null).as_str() ?? ""
+            if name == "" { return Answer { text: rpc_error(id, -32602, "tools/call needs a tool name") } }
             label = tool_label(name)
             let text = try { report(call_tool(a, name, params.get("arguments") ?? .Null)?, false) } catch { r => { failed = true; report_errors(r, false) } }
             "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}"
@@ -76,6 +77,12 @@ fn respond(a: Access, frame: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock, 
         _ => return Answer { text: rpc_error(id, -32601, "Method not found") },
     }
     Answer { text: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}", label, failed }
+}
+
+/// Most frames start with a brace. Do not copy the whole request to detect a blank line.
+fn blank_frame(frame: [u8]) -> bool {
+    for b in frame { if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false } }
+    true
 }
 
 /// Serves until the input ends. Every tool call is one telemetry record, written when its answer is out.
@@ -98,7 +105,7 @@ pub fn serve(a: Access) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.
             at = end + 1
             if end == chunk.len() { break }
             let span = btelemetry.begin("bedit", "")
-            let answer = if too_long { Answer { text: rpc_error("null", -32600, "Frame too large") } } else if squash(frame).len() == 0 { Answer { text: "" } } else { respond(a, frame) }
+            let answer = if too_long { Answer { text: rpc_error("null", -32600, "Frame too large") } } else if blank_frame(frame) { Answer { text: "" } } else { respond(a, frame) }
             if answer.text != "" { std.sys.Stdio.write_out("${answer.text}\n")? }
             if answer.label != "" {
                 span.cmd = answer.label.clone()

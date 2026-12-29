@@ -51,7 +51,9 @@ fn check_edit(e: Edit) fails { Refusal } {
     }
 }
 
-fn fit_ends(text: [u8], crlf: bool) -> Vec<u8> { if crlf { to_crlf(text) } else { text.to_vec() } }
+fn fit_ends(text: [u8], crlf: bool) -> Vec<u8> {
+    if crlf { to_crlf(text) } else if has_byte(text, '\r') { to_lf(text) } else { text.to_vec() }
+}
 
 fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
 
@@ -63,7 +65,7 @@ fn plan_lines(src: [u8], lines: Lines, e: Edit) -> Span fails { Refusal } {
         let from = lines.begin(e.start)
         let to = lines.end(e.end)
         if e.op is .Delete { return Span { from, to, text: [] } }
-        let crlf = crlf_at(src, from)
+        let crlf = crlf_at(src, lines, e.start)
         let text = fit_ends(e.text, crlf)
         let ends = to > 0 && src[to - 1] == '\n'
         if ends && (text.len() == 0 || text[text.len() - 1] != '\n') { if crlf { text.push('\r') }; text.push('\n') }
@@ -73,7 +75,7 @@ fn plan_lines(src: [u8], lines: Lines, e: Edit) -> Span fails { Refusal } {
     let above = if e.op is .Before { e.start - 1 } else { e.end }
     if above > count { fail Refusal.new("no_such_line", "line ${if e.op is .Before { e.start } else { e.end }} does not exist: $past_end") }
     let at = if above == 0 { 0u64 } else { lines.end(above) }
-    let crlf = count > 0 && crlf_at(src, if at == src.len() && at > 0 { at - 1 } else { at })
+    let crlf = count > 0 && crlf_at(src, lines, std.num.min(above + 1, count))
     let text = fit_ends(e.text, crlf)
     let ends = text.len() > 0 && text[text.len() - 1] == '\n'
     if at == src.len() && at > 0 && src[at - 1] != '\n' {
@@ -133,7 +135,18 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
         r.message = "the old text is in $where ${hits.len()} times, on ${line_list(r.lines)}. $ways"
         fail r
     }
-    [Span { from: at, to: at + needle.len(), text: fit_ends(e.text, crlf_at(src, at)) } for at in hits]
+    // A replacement without LF needs no line lookup. For multiline text reuse both
+    // spellings and the line index instead of scanning to EOF for every hit.
+    if !has_byte(e.text, '\n') {
+        return [Span { from: at, to: at + needle.len(), text: std.bytes.of_str(e.text) } for at in hits]
+    }
+    if hits.len() == 1 {
+        let at = hits[0]
+        return [Span { from: at, to: at + needle.len(), text: fit_ends(e.text, crlf_at(src, lines, lines.at(at))) }]
+    }
+    let lf = to_lf(e.text)
+    let crlf = to_crlf(e.text)
+    [Span { from: at, to: at + needle.len(), text: if crlf_at(src, lines, lines.at(at)) { crlf.clone() } else { lf.clone() } } for at in hits]
 }
 
 fn line_list(at: Vec<u64>) -> str {

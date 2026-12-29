@@ -14,6 +14,7 @@ Commands
   mcp            the same three as MCP tools on standard input and output
   torture-check  test this binary on this machine
 bedit COMMAND --help explains the flags. bedit --version prints the version.
+Use --name=value for a value starting with -- or equal to -h.
 
 Files must lie in the repository around the working folder, or in --root DIR.
 Secrets (.env, *.pem, *.key, ..), .git and links out of the root are off limits.
@@ -39,7 +40,8 @@ Usage: bedit replace FILE --old TEXT --new TEXT [OPTIONS]
   --root DIR           the folder to stay in. Relative paths then start there.
   --json               answer and errors as JSON on standard output
 
-A miss prints the closest lines and how they differ. LF in TEXT matches CRLF in the file, and stays CRLF.
+Use --new=--dry-run for literal flag text. A miss shows the closest lines.
+New text uses the local line endings. LF in the search text also matches CRLF.
 "#
 
 const LINES_HELP: str = r#"Replace, insert or delete lines by number. Lines count from 1.
@@ -58,6 +60,7 @@ Usage: bedit lines FILE (--start N [--end M] | --insert-after N | --insert-befor
   --delete             delete the lines
   --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
   --dry-run  --root DIR  --json    as in bedit replace --help
+Use --new=--dry-run for literal flag text. New text uses the local line endings.
 "#
 
 const BATCH_HELP: str = r#"Many edits in many files, all or nothing.
@@ -83,6 +86,7 @@ Usage: bedit mcp [--root DIR]... [--json]
   --root DIR  a folder the tools may edit. Repeat it for more. Relative paths start at the first.
               Without it: the repository around the working folder.
   --json      accepted. Every message is JSON.
+One JSON-RPC message per line. A tools/call request needs params.name (error -32602).
 "#
 
 const TORTURE_HELP: str = r#"Test this binary on this machine, in temporary folders.
@@ -133,10 +137,13 @@ fn parse(args: Vec<str>) -> Args fails { Refusal } {
             fail usage("unknown flag $name for bedit ${a.op}$near")
         }
         let value = if cut < word.len() { word[cut + 1..].clone() } else {
-            if i >= args.len() { fail usage("the flag $name needs a value") }
+            if i >= args.len() || args[i].starts_with("--") || args[i] == "-h" {
+                fail usage("the flag $name needs a value. Use $name=TEXT for literal flag text")
+            }
             i += 1
             args[i - 1].clone()
         }
+        if name == "--root" && value == "" { fail usage("the flag --root is empty") }
         if name == "--root" && (a.op == "mcp" || a.roots.len() == 0) { a.roots.push(value); continue }
         if name == "--root" || a.values.contains(name) { fail usage("the flag $name is there twice") }
         a.values.insert(name, value)
@@ -173,8 +180,14 @@ fn edits_from(a: Args) -> Vec<Edit> needs { std.sys.Fs, std.sys.Stdio } fails { 
     let sha256 = a.values.get("--check-sha256") ?? ""
     let edit = try {
         for name in ["--check-sha256", "--symbol"] { if a.values.lookup(name) == Option.Some("") { fail usage("the flag $name is empty") } }
-        if number(a, "--line")? == Option.Some(0) { fail usage("lines count from 1") }
+        if number(a, "--line")? == Option.Some(0) { fail usage("--line counts from 1") }
         if a.op == "lines" {
+            if !a.values.contains("--start") && !a.values.contains("--insert-after") && !a.values.contains("--insert-before") {
+                fail usage("use --start, --insert-after or --insert-before")
+            }
+            if !a.flags.contains("--delete") && !a.flags.contains("--stdin") && !a.values.contains("--new") && !a.values.contains("--new-file") {
+                fail usage("use --new, --new-file, --stdin or --delete")
+            }
             line_edit(a.rest[0], sha256, LineChoice {
                 start: number(a, "--start")?, end: number(a, "--end")?, after: number(a, "--insert-after")?, before: number(a, "--insert-before")?,
                 delete: a.flags.contains("--delete"), text: text_input(a)?,

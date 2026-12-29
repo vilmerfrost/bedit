@@ -110,8 +110,8 @@ fn b() { step(1) }
 }
 fn symbol_python(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let src = "class A:\n    def run(self):\n        \"\"\"def run(self):\n}\"\"\"\n        return 1\n\nclass B:\n    def run(self):\n        return 1\n# end\n"
-    scoped(mut c, Scoped { name: "a.py", before: src, symbol: "B.run", old: "return 1", new: "return 2", after: "class A:\n    def run(self):\n        \"\"\"def run(self):\n}\"\"\"\n        return 1\n\nclass B:\n    def run(self):\n        return 2\n# end\n" })?
-    let _ = c.want(2, "2 symbols are named run", ["replace", "a.py", "--symbol", "run", "--old", "return 2", "--new", "x"])?
+    scoped(mut c, Scoped { name: "a.pyi", before: src, symbol: "B.run", old: "return 1", new: "return 2", after: "class A:\n    def run(self):\n        \"\"\"def run(self):\n}\"\"\"\n        return 1\n\nclass B:\n    def run(self):\n        return 2\n# end\n" })?
+    let _ = c.want(2, "2 symbols are named run", ["replace", "a.pyi", "--symbol", "run", "--old", "return 2", "--new", "x"])?
 }
 fn symbol_script(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let src = "export class S {\n  save(): { a: number } { const r = /[}]/; return api(`}$${1}`) }\n  load = async () => {\n    return api(1)\n  }\n}\nexport const App = () => <p>Don't {api(1)}</p>\n"
@@ -195,6 +195,20 @@ fn batch_refusal(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.
     c.same("b", "2\n")?
 }
 
+/// A failure on the third file must leave the two earlier edits untouched.
+fn third_edit(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for name in ["a", "b", "sub/c"] { c.put(name, "1\n")? }
+    let first = r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"b","op":"replace","old":"1","new":"x"},"#
+    for (last, code) in [(r#"{"file":"sub/c","op":"lines","start":2,"new":"z"}"#, 2u8),
+                         (r#"{"file":"sub/c","op":"lines","start":1,"new":"z","sha256":"000000000000"}"#, 4)] {
+        c.put("spec.json", "$first$last]")?
+        let _ = c.want(code, "edit 2: sub/c:", ["batch", "spec.json"])?
+        for name in ["a", "b", "sub/c"] { c.same(name, "1\n")? }
+        c.clean(".")?
+        c.clean("sub")?
+    }
+}
+
 /// What goes wrong at the exchange number `at`, counted from 0.
 @derive(Copy, Eq)
 enum Fault {
@@ -275,16 +289,19 @@ fn rollback_plain(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } 
 /// A real refusal by the system: the folder of the last file takes no new names.
 fn rollback_folder(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("a", "1\n")?
-    c.put("shut/b", "1\n")?
-    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"shut/b","op":"replace","old":"1","new":"x"}]"#)?
+    c.put("b", "1\n")?
+    c.put("shut/c", "1\n")?
+    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"b","op":"replace","old":"1","new":"x"},{"file":"shut/c","op":"replace","old":"1","new":"x"}]"#)?
     let _ = c.command(["/bin/chmod", "500", "shut"], [])?
     let root = c.command(["/usr/bin/id", "-u"], [])?.out.trim() == "0"
     let r = c.bedit(["batch", "spec.json"])?
     let _ = c.command(["/bin/chmod", "700", "shut"], [])?
     if root { return }
-    c.expect(r.code == 2 && r.err.contains("no permission"), "${r.code} ${r.err}")
+    c.expect(r.code == 2 && r.err.contains("edit 2: shut/c:") && r.err.contains("no permission"), "${r.code} ${r.err}")
     c.same("a", "1\n")?
-    c.same("shut/b", "1\n")?
+    c.same("b", "1\n")?
+    c.same("shut/c", "1\n")?
+    c.clean("shut")?
     c.clean(".")?
 }
 
@@ -417,7 +434,7 @@ fn odd_files(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
     let _ = c.want(3, "not a regular file", ["replace", ".", "--root", "/", "--old", "1", "--new", "2"])?
     let _ = c.want(2, "no such file", ["replace", "none", "--old", "1", "--new", "2"])?
     c.put("-dash b", "1\n")?
-    let _ = c.want(0, "", ["replace", "--old", "1", "--new", "--new", "--", "-dash b"])?
+    let _ = c.want(0, "", ["replace", "--old", "1", "--new=--new", "--", "-dash b"])?
     c.same("-dash b", "--new\n")?
 }
 
@@ -456,6 +473,8 @@ fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
         let help = c.want(0, "Usage: bedit $op", [op.clone(), "--help"])?
         c.expect(help.err == "" && help.out.contains("--json"), "the help of $op")
         let _ = c.want(2, "unknown flag --bogus", [op.clone(), "a", "--bogus"])?
+        let _ = c.want(2, "--json is there twice", [op.clone(), "--json", "--json"])?
+        if op != "torture-check" { let _ = c.want(2, "--root needs a value", [op.clone(), "--root"])? }
         let json = c.want(2, "unknown flag --bogus", [op.clone(), "--json", "--bogus=1"])?
         c.expect(json.out.starts_with("{\"ok\":false,\"exit\":2"), "no JSON error from $op")
     }
@@ -463,6 +482,9 @@ fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
     let _ = c.want(2, "--old is there twice", ["replace", "a", "--old", "1", "--old", "1"])?
     let _ = c.want(2, "--new TEXT is missing", ["replace", "a", "--old", "1"])?
     let _ = c.want(2, "--new needs a value", ["replace", "a", "--old", "1", "--new"])?
+    let _ = c.want(2, "--new needs a value", ["replace", "a", "--old", "1", "--new", "--dry-run"])?
+    let _ = c.want(2, "--start", ["lines", "a", "--end", "1", "--delete"])?
+    let _ = c.want(2, "--new", ["lines", "a", "--start", "1"])?
     let _ = c.want(2, "\"b\" is too much", ["replace", "a", "b", "--old", "1", "--new", "2"])?
     let _ = c.want(2, "unknown command \"sed\"", ["sed"])?
     let _ = c.want(2, "no command", [])?
@@ -559,12 +581,13 @@ fn speed(mut c: Case) -> str needs { std.sys.Fs, std.sys.Process } fails { std.s
     "one file ${one[20] / 1000} us, five files ${five[20] / 1000} us (median of 41 cold runs)"
 }
 
-const CHECKS: [str; 29] = [
+const CHECKS: [str; 30] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
     "sha256 guards a stale edit", "twenty writers lose nothing", "dry run leaves the disk alone", "links", "secrets", "file modes",
     "CRLF", "odd files", "MCP round trip", "usage errors", "JSON answers", "telemetry", "telemetry of MCP calls",
+    "third edit fails validation or version check",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -574,7 +597,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         10 => batch_commit(mut c)?, 11 => batch_refusal(mut c)?, 12 => rollback_disk(mut c)?, 13 => rollback_race(mut c)?,
         14 => rollback_plain(mut c)?, 15 => rollback_folder(mut c)?, 16 => stale(mut c)?, 17 => no_lost_edit(mut c)?, 18 => dry_run(mut c)?,
         19 => links(mut c)?, 20 => secrets(mut c)?, 21 => modes(mut c)?, 22 => line_ends(mut c)?, 23 => odd_files(mut c)?,
-        24 => over_mcp(mut c)?, 25 => usage_errors(mut c)?, 26 => json_answers(mut c)?, 27 => telemetry(mut c)?, _ => telemetry_mcp(mut c)?,
+        24 => over_mcp(mut c)?, 25 => usage_errors(mut c)?, 26 => json_answers(mut c)?, 27 => telemetry(mut c)?, 28 => telemetry_mcp(mut c)?,
+        _ => third_edit(mut c)?,
     }
 }
 
