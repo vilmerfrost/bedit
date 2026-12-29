@@ -1,0 +1,142 @@
+namespace bedit
+
+// The change between two versions of a file, by lines. The edits already tell where the change is, so only
+// the lines they touch are compared.
+
+/// Lines `old_from..old_to` became lines `new_from..new_to`. Counted from 0, the end is exclusive.
+@derive(Copy)
+pub struct Block { old_from: u64, old_to: u64, new_from: u64, new_to: u64 }
+
+const CONTEXT: u64 = 3
+/// Above this many pairs of lines a region is shown as removed and added in full.
+const MAX_PAIRS: u64 = 250_000
+
+fn line_of(src: [u8], l: Lines, i: u64) -> [u8] from { src } { src[l.begin(i + 1)..l.end(i + 1)] }
+
+fn same_line(a: [u8], al: Lines, i: u64, b: [u8], bl: Lines, j: u64) -> bool {
+    std.bytes.cmp(line_of(a, al, i), line_of(b, bl, j)) is .Equal
+}
+
+fn compare_region(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block, mut out: Vec<Block>) {
+    let x = r
+    while x.old_from < x.old_to && x.new_from < x.new_to && same_line(a, al, x.old_from, b, bl, x.new_from) { x.old_from += 1; x.new_from += 1 }
+    while x.old_from < x.old_to && x.new_from < x.new_to && same_line(a, al, x.old_to - 1, b, bl, x.new_to - 1) { x.old_to -= 1; x.new_to -= 1 }
+    if x.old_from == x.old_to && x.new_from == x.new_to { return }
+    let n = x.old_to - x.old_from
+    let m = x.new_to - x.new_from
+    if n == 0 || m == 0 || n * m > MAX_PAIRS { out.push(x); return }
+    // table[i][j]: how many lines are common behind i and j.
+    let w = m + 1
+    let table = Vec.filled<u32>((n + 1) * w, 0)
+    for back in 1..=n {
+        let i = n - back
+        for step in 1..=m {
+            let j = m - step
+            table[i * w + j] = if same_line(a, al, x.old_from + i, b, bl, x.new_from + j) { table[(i + 1) * w + j + 1] + 1 }
+                else { std.num.max(table[(i + 1) * w + j], table[i * w + j + 1]) }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        let (si, sj) = (i, j)
+        while i < n || j < m {
+            if i < n && j < m && same_line(a, al, x.old_from + i, b, bl, x.new_from + j) { break }
+            if j == m || (i < n && table[(i + 1) * w + j] >= table[i * w + j + 1]) { i += 1 } else { j += 1 }
+        }
+        if i > si || j > sj { out.push(Block { old_from: x.old_from + si, old_to: x.old_from + i, new_from: x.new_from + sj, new_to: x.new_from + j }) }
+        while i < n && j < m && same_line(a, al, x.old_from + i, b, bl, x.new_from + j) { i += 1; j += 1 }
+    }
+}
+
+/// `spans` are sorted and do not overlap.
+fn blocks(a: [u8], al: Lines, b: [u8], bl: Lines, spans: Vec<Span>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let k: u64 = 0
+    // Without a last line end, an insertion at the end of the file belongs to its last line.
+    let open_end = a.len() > 0 && a[a.len() - 1] != '\n'
+    // How far offsets in `b` run ahead of offsets in `a`; the sum may be negative.
+    let shift: i64 = 0
+    while k < spans.len() {
+        let from = spans[k].from
+        let to = from
+        let start = if from == a.len() && a.len() > 0 && a[a.len() - 1] == '\n' { al.count() } else if a.len() == 0 { 0 } else { al.at(from) - 1 }
+        let begin = if start == al.count() { a.len() } else { al.begin(start + 1) }
+        let new_begin = (begin.to_i64() + shift).to_u64()
+        // Take in every span that reaches these lines, until both versions stand at a line end.
+        let stop = begin
+        loop {
+            while k < spans.len() && (spans[k].from < stop || spans[k].from == from || spans[k].from == to || (open_end && stop == a.len())) {
+                to = std.num.max(to, spans[k].to)
+                shift += spans[k].text.len().to_i64() - (spans[k].to - spans[k].from).to_i64()
+                k += 1
+            }
+            let edge = std.num.max(stop, to)
+            let end = if edge == 0 || a[edge - 1] == '\n' { edge } else { std.num.min(line_end(a, edge) + 1, a.len()) }
+            if end > stop { stop = end; continue }
+            // Every span up to here is in, so both offsets are right. A line that lost its end joins the next.
+            let new_end = (stop.to_i64() + shift).to_u64()
+            if stop == a.len() || new_end == new_begin || b[new_end - 1] == '\n' { break }
+            stop = std.num.min(line_end(a, stop) + 1, a.len())
+        }
+        let new_stop = (stop.to_i64() + shift).to_u64()
+        let r = Block {
+            old_from: start, old_to: if stop == begin { start } else { al.at(stop - 1) },
+            new_from: lines_before(bl, new_begin), new_to: lines_before(bl, new_stop),
+        }
+        compare_region(a, al, b, bl, r, mut out)
+    }
+    out
+}
+
+/// How many lines start before `at`.
+fn lines_before(l: Lines, at: u64) -> u64 { if at == 0 { 0 } else { l.at(at - 1) } }
+
+@derive(Copy)
+pub struct Tally { hunks: u64 = 0, added: u64 = 0, removed: u64 = 0 }
+
+fn put_line(mut out: std.bytes.Bytes, sign: u8, line: [u8]) {
+    out.push_byte(sign)
+    out.push_bytes(line)
+    if line.len() == 0 || line[line.len() - 1] != '\n' { out.push_str("\n\\ No newline at end of file\n") }
+}
+
+/// Counts the change and, with `text`, appends it as a unified diff.
+pub fn describe(path: str, a: [u8], b: [u8], spans: Vec<Span>, text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>) -> Tally {
+    let al = Lines.of(a)
+    let bl = Lines.of(b)
+    let all = blocks(a, al, b, bl, spans)
+    let t = Tally {}
+    if text && all.len() > 0 { out.push_str("--- a/$path\n+++ b/$path\n") }
+    let k: u64 = 0
+    while k < all.len() {
+        let end = k + 1
+        while end < all.len() && all[end].old_from - all[end - 1].old_to <= CONTEXT * 2 { end += 1 }
+        t.hunks += 1
+        let first = all[k]
+        let last = all[end - 1]
+        let lead = std.num.min(first.old_from, CONTEXT)
+        let trail = std.num.min(al.count() - last.old_to, CONTEXT)
+        let old_n = last.old_to + trail - (first.old_from - lead)
+        let new_n = last.new_to + trail - (first.new_from - lead)
+        at.push(first.new_from + 1)
+        if text {
+            let old_at = first.old_from - lead + if old_n > 0 { 1u64 } else { 0u64 }
+            let new_at = first.new_from - lead + if new_n > 0 { 1u64 } else { 0u64 }
+            out.push_str("@@ -$old_at,$old_n +$new_at,$new_n @@\n")
+            for i in first.old_from - lead..first.old_from { put_line(mut out, ' ', line_of(a, al, i)) }
+        }
+        for n in k..end {
+            let x = all[n]
+            t.removed += x.old_to - x.old_from
+            t.added += x.new_to - x.new_from
+            if !text { continue }
+            for i in x.old_from..x.old_to { put_line(mut out, '-', line_of(a, al, i)) }
+            for i in x.new_from..x.new_to { put_line(mut out, '+', line_of(b, bl, i)) }
+            let stop = if n + 1 < end { all[n + 1].old_from } else { last.old_to + trail }
+            for i in x.old_to..stop { put_line(mut out, ' ', line_of(a, al, i)) }
+        }
+        k = end
+    }
+    t
+}

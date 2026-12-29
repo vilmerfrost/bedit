@@ -1,0 +1,124 @@
+namespace bedit
+
+// Which files may be touched. A path has to stay below an allowed root and must not name a secret, both as it
+// is written and where it leads. `bsafe` then proves that the file it reads is the one that was checked.
+
+const MAX_FILE: u64 = 33_554_432
+const READ_TRIES: u64 = 5
+
+struct Root { given: str, real: str }
+
+pub struct Access {
+    roots: Vec<Root>,
+    /// Where relative paths start.
+    base: str,
+}
+
+pub struct Loaded { root: str, rel: str, path: str, dir: str, folder: Option<std.sys.FileId>, bytes: Vec<u8>, stat: std.sys.Stat }
+
+fn fence() -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: [".git"] } }
+
+fn under(dir: str, path: str) -> Option<u64> {
+    if dir == "/" { return if path.starts_with("/") { .Some(1) } else { .None } }
+    if path.len() > dir.len() && path.starts_with(dir) && path.byte(dir.len()) == '/' { .Some(dir.len() + 1) } else { .None }
+}
+
+fn real_dir(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let real = std.sys.Fs.resolve(path) ?? fail Refusal.new("usage", "the root $path is not a folder")
+    let st = std.sys.Fs.lstat(real) ?? fail Refusal.new("usage", "the root $path is not a folder")
+    if !(st.kind is .Dir) { fail Refusal.new("usage", "the root $path is not a folder") }
+    real
+}
+
+/// The nearest folder above `dir` that holds `.git`, else `dir`.
+fn repository(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        if std.sys.Fs.exists("${if at == "/" { "" } else { at }}/.git") ?? false { return at }
+        if at == "/" { return dir.clone() }
+        at = std.path.parent(at) ?? return dir.clone()
+    }
+}
+
+/// Without `dirs` the root is the repository around the working folder. `at_root` starts relative paths there.
+pub fn Access.open(dirs: Vec<str>, at_root: bool) -> Access needs { std.sys.Fs } fails { Refusal } {
+    let roots: Vec<Root> = []
+    for d in dirs { roots.push(Root { given: std.path.normalize(d), real: real_dir(d)? }) }
+    if roots.len() > 0 { return Access { base: roots[0].real.clone(), roots } }
+    let here = real_dir(".")?
+    let top = repository(here)
+    Access { base: if at_root { top.clone() } else { here }, roots: [Root { given: top.clone(), real: top }] }
+}
+
+fn no_secret(path: str) fails { Refusal } {
+    if bsafe.fence.check_path(fence(), path) is .Deny { reason } { fail secret(reason) }
+}
+
+fn secret(reason: str) -> Refusal {
+    let why = if reason.contains("extra deny") { "Git keeps its own data there" } else { reason.clone() }
+    Refusal.new("secret", "off limits: $why")
+}
+
+/// The root of `file` and the path below it.
+fn place(a: Access, file: str) -> (str, str) needs { std.sys.Fs } fails { Refusal } {
+    let full = if file.starts_with("/") { file.clone() } else { "${if a.base == "/" { "" } else { a.base }}/$file" }
+    no_secret(full)?
+    for r in a.roots {
+        if under(r.real, full) is .Some(n) { return (r.real.clone(), full[n..].clone()) }
+        if under(r.given, full) is .Some(n) { return (r.real.clone(), full[n..].clone()) }
+    }
+    // The same folder under another name, as `/tmp` is `/private/tmp` on macOS.
+    let dir = std.path.parent(full) ?? "/"
+    let real = std.sys.Fs.resolve(dir) ?? ""
+    let name = std.path.file_name(full) ?? ""
+    if real != "" && name != ".." {
+        let there = "${if real == "/" { "" } else { real }}/$name"
+        for r in a.roots { if under(r.real, there) is .Some(n) { return (r.real.clone(), there[n..].clone()) } }
+    }
+    fail Refusal.new("outside", "the file is outside ${std.text.join([r.real.clone() for r in a.roots], " and ")}. Name its repository with --root DIR")
+}
+
+fn pinned_refusal(e: bsafe.pinned.PinnedError) -> Refusal {
+    match e {
+        .Fenced { reason } => secret(reason),
+        .Escapes => Refusal.new("outside", "the path leads out of the root"),
+        .NotFound => Refusal.new("no_such_file", "no such file"),
+        .NotRegular => Refusal.new("not_regular", "not a regular file"),
+        // No name at all is left when someone put a new version in place after the open.
+        .HardLinked { links } => if links == 0 { pinned_refusal(.Changed) } else { Refusal.new("hard_link", "the file has $links hard links, and one of them may be a secret") },
+        .Changed => Refusal.new("changed", "the file changed while it was read. Try again"),
+        .TooLarge { size, limit } => Refusal.new("too_large", "the file has $size bytes, the limit is $limit"),
+        .Io { kind } => if kind is .NotDir { Refusal.new("no_such_file", "no such file") } else { Refusal.new("io", "cannot read the file: ${kind.message()}") },
+        .BadPath { .. } | .BadRoot => Refusal.new("bad_path", e.message()),
+    }
+}
+
+/// Reads what is there now. Nothing is decided yet, so a file that is replaced meanwhile is simply read again.
+fn read_target(root: str, rel: str) -> bsafe.pinned.SafeFile needs { std.sys.Fs } fails { Refusal } {
+    for _ in 0..READ_TRIES {
+        try { return bsafe.pinned.read_file_safe(fence(), root, rel, MAX_FILE)? } catch { e => { let r = pinned_refusal(e); if r.code != "changed" { fail r } } }
+    }
+    fail pinned_refusal(.Changed)
+}
+
+fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
+    let (root, rel) = place(a, file)?
+    let f = read_target(root, rel)?
+    no_secret(f.path)?
+    if f.stat.mode != 0 && (f.stat.mode & 146) == 0 { fail Refusal.new("read_only", "the file is read-only") }
+    if has_byte(f.bytes, 0) { fail Refusal.new("not_text", "the file is binary") }
+    let dir = std.path.parent(f.path) ?? "/"
+    let st = std.sys.Fs.lstat(dir) ?? fail Refusal.new("changed", "the folder of the file is gone")
+    Loaded { root, rel: f.rel.clone(), path: f.path.clone(), dir, folder: st.file_id(), stat: f.stat, bytes: f.bytes.clone() }
+}
+
+/// Reads text for an edit, such as `--new-file` or a batch. It may lie outside the roots, but it is no secret.
+pub fn read_input(file: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let full = file.clone()
+    if !file.starts_with("/") { full = "${std.sys.Fs.resolve(".") ?? ""}/$file" }
+    try { no_secret(full)? } catch { r => fail Refusal { file: file.clone(), ..r } }
+    let f = try { bsafe.pinned.read_file_safe(fence(), "/", std.path.normalize(full)[1..].clone(), MAX_FILE)? } catch {
+        p => fail Refusal { file: file.clone(), ..pinned_refusal(p) }
+    }
+    std.bytes.to_str(f.bytes) ?? fail Refusal.new("usage", "$file is not UTF-8 text")
+}

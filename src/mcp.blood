@@ -1,0 +1,112 @@
+namespace bedit
+
+// MCP over standard input and output, one JSON-RPC message on each line.
+
+const MAX_FRAME: u64 = 33_554_432
+
+const TOOLS: str = r##"{"tools":[
+{"name":"bedit_replace","description":"Replace exact text in one file, atomically. The old text must occur once, unless all is true or line picks one. symbol limits the search to one function, class, struct or method, so little context is needed. A miss answers with the closest lines and how they differ.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"},"line":{"type":"integer","description":"Take the match on this line"},"symbol":{"type":"string","description":"name or Outer.inner"},"sha256":{"type":"string","description":"Refuse when the file is not this version (12 to 64 hex digits)"},"dry_run":{"type":"boolean","description":"Answer with a unified diff and write nothing"}},"required":["file","old","new"]}},
+{"name":"bedit_lines","description":"Replace lines start to end (counted from 1, end included), insert after or before a line, or delete lines, atomically.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"insert_after":{"type":"integer","description":"0 is the top of the file"},"insert_before":{"type":"integer"},"delete":{"type":"boolean","description":"Delete lines start to end"},"new":{"type":"string"},"sha256":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["file"]}},
+{"name":"bedit_batch","description":"Many edits in one or more files, all or nothing. Every edit is checked before the first write, all failures are reported at once, and a failed write rolls every file back. Line numbers and old text refer to the files as they are before the batch.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"edits":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"op":{"enum":["replace","lines","insert","delete"],"description":"replace: old, new. lines: start, end, new. insert: new, and start (before that line) or end (after it). delete: start, end or old."},"old":{"type":"string"},"new":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"line":{"type":"integer"},"symbol":{"type":"string"},"all":{"type":"boolean"},"sha256":{"type":"string"}},"required":["file","op"]}},"dry_run":{"type":"boolean"}},"required":["edits"]}}
+]}"##
+
+fn rpc_error(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}" }
+
+fn call_tool(a: Access, name: str, args: std.json.Value) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    if name == "bedit_batch" {
+        let f = try { Fields.of(args, "bedit_batch", "edits dry_run")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
+        let dry = try { f.flag("dry_run")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
+        let list = args.get("edits") ?? .Null
+        // Some clients send a nested array as text.
+        let edits = if list.as_str() is .Some(text) { parse_batch(text)? } else { batch_edits(list)? }
+        return apply(a, edits, dry)?
+    }
+    let dry = false
+    let edit = try {
+        if name == "bedit_replace" {
+            let f = Fields.of(args, name, "file old new all line symbol sha256 dry_run")?
+            dry = f.flag("dry_run")?
+            replace_edit(f, f.need("new")?)?
+        } else if name == "bedit_lines" {
+            let f = Fields.of(args, name, "file start end insert_after insert_before delete new sha256 dry_run")?
+            dry = f.flag("dry_run")?
+            line_edit(f.need("file")?, f.text("sha256")? ?? "", LineChoice {
+                start: f.number("start")?, end: f.number("end")?, after: f.number("insert_after")?, before: f.number("insert_before")?,
+                delete: f.flag("delete")?, text: f.text("new")?,
+            })?
+        } else { fail usage("unknown tool ${std.json.encode(name)}") }
+    } catch { r => fail Rejected { errors: [r], checked: 1 } }
+    apply(a, [edit], dry)?
+}
+
+/// One answer. `label` names the tool in telemetry and is empty for everything but a call of one of our tools.
+struct Answer { text: str, label: str = "", failed: bool = false }
+
+/// A constant for each tool, so that a name from outside never reaches the log.
+fn tool_label(name: str) -> str {
+    match name { "bedit_replace" => "mcp-replace", "bedit_lines" => "mcp-lines", "bedit_batch" => "mcp-batch", _ => "" }
+}
+
+fn respond(a: Access, frame: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let v = std.json.Value.parse_bytes(frame) ?? return Answer { text: rpc_error("null", -32700, "Parse error") }
+    let method = (v.get("method") ?? .Null).as_str() ?? ""
+    let raw_id = v.get("id") ?? .Null
+    if (v.get("jsonrpc") ?? .Null).as_str() != Option.Some("2.0") || method == "" || !(raw_id.is_null() || raw_id.is_str() || raw_id.is_number()) { return Answer { text: rpc_error("null", -32600, "Invalid Request") } }
+    // A notification gets no answer.
+    if v.get_view("id").is_none() { return Answer { text: "" } }
+    let id = raw_id.encode()
+    let params = v.get("params") ?? .Null
+    let label: str = ""
+    let failed = false
+    let result = match method {
+        "initialize" => {
+            let version: str = "2025-06-18"
+            let asked = (params.get("protocolVersion") ?? .Null).as_str() ?? ""
+            for known in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if asked == known { version = asked.clone() } }
+            "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bedit\",\"version\":\"$VERSION\"}}"
+        },
+        "ping" => "{}",
+        "tools/list" => TOOLS.replace("\n", ""),
+        "tools/call" => {
+            let name = (params.get("name") ?? .Null).as_str() ?? ""
+            label = tool_label(name)
+            let text = try { report(call_tool(a, name, params.get("arguments") ?? .Null)?, false) } catch { r => { failed = true; report_errors(r, false) } }
+            "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}"
+        },
+        _ => return Answer { text: rpc_error(id, -32601, "Method not found") },
+    }
+    Answer { text: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}", label, failed }
+}
+
+/// Serves until the input ends. Every tool call is one telemetry record, written when its answer is out.
+pub fn serve(a: Access) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    let too_long = false
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            if frame.len() == 0 && !too_long { return }
+            chunk.push_byte('\n')
+        }
+        let at: u64 = 0
+        while at < chunk.len() {
+            let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+            if frame.len() + (end - at) > MAX_FRAME { too_long = true; frame.clear() }
+            if !too_long { frame.push_bytes(chunk.view_range(at, end)) }
+            at = end + 1
+            if end == chunk.len() { break }
+            let span = btelemetry.begin("bedit", "")
+            let answer = if too_long { Answer { text: rpc_error("null", -32600, "Frame too large") } } else if squash(frame).len() == 0 { Answer { text: "" } } else { respond(a, frame) }
+            if answer.text != "" { std.sys.Stdio.write_out("${answer.text}\n")? }
+            if answer.label != "" {
+                span.cmd = answer.label.clone()
+                btelemetry.finish_with_bytes(span, answer.text.len() + 1, if answer.failed { 1 } else { 0 })
+            }
+            frame.clear()
+            too_long = false
+        }
+        if n == 0 { return }
+    }
+}

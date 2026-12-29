@@ -1,0 +1,170 @@
+namespace bedit
+
+// Turns edits into byte ranges of the file as it is now. Every edit of a file sees the same original, so line
+// numbers in a batch never shift. Nothing here touches the disk.
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    /// `old` becomes `text`.
+    Replace,
+    /// Lines `start..=end` become `text`.
+    Lines,
+    /// Lines `start..=end` go away.
+    Delete,
+    /// `text` goes before line `start`.
+    Before,
+    /// `text` goes after line `end`; 0 is the top of the file.
+    After,
+}
+
+pub struct Edit {
+    file: str, op: Op, old: str = "", text: str = "",
+    all: bool = false, line: u64 = 0, symbol: str = "",
+    start: u64 = 0, end: u64 = 0, sha256: str = "",
+}
+
+/// Bytes `from..to` of the original become `text`.
+pub struct Span { from: u64, to: u64, text: Vec<u8>, edit: u64 = 0 }
+
+fn hex_prefix(s: str) -> bool {
+    if s.len() < 12 || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }
+    true
+}
+
+/// What can be refused without the file.
+fn check_edit(e: Edit) fails { Refusal } {
+    if e.file == "" { fail Refusal.new("usage", "no file is named") }
+    if e.sha256 != "" && !hex_prefix(e.sha256) { fail Refusal.new("usage", "the sha256 needs 12 to 64 hex digits") }
+    match e.op {
+        .Replace => {
+            if e.old == "" { fail Refusal.new("usage", "the old text is empty. Insert with lines --insert-after N") }
+            if e.old == e.text { fail Refusal.new("no_change", "the old and the new text are the same") }
+            if e.all && e.line > 0 { fail Refusal.new("usage", "use --all or --line, never both") }
+        },
+        .Lines | .Delete => {
+            if e.start == 0 { fail Refusal.new("usage", "the start line is missing. Lines count from 1") }
+            if e.end < e.start { fail Refusal.new("usage", "the end line ${e.end} is before the start line ${e.start}") }
+        },
+        .Before => if e.start == 0 { fail Refusal.new("usage", "lines count from 1. The top of the file is --insert-before 1") },
+        .After => {},
+    }
+}
+
+fn fit_ends(text: [u8], crlf: bool) -> Vec<u8> { if crlf { to_crlf(text) } else { text.to_vec() } }
+
+fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+fn plan_lines(src: [u8], lines: Lines, e: Edit) -> Span fails { Refusal } {
+    let count = lines.count()
+    let past_end = "the file has ${plural(count, "line")}"
+    if e.op is .Lines | .Delete {
+        if e.end > count { fail Refusal.new("no_such_line", "line ${e.end} does not exist: $past_end") }
+        let from = lines.begin(e.start)
+        let to = lines.end(e.end)
+        if e.op is .Delete { return Span { from, to, text: [] } }
+        let crlf = crlf_at(src, from)
+        let text = fit_ends(e.text, crlf)
+        let ends = to > 0 && src[to - 1] == '\n'
+        if ends && (text.len() == 0 || text[text.len() - 1] != '\n') { if crlf { text.push('\r') }; text.push('\n') }
+        return Span { from, to, text }
+    }
+    // Both kinds of insertion come down to the number of lines above the new text.
+    let above = if e.op is .Before { e.start - 1 } else { e.end }
+    if above > count { fail Refusal.new("no_such_line", "line ${if e.op is .Before { e.start } else { e.end }} does not exist: $past_end") }
+    let at = if above == 0 { 0u64 } else { lines.end(above) }
+    let crlf = count > 0 && crlf_at(src, if at == src.len() && at > 0 { at - 1 } else { at })
+    let text = fit_ends(e.text, crlf)
+    let ends = text.len() > 0 && text[text.len() - 1] == '\n'
+    if at == src.len() && at > 0 && src[at - 1] != '\n' {
+        // Behind a last line without a line end: give it one and leave the new last line without.
+        let joined: Vec<u8> = if crlf { ['\r', '\n'] } else { ['\n'] }
+        for b in text { joined.push(b) }
+        return Span { from: at, to: at, text: joined }
+    }
+    if !ends { if crlf { text.push('\r') }; text.push('\n') }
+    Span { from: at, to: at, text }
+}
+
+fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    let lo: u64 = 0
+    let hi = src.len()
+    let where: str = "the file"
+    if e.symbol != "" {
+        let s = find_symbol(src, path, e.symbol, e.line)?
+        let (a, b) = symbol_range(src, s)
+        lo = a
+        hi = b
+        where = "${s.kind} ${s.name} (lines ${lines.at(a)}-${lines.at(std.num.max(b, a + 1) - 1)})"
+    }
+    let needle = std.bytes.of_str(e.old)
+    let hits = matches(src, lo, hi, needle, e.all)
+    if hits.len() == 0 && has_byte(needle, '\n') {
+        // The same lines with the other line ends are the same text.
+        let other = to_crlf(needle)
+        if std.bytes.cmp(other, needle) is .Equal { other = to_lf(needle) }
+        hits = matches(src, lo, hi, other, e.all)
+        needle = other
+    }
+    if hits.len() == 0 {
+        let r = Refusal.new("not_found", "the old text is not in $where")
+        if e.symbol != "" {
+            r.lines = [lines.at(at) for at in matches(src, 0, src.len(), std.bytes.of_str(e.old), false)]
+            if r.lines.len() > 0 { r.message.push(", but it is elsewhere: ${line_list(r.lines)}") }
+        }
+        if r.lines.len() == 0 { r.near = nearest(src, lines, lo, hi, e.old) }
+        fail r
+    }
+    if !e.all && e.line > 0 && (e.symbol == "" || hits.len() > 1) {
+        let found = [lines.at(at) for at in hits]
+        let n = needle.len()
+        hits.retain { at => lines.at(at) <= e.line && lines.at(at + n - 1) >= e.line }
+        if hits.len() == 0 {
+            let r = Refusal.new("not_found", "the old text is not on line ${e.line}. It is on ${line_list(found)}")
+            r.lines = found
+            fail r
+        }
+    }
+    if !e.all && hits.len() > 1 {
+        let r = Refusal.new("ambiguous", "")
+        r.lines = [lines.at(at) for at in hits]
+        let ways: str = if r.lines[0] == r.lines[r.lines.len() - 1] { "Add more of the text around it, or use --all" }
+            else if e.symbol == "" { "Add --line N, --symbol NAME, more context, or --all" } else { "Add --line N, more context, or --all" }
+        r.message = "the old text is in $where ${hits.len()} times, on ${line_list(r.lines)}. $ways"
+        fail r
+    }
+    [Span { from: at, to: at + needle.len(), text: fit_ends(e.text, crlf_at(src, at)) } for at in hits]
+}
+
+fn line_list(at: Vec<u64>) -> str {
+    let shown: Vec<str> = []
+    let last: u64 = 0
+    for n in at { if n != last && shown.len() < 12 { shown.push("$n") }; last = n }
+    let more = if at.len() > shown.len() && shown.len() == 12 { ", .." } else { "" }
+    "${if shown.len() == 1 { "line" } else { "lines" }} ${std.text.join(shown, ", ")}$more"
+}
+
+/// Orders the spans and refuses two edits of the same bytes.
+fn settle(mut spans: Vec<Span>, lines: Lines) fails { Refusal } {
+    spans.sort_by { (a: Span, b: Span) -> Ordering =>
+        // An insertion goes before what replaces the line it stands at.
+        a.from.cmp(b.from).then((a.to > a.from).cmp(b.to > b.from)).then(a.edit.cmp(b.edit))
+    }
+    for i in 1..spans.len() {
+        let a = spans[i - 1]
+        let b = spans[i]
+        if b.from < a.to {
+            let r = Refusal.new("overlap", "edits ${a.edit} and ${b.edit} change the same text on line ${lines.at(b.from)}. Join them into one edit")
+            r.edit = std.num.max(a.edit, b.edit)
+            fail r
+        }
+    }
+}
+
+fn rebuild(src: [u8], spans: Vec<Span>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let at: u64 = 0
+    for s in spans { out.push_bytes(src[at..s.from]); out.push_bytes(s.text); at = s.to }
+    out.push_bytes(src[at..src.len()])
+    out.into_vec()
+}

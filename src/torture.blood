@@ -1,0 +1,604 @@
+namespace bedit
+
+// The checks behind `torture-check`. They run this very binary in temporary folders. Only the faults that no
+// caller can order from outside, such as a disk that fails at the second of three files, run in process.
+
+struct Suite { total: u64 = 0, failed: Vec<str> = [], quiet: bool = false }
+
+/// One check: a folder of its own, the binary, and what went wrong so far.
+struct Case { exe: str, dir: str, wrong: str = "" }
+
+fn Case.expect(mut c: Case, ok: bool, what: str) { if !ok && c.wrong == "" { c.wrong = what.clone() } }
+fn Case.put(c: Case, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${c.dir}/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, text)?
+}
+fn Case.see(c: Case, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read("${c.dir}/$name")?) }
+fn Case.same(mut c: Case, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = c.see(name)?
+    c.expect(now == text, "$name holds ${std.json.encode(now)}, not ${std.json.encode(text)}")
+}
+/// No temporary file may outlive a call.
+fn Case.clean(mut c: Case, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("${c.dir}/$folder")? { c.expect(!e.name.starts_with(".bedit-"), "${e.name} was left behind") }
+}
+
+fn plus(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+struct Ran { code: u8, out: str, err: str }
+
+fn Case.command(c: Case, argv: Vec<str>, env: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = c.dir.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.env = .Some(plus(["PATH=/usr/bin:/bin"], env))
+    cmd.timeout_ns = 60_000_000_000
+    let o = std.sys.Process.run_status(cmd)?
+    Ran { code: if o.status is .Code { code } { code } else { 255 }, out: o.stdout.clone(), err: o.stderr.clone() }
+}
+fn Case.bedit(c: Case, args: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [c.exe.clone()]
+    for a in args { argv.push(a.clone()) }
+    c.command(argv, ["BLOODTOOLS_TELEMETRY=0"])?
+}
+/// Runs and wants this exit status, with `word` somewhere in the answer.
+fn Case.want(mut c: Case, code: u8, word: str, args: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = c.bedit(args)?
+    c.expect(r.code == code && (r.out.contains(word) || r.err.contains(word)), "bedit ${std.text.join(args, " ")} gave ${r.code} ${std.json.encode("${r.out}${r.err}")}, not $code with ${std.json.encode(word)}")
+    r
+}
+
+const TWO: str = "int f(void) {\n\treturn 1;\n}\nint g(void) {\n\treturn 1;\n}\n"
+
+fn exact(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.txt", "one\ntwo $$x \\n 'q'\nthree\n")?
+    let _ = c.want(0, "a.txt: line 2, +1 -1", ["replace", "a.txt", "--old", "two $$x \\n 'q'", "--new", "zwei \"é\" $$1 \\1"])?
+    c.same("a.txt", "one\nzwei \"é\" $$1 \\1\nthree\n")?
+    let _ = c.want(0, "", ["replace", "a.txt", "--old=one\n", "--new="])?
+    c.same("a.txt", "zwei \"é\" $$1 \\1\nthree\n")?
+    c.clean(".")?
+}
+
+fn ambiguity(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    let _ = c.want(2, "2 times, on lines 2, 5", ["replace", "a.c", "--old", "return 1", "--new", "x"])?
+    c.same("a.c", TWO)?
+    c.put("aaa.txt", "aaa\n")?
+    let _ = c.want(2, "2 times", ["replace", "aaa.txt", "--old", "aa", "--new", "b"])?
+    let _ = c.want(2, "It is on lines 2, 5", ["replace", "a.c", "--old", "return 1", "--new", "x", "--line", "3"])?
+    let _ = c.want(0, "line 5", ["replace", "a.c", "--old", "return 1", "--new", "return 2", "--line", "5"])?
+    c.same("a.c", "int f(void) {\n\treturn 1;\n}\nint g(void) {\n\treturn 2;\n}\n")?
+    let _ = c.want(0, "+2 -2", ["replace", "a.c", "--old", "return", "--new", "exit", "--all"])?
+    c.same("a.c", "int f(void) {\n\texit 1;\n}\nint g(void) {\n\texit 2;\n}\n")?
+}
+
+fn near_match(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    let r = c.want(2, "only white space differs", ["replace", "a.c", "--old", "int g(void) {\n    return 1;\n}", "--new", "x"])?
+    c.expect(r.err.contains("closest: lines 4-6") && r.err.contains("5 file: \"\\treturn 1;\"") && r.err.contains("5 old:  \"    return 1;\""), "the hint is ${r.err}")
+    let _ = c.want(2, "closest: lines 4-4", ["replace", "a.c", "--old", "int g(int) {", "--new", "x"])?
+    let miss = c.want(2, "not in the file", ["replace", "a.c", "--old", "zebra crossing", "--new", "x"])?
+    c.expect(!miss.err.contains("closest"), "a hint out of nowhere: ${miss.err}")
+    c.same("a.c", TWO)?
+}
+
+/// `old` is in `before` more than once, and only the one in `symbol` may change.
+struct Scoped { name: str, before: str, symbol: str, old: str, new: str, after: str }
+
+fn scoped(mut c: Case, s: Scoped) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put(s.name, s.before)?
+    let _ = c.want(2, "times", ["replace", s.name.clone(), "--old", s.old.clone(), "--new", s.new.clone()])?
+    let _ = c.want(0, s.name, ["replace", s.name.clone(), "--symbol", s.symbol.clone(), "--old", s.old.clone(), "--new", s.new.clone()])?
+    c.same(s.name, s.after)?
+}
+
+fn symbol_blood(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let src = r##"fn a() -> str { let q = '"'; "}${pick("{")}" }
+fn P.go() needs { std.sys.Fs } {
+    let s = r#"}"#
+    step(1)
+}
+fn b() { step(1) }
+"##
+    scoped(mut c, Scoped { name: "a.blood", before: src.clone(), symbol: "P.go", old: "step(1)", new: "step(2)", after: src.replace("    step(1)", "    step(2)") })?
+}
+fn symbol_python(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let src = "class A:\n    def run(self):\n        \"\"\"def run(self):\n}\"\"\"\n        return 1\n\nclass B:\n    def run(self):\n        return 1\n# end\n"
+    scoped(mut c, Scoped { name: "a.py", before: src, symbol: "B.run", old: "return 1", new: "return 2", after: "class A:\n    def run(self):\n        \"\"\"def run(self):\n}\"\"\"\n        return 1\n\nclass B:\n    def run(self):\n        return 2\n# end\n" })?
+    let _ = c.want(2, "2 symbols are named run", ["replace", "a.py", "--symbol", "run", "--old", "return 2", "--new", "x"])?
+}
+fn symbol_script(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let src = "export class S {\n  save(): { a: number } { const r = /[}]/; return api(`}$${1}`) }\n  load = async () => {\n    return api(1)\n  }\n}\nexport const App = () => <p>Don't {api(1)}</p>\n"
+    scoped(mut c, Scoped { name: "a.tsx", before: src.clone(), symbol: "S.load", old: "api(1)", new: "api(2)", after: src.replace("    return api(1)", "    return api(2)") })?
+    scoped(mut c, Scoped { name: "b.ts", before: src.clone(), symbol: "App", old: "api(", new: "call(", after: src.replace("{api(1)}", "{call(1)}") })?
+}
+fn symbol_c(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let src = "int g(void);\n#define OPEN {\n/* int g(void) { */\nstatic int f(void) { return '}' + 1; }\nint\ng(void)\n{\n#ifdef A\n  if (a) {\n#else\n  if (b) {\n#endif\n    return 1; }\n}\n"
+    scoped(mut c, Scoped { name: "a.c", before: src.clone(), symbol: "g", old: "1; }", new: "2; }", after: src.replace("    return 1; }", "    return 2; }") })?
+}
+fn symbol_others(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    scoped(mut c, Scoped { name: "a.go", before: "func (a *A) Run() { x(`}`) }\nfunc (b *B) Run() { x(`}`) }\n", symbol: "B.Run", old: "x(", new: "y(", after: "func (a *A) Run() { x(`}`) }\nfunc (b *B) Run() { y(`}`) }\n" })?
+    scoped(mut c, Scoped { name: "a.rs", before: "impl A { fn run<'a>(&'a self) { x('}') } }\nimpl T for B { fn run(&self) { x('}') } }\n", symbol: "B::run", old: "x(", new: "y(", after: "impl A { fn run<'a>(&'a self) { x('}') } }\nimpl T for B { fn run(&self) { y('}') } }\n" })?
+    scoped(mut c, Scoped { name: "a.sh", before: "a() { echo \"it's }\"; }\nb() {\n  cat <<E\n}\nE\n  echo x\n}\necho x\n", symbol: "b", old: "echo", new: "printf", after: "a() { echo \"it's }\"; }\nb() {\n  cat <<E\n}\nE\n  printf x\n}\necho x\n" })?
+}
+fn symbol_refusals(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    c.put("bad.c", "int f(void) {\n")?
+    c.put("a.txt", "f\n")?
+    let _ = c.want(2, "it is elsewhere: line 4", ["replace", "a.c", "--symbol", "f", "--old", "int g", "--new", "x"])?
+    let _ = c.want(2, "no symbol is named h", ["replace", "a.c", "--symbol", "h", "--old", "1", "--new", "x"])?
+    let _ = c.want(2, "cannot tell where symbols end", ["replace", "bad.c", "--symbol", "f", "--old", "int", "--new", "x"])?
+    let _ = c.want(2, "does not know this file type", ["replace", "a.txt", "--symbol", "f", "--old", "f", "--new", "x"])?
+    c.same("a.c", TWO)?
+}
+
+fn by_lines(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n2\n3\n4\n5")?
+    c.put("text", "n1\nn2\n")?
+    let _ = c.want(0, "line 2", ["lines", "a", "--start", "2", "--end", "3", "--new-file", "text"])?
+    c.same("a", "1\nn1\nn2\n4\n5")?
+    let _ = c.want(0, "", ["lines", "a", "--start", "5", "--new", "five"])?
+    let _ = c.want(0, "", ["lines", "a", "--insert-after", "5", "--new", "six"])?
+    let _ = c.want(0, "", ["lines", "a", "--insert-before", "1", "--new", ""])?
+    c.same("a", "\n1\nn1\nn2\n4\nfive\nsix")?
+    let _ = c.want(0, "", ["lines", "a", "--start", "1", "--end", "4", "--delete"])?
+    c.same("a", "4\nfive\nsix")?
+    let _ = c.want(2, "the file has 3 lines", ["lines", "a", "--start", "3", "--end", "4", "--new", "x"])?
+    let _ = c.want(2, "before the start", ["lines", "a", "--start", "3", "--end", "2", "--delete"])?
+    let _ = c.want(2, "name the lines once", ["lines", "a", "--start", "3", "--insert-after", "2", "--new", "x"])?
+    let piped = c.command(["/bin/sh", "-c", "printf 'p\\nq\\n' | \"$$0\" lines a --insert-after 0 --stdin", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(piped.code == 0, piped.err)
+    c.same("a", "p\nq\n4\nfive\nsix")?
+}
+
+const BATCH: str = r#"[
+{"file":"a.c","op":"replace","symbol":"g","old":"return 1","new":"return 2"},
+{"file":"./a.c","op":"insert","start":1,"new":"// top"},
+{"file":"d/b.txt","op":"delete","start":2,"end":3},
+{"file":"d/b.txt","op":"lines","start":4,"end":4,"new":"four"},
+{"file":"d/b.txt","op":"insert","end":4,"new":"five"},
+{"file":"c.txt","op":"delete","old":" gone"},
+{"file":"c.txt","op":"replace","old":"x","new":"y","all":true}]"#
+
+fn batch_commit(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    c.put("d/b.txt", "1\n2\n3\n4\n")?
+    c.put("c.txt", "x gone x\n")?
+    c.put("spec.json", BATCH)?
+    let _ = c.want(0, "3 files", ["batch", "spec.json"])?
+    c.same("a.c", "// top\nint f(void) {\n\treturn 1;\n}\nint g(void) {\n\treturn 2;\n}\n")?
+    c.same("d/b.txt", "1\nfour\nfive\n")?
+    c.same("c.txt", "y y\n")?
+    c.clean(".")?
+    c.clean("d")?
+}
+
+fn batch_refusal(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n")?
+    c.put("b", "2\n")?
+    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"b","op":"replace","old":"3","new":"x"},{"file":"none","op":"delete","start":1},{"file":"b","op":"lines","start":9,"new":"x"}]"#)?
+    let r = c.want(2, "3 of 4 edits failed, so nothing was written", ["batch", "spec.json"])?
+    c.expect(r.err.contains("edit 1: b:") && r.err.contains("edit 2: none:") && r.err.contains("edit 3: b:"), "not every failure is named: ${r.err}")
+    c.put("spec.json", r#"[{"file":"a","op":"lines","start":1,"new":"x"},{"file":"./a","op":"replace","old":"1","new":"y"}]"#)?
+    let _ = c.want(2, "edits 0 and 1 change the same text", ["batch", "spec.json"])?
+    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x","symbl":"f"}]"#)?
+    let _ = c.want(2, "unknown field \"symbl\"", ["batch", "spec.json"])?
+    c.put("spec.json", "[")?
+    let _ = c.want(2, "not valid JSON", ["batch", "spec.json"])?
+    c.same("a", "1\n")?
+    c.same("b", "2\n")?
+}
+
+/// What goes wrong at the exchange number `at`, counted from 0.
+@derive(Copy, Eq)
+enum Fault {
+    /// The disk refuses.
+    Fail,
+    /// Another program writes into the target just before.
+    Write,
+    /// Another program puts a new file in place of the target just before.
+    Replace,
+    /// There is no exchange here at all, and the rename number `at` fails.
+    NoExchange,
+}
+
+layer Faulty(fault: Fault, at: u64, calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if fault is .NoExchange { fail std.sys.io_of(std.os.ENOTSUP, "") }
+        if calls.fetch_add(1, .Relaxed) == at {
+            match fault {
+                .Write => {
+                    let fd = std.sys.Fs.open(to, .Truncate)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.write_all(fd, "theirs\n")?
+                },
+                .Replace => std.sys.Fs.write_atomic(to, "theirs\n")?,
+                _ => fail std.sys.io_of(std.os.EIO, ""),
+            }
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if fault is .NoExchange && calls.fetch_add(1, .Relaxed) == at { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+fn attempt(dir: str, edits: Vec<Edit>, fault: Fault, at: u64, calls: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    provide { Faulty(fault, at, calls) } {
+        try { let _ = apply(Access.open([dir.clone()], true)?, edits, false)?; 0 } catch {
+            Rejected { errors, checked } => Rejected { errors: errors.clone(), checked }.exit(),
+            Refusal { .. } => 99,
+        }
+    }
+}
+
+fn with_fault(mut c: Case, fault: Fault, at: u64, code: u8) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let names: [str; 3] = ["a", "d/b", "e/c"]
+    let inodes: Vec<u64> = []
+    for n in names { c.put(n, "old $n\n")?; inodes.push(std.sys.Fs.lstat("${c.dir}/$n")?.inode) }
+    let edits = [Edit { file: n.clone(), op: .Replace, old: "old", text: "new" } for n in names]
+    let calls = std.sync.Atomic.new(0u64)
+    let got = attempt(c.dir, edits, fault, at, calls)
+    c.expect(got == code, "exit $got in place of $code")
+    c.expect(calls.load(.Relaxed) > at, "the fault never struck")
+    for i in 0..3 {
+        let theirs = i == at && (fault is .Write | .Replace)
+        c.same(names[i], if code == 0 { "new ${names[i]}\n" } else if theirs { "theirs\n" } else { "old ${names[i]}\n" })?
+        if code != 0 && !theirs { c.expect(std.sys.Fs.lstat("${c.dir}/${names[i]}")?.inode == inodes[i], "${names[i]} is a copy, not the original") }
+    }
+    c.clean(".")?
+    c.clean("d")?
+    c.clean("e")?
+}
+
+fn rollback_disk(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } { for at in 0..3 { with_fault(mut c, .Fail, at, 5)? } }
+fn rollback_race(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    for at in 0..3 { with_fault(mut c, .Write, at, 4)?; with_fault(mut c, .Replace, at, 4)? }
+}
+fn rollback_plain(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    for at in 0..3 { with_fault(mut c, .NoExchange, at, 5)? }
+    // The fourth rename never comes, so this one succeeds.
+    for n in ["a", "d/b", "e/c"] { c.put(n, "old $n\n")? }
+    let calls = std.sync.Atomic.new(0u64)
+    c.expect(attempt(c.dir, [Edit { file: "a", op: .Replace, old: "old", text: "new" }], .NoExchange, 99, calls) == 0, "no edit without an exchange")
+    c.same("a", "new a\n")?
+    c.clean(".")?
+}
+/// A real refusal by the system: the folder of the last file takes no new names.
+fn rollback_folder(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n")?
+    c.put("shut/b", "1\n")?
+    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"shut/b","op":"replace","old":"1","new":"x"}]"#)?
+    let _ = c.command(["/bin/chmod", "500", "shut"], [])?
+    let root = c.command(["/usr/bin/id", "-u"], [])?.out.trim() == "0"
+    let r = c.bedit(["batch", "spec.json"])?
+    let _ = c.command(["/bin/chmod", "700", "shut"], [])?
+    if root { return }
+    c.expect(r.code == 2 && r.err.contains("no permission"), "${r.code} ${r.err}")
+    c.same("a", "1\n")?
+    c.same("shut/b", "1\n")?
+    c.clean(".")?
+}
+
+fn stale(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n")?
+    let hash = digest("1\n")
+    let short: str = hash[0..12].clone()
+    let r = c.want(0, "", ["replace", "a", "--old", "1", "--new", "2", "--check-sha256", hash.clone(), "--json"])?
+    c.expect(r.out.contains(digest("2\n")), "the answer lacks the new sha256: ${r.out}")
+    let _ = c.want(4, "not the version you read", ["replace", "a", "--old", "2", "--new", "3", "--check-sha256", hash])?
+    let _ = c.want(4, "not the version you read", ["lines", "a", "--start", "1", "--delete", "--check-sha256", short])?
+    let _ = c.want(2, "12 to 64 hex digits", ["lines", "a", "--start", "1", "--delete", "--check-sha256", "abc"])?
+    c.same("a", "2\n")?
+}
+
+/// Twenty processes edit one file at once. An edit that says it is done is in the file, and any other is not.
+fn no_lost_edit(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { for _ in 0..6 { writers_at_once(mut c)? } }
+
+fn writers_at_once(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text: str = ""
+    for i in 0..20 { text.push("line-$i.\n") }
+    c.put("a", text)?
+    let r = c.command(["/bin/sh", "-c", "i=0; while [ $$i -lt 20 ]; do (\"$$0\" replace a --old \"line-$$i.\" --new \"done-$$i.\" >/dev/null 2>&1; echo \"$$i:$$?\") & i=$$((i+1)); done; wait", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    let now = c.see("a")?
+    c.expect(now.lines().len() == 20, "the file has ${now.lines().len()} lines")
+    let done: u64 = 0
+    for line in r.out.lines() {
+        let cut = line.find(":") ?? 0
+        let ok = line[cut + 1..] == "0"
+        if ok { done += 1 }
+        let n = line[0..cut].clone()
+        c.expect(now.contains("${if ok { "done" } else { "line" }}-$n.\n"), "process $line disagrees with the file")
+        c.expect(ok || line[cut + 1..] == "4", "process $line")
+    }
+    c.expect(done > 0, "no process succeeded")
+    c.clean(".")?
+}
+
+fn dry_run(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    let before = (std.sys.Fs.lstat("${c.dir}/a.c")?, std.sys.Fs.lstat(c.dir)?)
+    let r = c.want(0, "", ["replace", "a.c", "--symbol", "g", "--old", "return 1", "--new", "return 2", "--dry-run"])?
+    c.expect(r.out == "--- a/a.c\n+++ b/a.c\n@@ -2,5 +2,5 @@\n \treturn 1;\n }\n int g(void) {\n-\treturn 1;\n+\treturn 2;\n }\ndry run, nothing written: 1 file, 1 hunk, +1 -1\n", "the diff is ${r.out}")
+    c.expect(before.0 == std.sys.Fs.lstat("${c.dir}/a.c")? && before.1 == std.sys.Fs.lstat(c.dir)?, "the disk was touched")
+    c.same("a.c", TWO)?
+    // The system's own patch program reads the diff the same way.
+    c.put("spec.json", r#"[{"file":"a.c","op":"replace","old":"return","new":"exit\n\t","all":true},{"file":"a.c","op":"insert","end":6,"new":"// end"},{"file":"b","op":"lines","start":2,"new":"zwei"}]"#)?
+    c.put("b", "1\n2")?
+    let d = c.want(0, "", ["batch", "spec.json", "--dry-run"])?
+    c.put("d.patch", d.out)?
+    if !std.sys.Fs.exists("/usr/bin/patch")? { return }
+    let p = c.command(["/usr/bin/patch", "-p1", "-i", "d.patch"], [])?
+    let by_patch = "${c.see("a.c")?}|${c.see("b")?}"
+    c.put("a.c", TWO)?
+    c.put("b", "1\n2")?
+    let _ = c.want(0, "", ["batch", "spec.json"])?
+    c.expect(p.code == 0 && by_patch == "${c.see("a.c")?}|${c.see("b")?}", "patch disagrees: ${std.json.encode(by_patch)} ${p.out}")
+}
+
+fn links(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("repo/real.txt", "1\n")?
+    c.put("repo/.git/config", "1\n")?
+    c.put("repo/keys/server.key", "1\n")?
+    c.put("away/file.txt", "1\n")?
+    std.sys.Fs.symlink("real.txt", "${c.dir}/repo/inside.txt")?
+    std.sys.Fs.symlink("../away/file.txt", "${c.dir}/repo/outside.txt")?
+    std.sys.Fs.symlink("../away", "${c.dir}/repo/folder")?
+    std.sys.Fs.symlink("keys/server.key", "${c.dir}/repo/notes.txt")?
+    let old: Vec<str> = ["--root", "repo", "--old", "1", "--new", "2"]
+    for (name, code) in [("inside.txt", 0u8), ("outside.txt", 3), ("folder/file.txt", 3), ("notes.txt", 3), ("../away/file.txt", 3), ("${c.dir}/away/file.txt", 3)] {
+        let _ = c.want(code, "", plus(["replace", name.clone()], old))?
+    }
+    c.same("repo/real.txt", "2\n")?
+    c.expect(std.sys.Fs.lstat("${c.dir}/repo/inside.txt")?.kind is .Symlink, "the link became a file")
+    c.same("away/file.txt", "1\n")?
+    c.same("repo/keys/server.key", "1\n")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str("${c.dir}/repo/keys/server.key"), std.path.OsPath.from_str("${c.dir}/repo/hard.txt"))?
+    let _ = c.want(3, "hard links", plus(["replace", "hard.txt"], old))?
+}
+
+fn secrets(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n")?
+    for name in [".env", ".env.local", "tls/server.key", "tls/server.pem", ".git/hooks/pre-commit", ".git/config", "home/.ssh/config", "x/.GIT/HOOKS/y"] {
+        c.put(name, "SECRET=1\n")?
+        let r = c.want(3, "off limits", ["replace", name.clone(), "--old", "nothing like it", "--new", "2"])?
+        c.expect(!r.err.contains("SECRET"), "the answer shows the secret")
+        let _ = c.want(3, "off limits", ["replace", "${c.dir}/$name", "--old", "1", "--new", "2"])?
+        let _ = c.want(3, "off limits", ["lines", name.clone(), "--start", "1", "--new", "2"])?
+        let _ = c.want(3, "off limits", ["lines", "a", "--start", "1", "--new-file", name.clone()])?
+        c.put("spec.json", "[{\"file\":\"a\",\"op\":\"replace\",\"old\":\"1\",\"new\":\"2\"},{\"file\":\"$name\",\"op\":\"delete\",\"start\":1}]")?
+        let _ = c.want(3, "off limits", ["batch", "spec.json"])?
+        c.same(name, "SECRET=1\n")?
+    }
+    c.same("a", "1\n")?
+}
+
+fn modes(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for (mode, bits) in [("755", 493u16), ("600", 384), ("664", 436)] {
+        c.put("m", "1\n")?
+        let _ = c.command(["/bin/chmod", mode.clone(), "m"], [])?
+        let r = c.command(["/bin/sh", "-c", "umask 077; \"$$0\" replace m --old 1 --new 2", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+        let now = std.sys.Fs.lstat("${c.dir}/m")?.mode & 4095
+        c.expect(r.code == 0 && now == bits, "mode $mode became $now")
+    }
+    let _ = c.command(["/bin/chmod", "444", "m"], [])?
+    let _ = c.want(2, "read-only", ["replace", "m", "--old", "2", "--new", "3"])?
+    c.same("m", "2\n")?
+}
+
+fn line_ends(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "one\r\ntwo\r\nthree\r\n")?
+    let _ = c.want(0, "", ["replace", "a", "--old", "one\ntwo", "--new", "1\n2\n2b"])?
+    let _ = c.want(0, "", ["lines", "a", "--insert-after", "4", "--new", "four\nfive"])?
+    let _ = c.want(0, "", ["replace", "a", "--old", "three", "--new", "3\n3b"])?
+    c.same("a", "1\r\n2\r\n2b\r\n3\r\n3b\r\nfour\r\nfive\r\n")?
+    c.put("b", "one\ntwo")?
+    let _ = c.want(0, "", ["replace", "b", "--old", "one\r\ntwo", "--new", "1\n2"])?
+    c.same("b", "1\n2")?
+}
+
+fn odd_files(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("empty", "")?
+    let _ = c.want(0, "", ["lines", "empty", "--insert-after", "0", "--new", "first"])?
+    c.same("empty", "first\n")?
+    std.sys.Fs.write_atomic("${c.dir}/latin", b"caf\xe9 1\n")?
+    let _ = c.want(0, "", ["replace", "latin", "--old", " 1", "--new", " 2"])?
+    c.expect(std.bytes.cmp(std.sys.Fs.read("${c.dir}/latin")?, b"caf\xe9 2\n") is .Equal, "bytes outside the edit changed")
+    c.put("bin", "1\0\n")?
+    let _ = c.want(2, "binary", ["replace", "bin", "--old", "1", "--new", "2"])?
+    let _ = c.want(3, "not a regular file", ["replace", ".", "--root", "/", "--old", "1", "--new", "2"])?
+    let _ = c.want(2, "no such file", ["replace", "none", "--old", "1", "--new", "2"])?
+    c.put("-dash b", "1\n")?
+    let _ = c.want(0, "", ["replace", "--old", "1", "--new", "--new", "--", "-dash b"])?
+    c.same("-dash b", "--new\n")?
+}
+
+const CALLS: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":"r","method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"a.c","symbol":"g","old":"return 1","new":"return \"2\""}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_lines","arguments":{"file":"a.c","insert_after":0,"new":"// top"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"file":"a.c","op":"replace","old":"int f","new":"long f"},{"file":"b","op":"delete","start":1}]}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"dry_run":true,"edits":[{"file":"b","op":"insert","end":1,"new":"2"}]}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":".env","old":"a","new":"b"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"b","old":"a","new":"b","simbol":"x"}}}
+{"jsonrpc":"2.0","id":9,"method":"nope"}
+{broken
+{"jsonrpc":"2.0","id":10,"method":"ping"}"#
+
+fn over_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    c.put("b", "1\nx\n")?
+    c.put("calls", CALLS)?
+    let r = c.command(["/bin/sh", "-c", "\"$$0\" mcp --root . < calls", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    let answers = r.out.lines()
+    c.expect(r.code == 0 && answers.len() == 11, "${r.code}, ${answers.len()} answers: ${r.err}")
+    if c.wrong != "" { return }
+    for line in answers { c.expect((std.json.Value.parse(line) ?? .Null).is_object(), "no JSON: $line") }
+    let words: [str; 11] = ["\"protocolVersion\":\"2025-03-26\"", "\"bedit_batch\"", "\"id\":\"r\"", "\"isError\":false", "2 files", "+2", "off limits", "unknown field", "-32601", "-32700", "\"id\":10"]
+    for i in 0..11 { c.expect(answers[i].contains(words[i]), "answer $i is ${answers[i]}") }
+    c.expect(answers[6].contains("\"isError\":true") && answers[7].contains("\"isError\":true"), "an error is no error")
+    c.same("a.c", "// top\nlong f(void) {\n\treturn 1;\n}\nint g(void) {\n\treturn \"2\";\n}\n")?
+    c.same("b", "x\n")?
+}
+
+fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n")?
+    for op in ["replace", "lines", "batch", "mcp", "torture-check"] {
+        let help = c.want(0, "Usage: bedit $op", [op.clone(), "--help"])?
+        c.expect(help.err == "" && help.out.contains("--json"), "the help of $op")
+        let _ = c.want(2, "unknown flag --bogus", [op.clone(), "a", "--bogus"])?
+        let json = c.want(2, "unknown flag --bogus", [op.clone(), "--json", "--bogus=1"])?
+        c.expect(json.out.starts_with("{\"ok\":false,\"exit\":2"), "no JSON error from $op")
+    }
+    let _ = c.want(2, "Did you mean --dry-run?", ["replace", "a", "--dryrun"])?
+    let _ = c.want(2, "--old is there twice", ["replace", "a", "--old", "1", "--old", "1"])?
+    let _ = c.want(2, "--new TEXT is missing", ["replace", "a", "--old", "1"])?
+    let _ = c.want(2, "--new needs a value", ["replace", "a", "--old", "1", "--new"])?
+    let _ = c.want(2, "\"b\" is too much", ["replace", "a", "b", "--old", "1", "--new", "2"])?
+    let _ = c.want(2, "unknown command \"sed\"", ["sed"])?
+    let _ = c.want(2, "no command", [])?
+    let _ = c.want(0, "bedit $VERSION", ["--version"])?
+    let _ = c.want(0, "torture-check", ["--help"])?
+    c.same("a", "1\n")?
+}
+
+fn json_answers(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    let calls: Vec<Vec<str>> = [
+        ["replace", "a.c", "--old", "  return 1;\n", "--new", "x", "--json"], ["replace", "a.c", "--old", "1", "--new", "2", "--json"],
+        ["replace", "a.c", "--old", "1", "--new", "2", "--all", "--dry-run", "--json"], ["replace", "a.c", "--old", "1", "--new", "2", "--all", "--json"],
+    ]
+    for args in calls {
+        let r = c.bedit(args)?
+        let v = std.json.Value.parse(r.out) ?? .Null
+        c.expect(v.is_object() && r.err == "", "no JSON: ${r.out}${r.err}")
+        c.expect((v.get("ok") ?? .Null).as_bool() == Option.Some(r.code == 0), "ok disagrees with exit ${r.code}")
+        if r.code != 0 {
+            let e = (v.get("errors") ?? .Null).at(0) ?? .Null
+            c.expect((v.get("exit") ?? .Null).as_u64() == Option.Some(r.code.to_u64()) && (e.get("file") ?? .Null).as_str() == Option.Some("a.c"), "the error is ${r.out}")
+        } else { c.expect((v.get("added") ?? .Null).as_u64() == Option.Some(2), "the count is wrong: ${r.out}") }
+    }
+}
+
+fn telemetry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "1\n")?
+    let log = "${c.dir}/log.jsonl"
+    let first = c.command([c.exe.clone(), "replace", "a", "--old", "1", "--new", "private-word"], ["BLOODTOOLS_TELEMETRY_FILE=$log"])?
+    let second = c.command([c.exe.clone(), "lines", "a", "--start", "9", "--delete"], ["BLOODTOOLS_TELEMETRY_FILE=$log"])?
+    let _ = c.command([c.exe.clone(), "replace", "a", "--old", "x", "--new", "y"], ["BLOODTOOLS_TELEMETRY_FILE=$log", "BLOODTOOLS_TELEMETRY=0"])?
+    let lines = c.see("log.jsonl")?.lines()
+    c.expect(lines.len() == 2, "${lines.len()} records for 2 calls")
+    if c.wrong != "" { return }
+    c.expect(!lines[0].contains("private-word"), "the record holds an argument")
+    let outs = [first.out.len(), second.out.len()]
+    let codes = [first.code, second.code]
+    let names: [str; 2] = ["replace", "lines"]
+    for i in 0..2 {
+        let v = std.json.Value.parse(lines[i]) ?? .Null
+        let bytes = outs[i]
+        c.expect((v.get("tool") ?? .Null).as_str() == Option.Some("bedit") && ((v.get("cmd") ?? .Null).as_str() ?? "") == names[i], "the names in ${lines[i]}")
+        c.expect((v.get("exit") ?? .Null).as_u64() == Option.Some(codes[i].to_u64()), "the exit in ${lines[i]}")
+        c.expect((v.get("out_bytes") ?? .Null).as_u64() == Option.Some(bytes) && (v.get("est_tokens") ?? .Null).as_u64() == Option.Some((bytes + 3) / 4), "the bytes in ${lines[i]}")
+        c.expect(((v.get("rss_kb") ?? .Null).as_u64() ?? 0) > 0 && !((v.get("project") ?? .Null).is_null()), "the rest of ${lines[i]}")
+    }
+}
+
+/// One record for each tool call, none for other messages and none for the life of the server.
+fn telemetry_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.c", TWO)?
+    c.put("b", "1\nx\n")?
+    c.put("calls", "$CALLS\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"private_tool\",\"arguments\":{}}}\n")?
+    let log = "BLOODTOOLS_TELEMETRY_FILE=${c.dir}/log.jsonl"
+    let server: Vec<str> = ["/bin/sh", "-c", "\"$$0\" mcp --root . < calls", c.exe.clone()]
+    let answers = c.command(server, [log.clone()])?.out.lines()
+    let rows = c.see("log.jsonl")?.lines()
+    // The calls of `CALLS` in order: the line of the answer, the command and the exit.
+    let want: [(u64, str, u64); 6] = [(2, "mcp-replace", 0), (3, "mcp-lines", 0), (4, "mcp-batch", 0), (5, "mcp-batch", 0), (6, "mcp-replace", 1), (7, "mcp-replace", 1)]
+    c.expect(answers.len() == 12 && rows.len() == want.len(), "${rows.len()} records and ${answers.len()} answers for ${want.len()} calls")
+    if c.wrong != "" { return }
+    for i in 0..want.len() {
+        let v = std.json.Value.parse(rows[i]) ?? .Null
+        let bytes = answers[want[i].0].len() + 1
+        c.expect(((v.get("cmd") ?? .Null).as_str() ?? "") == want[i].1 && (v.get("exit") ?? .Null).as_u64() == Option.Some(want[i].2), "record $i is ${rows[i]}")
+        c.expect((v.get("out_bytes") ?? .Null).as_u64() == Option.Some(bytes), "record $i counts other bytes than $bytes: ${rows[i]}")
+        let us = (v.get("us") ?? .Null).as_u64() ?? 0
+        c.expect(us > 0 && us < 1_000_000, "record $i took $us us")
+    }
+    let off = c.command(server, [log, "BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(off.code == 0 && c.see("log.jsonl")?.lines().len() == rows.len(), "a record in spite of BLOODTOOLS_TELEMETRY=0")
+}
+
+/// Generous limits, because the machine may be busy. The printed figure is the point.
+fn speed(mut c: Case) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let spec: Vec<str> = []
+    for i in 0..5 { c.put("f$i.c", TWO)?; spec.push("{\"file\":\"f$i.c\",\"op\":\"replace\",\"symbol\":\"g\",\"old\":\"return 1\",\"new\":\"return 1 \"}") }
+    c.put("one.c", TWO)?
+    c.put("spec.json", "[${std.text.join(spec, ",")}]")?
+    let one: Vec<u64> = []
+    let five: Vec<u64> = []
+    for _ in 0..41 {
+        let a = std.perf.now_ns()
+        let _ = c.want(0, "", ["replace", "one.c", "--symbol", "g", "--old", "return 1", "--new", "return 1 "])?
+        let b = std.perf.now_ns()
+        let _ = c.want(0, "", ["batch", "spec.json"])?
+        one.push(b - a)
+        five.push(std.perf.now_ns() - b)
+    }
+    one.sort()
+    five.sort()
+    c.expect(one[20] < 30_000_000 && five[20] < 60_000_000, "far too slow")
+    "one file ${one[20] / 1000} us, five files ${five[20] / 1000} us (median of 41 cold runs)"
+}
+
+const CHECKS: [str; 29] = [
+    "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
+    "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
+    "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
+    "sha256 guards a stale edit", "twenty writers lose nothing", "dry run leaves the disk alone", "links", "secrets", "file modes",
+    "CRLF", "odd files", "MCP round trip", "usage errors", "JSON answers", "telemetry", "telemetry of MCP calls",
+]
+
+fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    match i {
+        0 => exact(mut c)?, 1 => ambiguity(mut c)?, 2 => near_match(mut c)?, 3 => symbol_blood(mut c)?, 4 => symbol_python(mut c)?,
+        5 => symbol_script(mut c)?, 6 => symbol_c(mut c)?, 7 => symbol_others(mut c)?, 8 => symbol_refusals(mut c)?, 9 => by_lines(mut c)?,
+        10 => batch_commit(mut c)?, 11 => batch_refusal(mut c)?, 12 => rollback_disk(mut c)?, 13 => rollback_race(mut c)?,
+        14 => rollback_plain(mut c)?, 15 => rollback_folder(mut c)?, 16 => stale(mut c)?, 17 => no_lost_edit(mut c)?, 18 => dry_run(mut c)?,
+        19 => links(mut c)?, 20 => secrets(mut c)?, 21 => modes(mut c)?, 22 => line_ends(mut c)?, 23 => odd_files(mut c)?,
+        24 => over_mcp(mut c)?, 25 => usage_errors(mut c)?, 26 => json_answers(mut c)?, 27 => telemetry(mut c)?, _ => telemetry_mcp(mut c)?,
+    }
+}
+
+@derive(std.Json)
+struct SuiteJson { ok: bool, passed: u64, total: u64, failed: Vec<str>, speed: str }
+
+fn torture(json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let failed: Vec<str> = []
+    let speed_note: str = ""
+    for i in 0..=CHECKS.len() {
+        let tmp = std.r#test.TempDir.with_prefix("bedit")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let c = Case { exe: exe.clone(), dir: tmp.path().clone() }
+        let name = if i < CHECKS.len() { CHECKS[i] } else { "speed" }
+        try { if i < CHECKS.len() { run_check(i, mut c)? } else { speed_note = speed(mut c)? } } catch {
+            std.sys.IoError { path, kind } => c.expect(false, "${kind.message()} at $path")
+        }
+        if c.wrong != "" { failed.push("$name: ${c.wrong}") }
+        if !json { std.sys.Stdio.write_out("${if c.wrong == "" { "ok  " } else { "FAIL" }} ${i + 1} $name${if i == CHECKS.len() { ": $speed_note" } else { "" }}${if c.wrong == "" { "" } else { "\n     ${c.wrong}" }}\n")? }
+    }
+    let total = CHECKS.len() + 1
+    let passed = total - failed.len()
+    let ok = failed.len() == 0
+    std.sys.Stdio.write_out(if json { "${std.json.encode(SuiteJson { ok, passed, total, failed, speed: speed_note })}\n" } else { "$passed/$total checks passed\n" })?
+    if ok { 0 } else { 1 }
+}

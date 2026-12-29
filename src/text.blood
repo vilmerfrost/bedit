@@ -1,0 +1,139 @@
+namespace bedit
+
+// Lines, line ends, exact search and the nearest match for an error. All of it works on bytes.
+
+pub struct Lines { starts: Vec<u64>, len: u64 }
+
+pub fn Lines.of(src: [u8]) -> Lines {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < src.len() { starts.push(at); at = line_end(src, at) + 1 }
+    Lines { starts, len: src.len() }
+}
+pub fn Lines.count(l: Lines) -> u64 { l.starts.len() }
+/// Offset of the first byte of line `n`, counted from 1.
+pub fn Lines.begin(l: Lines, n: u64) -> u64 { if n > l.starts.len() { l.len } else { l.starts[n - 1] } }
+/// Offset behind line `n` and its line end.
+pub fn Lines.end(l: Lines, n: u64) -> u64 { if n < l.starts.len() { l.starts[n] } else { l.len } }
+/// The line that holds byte `at`.
+pub fn Lines.at(l: Lines, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.starts.len()
+    while lo < hi { let mid = (lo + hi) / 2; if l.starts[mid] <= at { lo = mid + 1 } else { hi = mid } }
+    std.num.max(lo, 1)
+}
+
+/// Whether the line at `at` ends in CRLF. The last line follows the one before it.
+fn crlf_at(src: [u8], at: u64) -> bool {
+    let end = line_end(src, at)
+    if end == src.len() {
+        end = std.bytes.rfind_byte(src[0..std.num.min(at, src.len())], '\n') ?? return false
+    }
+    end > 0 && src[end - 1] == '\r'
+}
+
+/// `text` with every line end written as CRLF.
+fn to_crlf(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        if text[i] == '\n' && (i == 0 || text[i - 1] != '\r') { out.push('\r') }
+        out.push(text[i])
+    }
+    out
+}
+fn to_lf(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { if !(text[i] == '\r' && i + 1 < text.len() && text[i + 1] == '\n') { out.push(text[i]) } }
+    out
+}
+fn has_byte(src: [u8], b: u8) -> bool { std.bytes.find_byte(src, 0, src.len(), b) < src.len() }
+
+/// Offsets of `needle` in `src[lo..hi]`. With `apart` they do not overlap; without it every place counts, so
+/// that a match that overlaps itself is still ambiguous.
+fn matches(src: [u8], lo: u64, hi: u64, needle: [u8], apart: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = lo
+    while at + needle.len() <= hi {
+        let hit = std.bytes.find(src, at, hi, needle)
+        if hit + needle.len() > hi { break }
+        out.push(hit)
+        at = hit + if apart { needle.len() } else { 1u64 }
+    }
+    out
+}
+
+/// A line without any white space.
+fn squash(line: [u8]) -> Vec<u8> { [b for b in line if b != ' ' && b != '\t' && b != '\r' && b != '\n'] }
+
+/// How alike two lines are, 0 to 100, by the pairs of letters they share.
+fn likeness(a: [u8], b: [u8]) -> u64 {
+    if std.bytes.cmp(a, b) is .Equal { return 100 }
+    if a.len() < 2 || b.len() < 2 || a.len() > 4000 || b.len() > 4000 { return 0 }
+    let (short, long) = (std.num.min(a.len(), b.len()), std.num.max(a.len(), b.len()))
+    if short * 4 < long { return 0 }
+    let seen = Vec.filled<u32>(1024, 0)
+    for i in 1..a.len() { let k = (a[i - 1].to_u64() * 31 + a[i].to_u64()) % 1024; seen[k] += 1 }
+    let same: u64 = 0
+    for i in 1..b.len() {
+        let k = (b[i - 1].to_u64() * 31 + b[i].to_u64()) % 1024
+        if seen[k] > 0 { seen[k] -= 1; same += 1 }
+    }
+    std.num.min(same * 200 / (a.len() + b.len() - 2), 99)
+}
+
+@derive(std.Json)
+pub struct Differs { line: u64, file: str, old: str }
+
+/// The place in the file that looks most like the text that was not found.
+@derive(std.Json)
+pub struct Near { start: u64, end: u64, alike: u64, whitespace_only: bool, differs: Vec<Differs> }
+
+fn shown(line: [u8]) -> str {
+    let end = line.len()
+    while end > 0 && line[end - 1] == '\n' { end -= 1 }
+    let s = std.text.from_utf8_lossy(line[0..end])
+    if s.len() > 240 { "${s[0..s.floor_char_boundary(240)]}…" } else { s }
+}
+
+fn nearest(src: [u8], lines: Lines, lo: u64, hi: u64, old: [u8]) -> Option<Near> {
+    if hi <= lo { return .None }
+    let ol = Lines.of(old)
+    let first: u64 = 1
+    let last = ol.count()
+    while first <= last && squash(old[ol.begin(first)..ol.end(first)]).len() == 0 { first += 1 }
+    while last > first && squash(old[ol.begin(last)..ol.end(last)]).len() == 0 { last -= 1 }
+    if first > last { return .None }
+    let want = [squash(old[ol.begin(n)..ol.end(n)]) for n in first..=std.num.min(last, first + 199)]
+    // The longest line says most about the place.
+    let key: u64 = 0
+    for i in 0..want.len() { if want[i].len() > want[key].len() { key = i } }
+    let top = lines.at(lo)
+    let bottom = lines.at(hi - 1)
+    let best: u64 = 0
+    let best_at: u64 = 0
+    for n in top..=bottom {
+        let score = likeness(want[key], squash(src[lines.begin(n)..lines.end(n)]))
+        if score < 40 || n < top + key { continue }
+        let start = n - key
+        let sum: u64 = 0
+        for i in 0..want.len() {
+            if start + i > bottom { break }
+            sum += if i == key { score } else { likeness(want[i], squash(src[lines.begin(start + i)..lines.end(start + i)])) }
+        }
+        if sum > best { best = sum; best_at = start }
+    }
+    if best_at == 0 || best / want.len() < 40 { return .None }
+    let near = Near { start: best_at, end: std.num.min(best_at + want.len() - 1, bottom), alike: best / want.len(), whitespace_only: true, differs: [] }
+    for i in 0..want.len() {
+        let n = best_at + i
+        let have: [u8] = if n <= bottom { src[lines.begin(n)..lines.end(n)] } else { src[0..0] }
+        let ask = old[ol.begin(first + i)..ol.end(first + i)]
+        let (a, b) = (shown(to_lf(have)), shown(to_lf(ask)))
+        if a == b { continue }
+        if !(std.bytes.cmp(squash(have), want[i]) is .Equal) { near.whitespace_only = false }
+        // The first and last line of the text may be parts of a line.
+        if (i == 0 && a.ends_with(b)) || (i + 1 == want.len() && a.starts_with(b)) { continue }
+        if near.differs.len() < 6 { near.differs.push(Differs { line: n, file: a, old: b }) }
+    }
+    .Some(near)
+}

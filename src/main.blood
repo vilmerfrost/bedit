@@ -1,0 +1,61 @@
+namespace bedit
+
+/// Counts what reaches standard output, for telemetry, and passes everything on.
+priv layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+/// A constant label. An unknown word never reaches the log.
+priv fn telemetry_command(args: Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    match args[0] {
+        "--help" | "-h" => "help",
+        "--version" | "-V" => "version",
+        "replace" => "replace",
+        "lines" => "lines",
+        "batch" => "batch",
+        "mcp" => "mcp",
+        "torture-check" => "torture-check",
+        _ => "",
+    }
+}
+
+priv fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for b in std.os.args_bytes() { out.push(b.to_str() ?? return .None) }
+    .Some(out)
+}
+
+priv fn counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, btelemetry.TelemetrySys } {
+    provide { CountStdout(total) } {
+        try {
+            if args.contains("torture-check") && args[0] == "torture-check" && args.contains("--all") && !args.contains("--help") && !args.contains("-h") {
+                let ok = try { check_shape(parse(args)?)?; true } catch { Refusal { .. } => false }
+                if ok { return torture(args.contains("--json"))? }
+            }
+            run(args)?
+        } catch { std.sys.IoError { path: _, kind } => { std.sys.Stdio.eprintln("bedit: cannot write the answer: ${kind.message()}"); 5 } }
+    }
+}
+
+/// Whether this is `bedit mcp` in earnest, neither its help nor a usage error.
+priv fn serves(args: Vec<str>) -> bool {
+    if args.is_empty() || args[0] != "mcp" { return false }
+    try { let a = parse(args)?; check_shape(a)?; !a.flags.contains("--help") } catch { Refusal { .. } => false }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let .Some(args) = read_args() else { std.sys.Stdio.eprintln("bedit: an argument is not UTF-8 text"); return 2 }
+        let span = btelemetry.begin("bedit", telemetry_command(args))
+        let total = std.sync.Atomic.new(0u64)
+        let code = counted(args, total)
+        // The server has recorded its calls. Its own lifetime says nothing.
+        if !serves(args) { btelemetry.finish_with_bytes(span, total.load(.Relaxed), code) }
+        code
+    }
+}

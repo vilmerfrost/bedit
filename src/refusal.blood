@@ -1,0 +1,20 @@
+namespace bedit
+
+/// Why an edit was not made. `edit` is its position in a batch, from 0.
+pub struct Refusal {
+    code: str, message: str, file: str = "", edit: u64 = 0,
+    lines: Vec<u64> = [],
+    near: Option<Near> = .None,
+}
+
+pub fn Refusal.new(code: str, message: str) -> Refusal { Refusal { code: code.clone(), message: message.clone() } }
+
+/// 2: the request does not fit the file. 3: the file is off limits. 4: the file changed. 5: the disk failed.
+pub fn Refusal.exit(e: Refusal) -> u8 {
+    match e.code {
+        "secret" | "outside" | "not_regular" | "hard_link" => 3,
+        "sha256_mismatch" | "changed" => 4,
+        "io" => 5,
+        _ => 2,
+    }
+}

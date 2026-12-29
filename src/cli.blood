@@ -1,0 +1,243 @@
+namespace bedit
+
+const VERSION: str = "1.0.0"
+
+const HELP: str = r#"bedit 1.0.0: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
+  bedit replace src/app.ts --symbol save --old 'retry(1)' --new 'retry(3)'
+  bedit lines notes.md --insert-after 12 --new 'one more line'
+  bedit batch edits.json --dry-run
+
+Commands
+  replace        exact text in one file, or in one function or class
+  lines          replace, insert or delete lines by number
+  batch          many edits in many files, all or nothing
+  mcp            the same three as MCP tools on standard input and output
+  torture-check  test this binary on this machine
+bedit COMMAND --help explains the flags. bedit --version prints the version.
+
+Files must lie in the repository around the working folder, or in --root DIR.
+Secrets (.env, *.pem, *.key, ..), .git and links out of the root are off limits.
+
+Exit 0 done, 1 a torture check failed, 2 the request does not fit the file, 3 off limits,
+4 the file is not the version you read, 5 the disk failed. After 2, 3 and 4 no file has changed.
+"#
+
+const REPLACE_HELP: str = r#"Replace exact text in one file.
+  bedit replace src/app.ts --old 'retry(1)' --new 'retry(3)'
+  bedit replace src/app.ts --symbol Store.save --old 'return null' --new 'return row'
+  bedit replace src/app.ts --old foo --new bar --all --dry-run
+
+Usage: bedit replace FILE --old TEXT --new TEXT [OPTIONS]
+  --old TEXT           the text to replace. It must occur once.
+  --new TEXT           what takes its place. '' deletes.
+  --all                replace every occurrence
+  --line N             take the occurrence on line N, or the symbol at line N
+  --symbol NAME        look only inside this function, class, struct or method.
+                       Outer.inner names a member. Reads .blood .py .ts .tsx .js .go .rs .c .h .sh
+  --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
+  --dry-run            print a unified diff and write nothing
+  --root DIR           the folder to stay in. Relative paths then start there.
+  --json               answer and errors as JSON on standard output
+
+A miss prints the closest lines and how they differ. LF in TEXT matches CRLF in the file, and stays CRLF.
+"#
+
+const LINES_HELP: str = r#"Replace, insert or delete lines by number. Lines count from 1.
+  bedit lines notes.md --start 4 --end 6 --new 'one line for three'
+  bedit lines notes.md --insert-after 0 --new '# Title'
+  bedit lines notes.md --start 9 --delete
+  printf 'a\nb\n' | bedit lines notes.md --insert-before 3 --stdin
+
+Usage: bedit lines FILE (--start N [--end M] | --insert-after N | --insert-before N) (--new TEXT | --new-file PATH | --stdin | --delete)
+  --start N --end M    the lines to replace or delete, M included. M is N by default.
+  --insert-after N     put the text after line N. 0 is the top.
+  --insert-before N    put the text before line N
+  --new TEXT           the text. A missing last line end is added. '' is one empty line.
+  --new-file PATH      read the text from a file
+  --stdin              read the text from standard input
+  --delete             delete the lines
+  --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
+  --dry-run  --root DIR  --json    as in bedit replace --help
+"#
+
+const BATCH_HELP: str = r#"Many edits in many files, all or nothing.
+  bedit batch edits.json --dry-run
+  echo '[{"file":"a.c","op":"replace","old":"x","new":"y"}]' | bedit batch -
+
+Usage: bedit batch SPEC.json|- [--dry-run] [--root DIR] [--json]
+SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
+  replace  old, new, and all, line or symbol
+  lines    start, end, new
+  insert   new, and start (before that line) or end (after that line)
+  delete   start and end, or old with all, line or symbol
+Every edit refers to the files as they are now, so line numbers do not shift inside a batch.
+Edits are numbered from 0 in errors.
+All edits are checked before the first write, and all failures are reported at once.
+When a write fails, every file goes back to what it was.
+"#
+
+const MCP_HELP: str = r#"Serve bedit_replace, bedit_lines and bedit_batch over MCP on standard input and output.
+  bedit mcp --root /path/to/repo
+
+Usage: bedit mcp [--root DIR]... [--json]
+  --root DIR  a folder the tools may edit. Repeat it for more. Relative paths start at the first.
+              Without it: the repository around the working folder.
+  --json      accepted. Every message is JSON.
+"#
+
+const TORTURE_HELP: str = r#"Test this binary on this machine, in temporary folders.
+  bedit torture-check --all
+
+Usage: bedit torture-check --all [--json]
+Exit 0 when every check passes, else 1.
+"#
+
+struct Args { op: str, rest: Vec<str> = [], values: Map<str, str>, flags: Vec<str> = [], roots: Vec<str> = [] }
+
+/// Flags with a value, then flags without one.
+fn flags_of(op: str) -> (str, str) {
+    match op {
+        "replace" => ("--old --new --line --symbol --check-sha256 --root", "--all --dry-run --json --help"),
+        "lines" => ("--start --end --new --new-file --insert-after --insert-before --check-sha256 --root", "--stdin --delete --dry-run --json --help"),
+        "batch" => ("--root", "--dry-run --json --help"),
+        "mcp" => ("--root", "--json --help"),
+        _ => ("", "--all --json --help"),
+    }
+}
+
+fn has_word(words: str, w: str) -> bool { w.len() > 0 && words.split(" ").contains(w) }
+
+fn parse(args: Vec<str>) -> Args fails { Refusal } {
+    let op = args[0].clone()
+    let (valued, plain) = flags_of(op)
+    let a = Args { op, values: Map.new() }
+    let i: u64 = 1
+    let literal = false
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if literal || word == "-" || !word.starts_with("-") { a.rest.push(word); continue }
+        if word == "--" { literal = true; continue }
+        if word == "-h" { word = "--help" }
+        let cut = word.find("=") ?? word.len()
+        let name = word[0..cut].clone()
+        if has_word(plain, name) && cut == word.len() {
+            if a.flags.contains(name) { fail usage("the flag $name is there twice") }
+            a.flags.push(name)
+            continue
+        }
+        if !has_word(valued, name) {
+            if has_word(plain, name) { fail usage("the flag $name takes no value") }
+            let near: str = ""
+            for known in "$valued $plain".split(" ") { if near == "" && likeness(name, known) >= 60 { near = ". Did you mean $known?" } }
+            fail usage("unknown flag $name for bedit ${a.op}$near")
+        }
+        let value = if cut < word.len() { word[cut + 1..].clone() } else {
+            if i >= args.len() { fail usage("the flag $name needs a value") }
+            i += 1
+            args[i - 1].clone()
+        }
+        if name == "--root" && (a.op == "mcp" || a.roots.len() == 0) { a.roots.push(value); continue }
+        if name == "--root" || a.values.contains(name) { fail usage("the flag $name is there twice") }
+        a.values.insert(name, value)
+    }
+    a
+}
+
+fn number(a: Args, name: str) -> Option<u64> fails { Refusal } {
+    let v = a.values.get(name) ?? return .None
+    .Some(std.num.parse_u64(v) ?? fail usage("the flag $name needs a whole number, not ${std.json.encode(shown(v))}"))
+}
+
+fn text_input(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    let ways: u64 = 0
+    for on in [a.values.contains("--new"), a.values.contains("--new-file"), a.flags.contains("--stdin")] { if on { ways += 1 } }
+    if ways > 1 { fail usage("use one of --new, --new-file and --stdin") }
+    let path = a.values.get("--new-file") ?? ""
+    if path != "" { return .Some(read_input(path)?) }
+    if a.values.contains("--new-file") { fail usage("the flag --new-file is empty") }
+    if a.flags.contains("--stdin") { return .Some(stdin_text()?) }
+    a.values.lookup("--new")
+}
+
+fn stdin_text() -> str needs { std.sys.Stdio } fails { Refusal } {
+    let b = std.sys.Stdio.read_all_bytes(MAX_FILE) ?? fail usage("standard input cannot be read, or is over 32 MiB")
+    b.to_str() ?? fail usage("standard input is not UTF-8 text")
+}
+
+fn edits_from(a: Args) -> Vec<Edit> needs { std.sys.Fs, std.sys.Stdio } fails { Rejected } {
+    if a.op == "batch" {
+        let text = try { if a.rest[0] == "-" { stdin_text()? } else { read_input(a.rest[0])? } } catch { r => fail Rejected { errors: [r], checked: 0 } }
+        return parse_batch(text)?
+    }
+    let sha256 = a.values.get("--check-sha256") ?? ""
+    let edit = try {
+        for name in ["--check-sha256", "--symbol"] { if a.values.lookup(name) == Option.Some("") { fail usage("the flag $name is empty") } }
+        if number(a, "--line")? == Option.Some(0) { fail usage("lines count from 1") }
+        if a.op == "lines" {
+            line_edit(a.rest[0], sha256, LineChoice {
+                start: number(a, "--start")?, end: number(a, "--end")?, after: number(a, "--insert-after")?, before: number(a, "--insert-before")?,
+                delete: a.flags.contains("--delete"), text: text_input(a)?,
+            })?
+        } else {
+            Edit {
+                file: a.rest[0].clone(), op: .Replace,
+                old: a.values.get("--old") ?? fail usage("--old TEXT is missing"),
+                text: a.values.get("--new") ?? fail usage("--new TEXT is missing"),
+                all: a.flags.contains("--all"), line: number(a, "--line")? ?? 0,
+                symbol: a.values.get("--symbol") ?? "", sha256,
+            }
+        }
+    } catch { r => fail Rejected { errors: [r], checked: 1 } }
+    [edit]
+}
+
+fn help_of(op: str) -> str {
+    match op {
+        "replace" => REPLACE_HELP, "lines" => LINES_HELP, "batch" => BATCH_HELP, "mcp" => MCP_HELP,
+        "torture-check" => TORTURE_HELP, _ => HELP,
+    }
+}
+
+fn is_command(op: str) -> bool { has_word("replace lines batch mcp torture-check", op) }
+
+fn check_shape(a: Args) fails { Refusal } {
+    let want = match a.op { "replace" | "lines" => "one FILE", "batch" => "one SPEC.json or -", _ => "" }
+    if want == "" && a.rest.len() > 0 { fail usage("unexpected argument ${std.json.encode(shown(a.rest[0]))} for bedit ${a.op}") }
+    if want != "" && a.rest.len() == 0 { fail usage("bedit ${a.op} needs $want") }
+    if want != "" && a.rest.len() > 1 { fail usage("bedit ${a.op} takes $want, so ${std.json.encode(shown(a.rest[1]))} is too much") }
+    if a.op == "torture-check" && !a.flags.contains("--all") { fail usage("bedit torture-check needs --all") }
+}
+
+/// Runs one command except `torture-check`, which needs more of the host.
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError } {
+    let json = args.contains("--json")
+    try {
+        if args.len() == 0 { fail Rejected { errors: [usage("no command. Try bedit --help")], checked: 0 } }
+        let op = args[0]
+        if op == "--help" || op == "-h" || op == "--version" || op == "-V" {
+            if args.len() > 1 { fail Rejected { errors: [usage("unexpected argument ${std.json.encode(shown(args[1]))} after $op")], checked: 0 } }
+            std.sys.Stdio.write_out(if op == "--version" || op == "-V" { "bedit $VERSION\n" } else { HELP })?
+            return 0
+        }
+        if !is_command(op) { fail Rejected { errors: [usage("unknown ${if op.starts_with("-") { "flag" } else { "command" }} ${std.json.encode(shown(op))}. Try bedit --help")], checked: 0 } }
+        let a = try {
+            let a = parse(args)?
+            if !a.flags.contains("--help") { check_shape(a)? }
+            a
+        } catch { r => fail Rejected { errors: [r], checked: 0 } }
+        if a.flags.contains("--help") { std.sys.Stdio.write_out(help_of(op))?; return 0 }
+        let access = try { Access.open(a.roots, op == "mcp")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
+        if op == "mcp" { serve(access)?; return 0 }
+        let done = apply(access, edits_from(a)?, a.flags.contains("--dry-run"))?
+        std.sys.Stdio.write_out(report(done, json))?
+        0
+    } catch {
+        Rejected { errors, checked } => {
+            let r = Rejected { errors: errors.clone(), checked }
+            if json { std.sys.Stdio.write_out(report_errors(r, true))? } else { std.sys.Stdio.write_err_bytes(report_errors(r, false))? }
+            r.exit()
+        },
+        _ => ?,
+    }
+}

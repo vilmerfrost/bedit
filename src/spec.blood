@@ -1,0 +1,107 @@
+namespace bedit
+
+// Edits as JSON: the batch file, and the arguments of the MCP tools. Unknown fields are errors, because a
+// misspelled `symbol` would widen an edit in silence.
+
+fn usage(message: str) -> Refusal { Refusal.new("usage", message) }
+
+/// `line_edit` takes the choices of `bedit lines`, on the command line and in MCP.
+struct LineChoice {
+    start: Option<u64> = .None, end: Option<u64> = .None, after: Option<u64> = .None, before: Option<u64> = .None,
+    delete: bool = false, text: Option<str> = .None,
+}
+
+fn line_edit(file: str, sha256: str, c: LineChoice) -> Edit fails { Refusal } {
+    let ways: u64 = 0
+    for on in [c.start.is_some() || c.end.is_some(), c.after.is_some(), c.before.is_some()] { if on { ways += 1 } }
+    if ways != 1 { fail usage("name the lines once: start and end, insert-after, or insert-before") }
+    let e = Edit { file: file.clone(), op: .Lines, sha256: sha256.clone() }
+    if c.start is .Some(n) { e.start = n; e.end = n }
+    if c.end is .Some(n) { e.end = n }
+    if c.after is .Some(n) { e.op = .After; e.end = n }
+    if c.before is .Some(n) { e.op = .Before; e.start = n }
+    if c.delete {
+        if !(e.op is .Lines) { fail usage("delete needs start and end") }
+        if c.text.is_some() { fail usage("use delete or new text, never both") }
+        e.op = .Delete
+        return e
+    }
+    let .Some(text) = c.text else { fail usage("the new text is missing") }
+    e.text = text.clone()
+    e
+}
+
+struct Fields { value: std.json.Value, what: str }
+
+fn Fields.of(v: std.json.Value, what: str, allowed: str) -> Fields fails { Refusal } {
+    let std.json.Value.Object { keys, values: _ } = v else { fail usage("$what is not a JSON object") }
+    let names = allowed.split(" ")
+    let seen = Set.new<str>()
+    for i in 0..v.len() {
+        let key = keys.get(i)
+        if !names.contains(key) { fail usage("unknown field ${std.json.encode(shown(key))} in $what. It takes ${std.text.join(names, ", ")}") }
+        if !seen.insert(key.clone()) { fail usage("the field $key is twice in $what") }
+    }
+    Fields { value: v.clone(), what: what.clone() }
+}
+fn Fields.text(f: Fields, key: str) -> Option<str> fails { Refusal } {
+    let v = f.value.get(key) ?? return .None
+    .Some(v.as_str() ?? fail usage("$key in ${f.what} is not a string"))
+}
+fn Fields.number(f: Fields, key: str) -> Option<u64> fails { Refusal } {
+    let v = f.value.get(key) ?? return .None
+    .Some(v.as_u64() ?? fail usage("$key in ${f.what} is not a whole number"))
+}
+fn Fields.flag(f: Fields, key: str) -> bool fails { Refusal } {
+    let v = f.value.get(key) ?? return false
+    v.as_bool() ?? fail usage("$key in ${f.what} is not true or false")
+}
+fn Fields.need(f: Fields, key: str) -> str fails { Refusal } { f.text(key)? ?? fail usage("$key is missing in ${f.what}") }
+
+fn replace_edit(f: Fields, text: str) -> Edit fails { Refusal } {
+    Edit {
+        file: f.need("file")?, op: .Replace, old: f.need("old")?, text: text.clone(), all: f.flag("all")?,
+        line: f.number("line")? ?? 0, symbol: f.text("symbol")? ?? "", sha256: f.text("sha256")? ?? "",
+    }
+}
+
+fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
+    let what = "edit $i"
+    let op = if v.get_view("op") is .Some(x) { x.as_str() ?? "" } else { "" }
+    let by_text = op == "delete" && v.get_view("old").is_some()
+    let allowed = match op {
+        "replace" => "file op old new all line symbol sha256",
+        "lines" => "file op start end new sha256",
+        "insert" => "file op start end new sha256",
+        "delete" => if by_text { "file op old all line symbol sha256" } else { "file op start end sha256" },
+        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\" or \"delete\""),
+    }
+    let f = Fields.of(v, "$what ($op)", allowed)?
+    if op == "replace" { return replace_edit(f, f.need("new")?)? }
+    if by_text { return replace_edit(f, "")? }
+    let start = f.number("start")?
+    let end = f.number("end")?
+    let c = LineChoice { delete: op == "delete", text: f.text("new")? }
+    if op == "insert" {
+        if start.is_some() == end.is_some() { fail usage("$what needs start (insert before that line) or end (insert after it)") }
+        c.before = start
+        c.after = end
+    } else { c.start = start; c.end = end }
+    try { line_edit(f.need("file")?, f.text("sha256")? ?? "", c)? } catch { r => fail Refusal { message: "$what: ${r.message}", ..r } }
+}
+
+fn batch_edits(v: std.json.Value) -> Vec<Edit> fails { Rejected } {
+    if !v.is_array() || v.len() == 0 { fail Rejected { errors: [usage("a batch is a JSON array with at least one edit")], checked: 0 } }
+    let out: Vec<Edit> = []
+    let errors: Vec<Refusal> = []
+    for i in 0..v.len() {
+        try { out.push(batch_edit(v.at(i) ?? .Null, i)?) } catch { r => errors.push(Refusal { edit: i, ..r }) }
+    }
+    if errors.len() > 0 { fail Rejected { errors, checked: v.len() } }
+    out
+}
+
+fn parse_batch(text: [u8]) -> Vec<Edit> fails { Rejected } {
+    let v = std.json.Value.parse_bytes(text) ?? fail Rejected { errors: [usage("the batch is not valid JSON")], checked: 0 }
+    batch_edits(v)?
+}

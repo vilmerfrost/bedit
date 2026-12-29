@@ -1,0 +1,186 @@
+namespace bedit
+
+fn listing(path: str, src: str) -> str fails { Refusal } {
+    let .Some(lang) = language(path) else { return "no language" }
+    let l = Lines.of(src)
+    std.text.join([ "${s.name}:${l.at(s.from)}-${l.at(s.to - 1)}${if s.body { "" } else { "?" }}" for s in symbols(src, lang)? if !s.hidden ], " ")
+}
+
+test "Blood symbols" {
+    let src = r##"namespace app
+/// Doc { not code.
+@derive(Copy) pub struct Point { x: i64, y: i64 }
+pub fn Point.sum(p: Point) -> i64 { p.x + p.y }
+extern service C { fn close(fd: i32) -> i32 = "close"
+    fn open(p: str) -> i32 = "open" }
+const NAMES: [str; 2] = [
+    "a}", "b",
+]
+priv fn run(f: u64 -> u64 from { f }) -> str needs { std.sys.Fs }
+    fails { Bad }
+{
+    let c = '{'
+    let q = '"'
+    let s = "brace } ${pick("inner }", { x => "$x" })} $${ end"
+    let raw = r#"}}} "quoted" }"#
+    s
+}
+fn last() {}
+"##
+    assert listing("a.blood", src)? == "Point:3-3 Point.sum:4-4 C:5-6 C.close:5-5? C.open:6-6? NAMES:7-9 run:10-18 last:19-19"
+}
+
+test "Python symbols" {
+    let src = r##"import os
+@cache
+def top(a, b={"x": "{"}):
+    """Doc
+def fake():
+    """
+    if a:
+        return (1,
+2)
+    # trailing note
+# not in top
+
+class Box(Base):
+    x = 1
+    async def get(self):
+        def inner(): return "'"
+        return inner()
+
+    def put(self, v): self.v = v
+y = 2
+"##
+    assert listing("a.py", src)? == "top:3-10 Box:13-19 Box.get:15-17 Box.get.inner:16-16 Box.put:19-19"
+}
+
+test "TypeScript symbols" {
+    let src = r##"import a from 'b'
+export function over(a: string): void;
+export function over(a: number): { x: number };
+export function over(a: any): { x: number } | undefined {
+  const re = /[}/]\/{/g, local = 3
+  return `${a ? `}${{ b: 1 }.b}` : "}"}`
+}
+export default class Box<T extends { a: 1 }> extends Base<T> {
+  private items: T[] = []
+  constructor(private readonly n: number) { super() }
+  static async *walk<K>(k: K): AsyncGenerator<K> { yield k }
+  onClick = (e: Event): void => {
+    if (e) { go() }
+  }
+  get size() { return this.items.length / 2 / 1 }
+}
+interface Props { onDone: (x: string) => void }
+type Mode =
+  | 'a'
+  | { kind: 'b' }
+const View: React.FC<Props> = memo(({ onDone }) => {
+  const click = useCallback(() => { onDone('x') }, [onDone])
+  const total = list.map(x => x + 1)
+  return <p title="a">Don't {total} https://x.y </p>
+})
+const table = {
+  open: () => { return 1 },
+  async close() { return 2 },
+}
+exports.run = function () { return 3 }
+"##
+    assert listing("a.tsx", src)? == "over:2-2? over:3-3? over:4-7 Box:8-16 Box.constructor:10-10 Box.walk:11-11 Box.onClick:12-14 Box.size:15-15 Props:17-17 Props.onDone:17-17 Mode:18-20 View:21-25 View.click:22-22 table:26-29 table.open:27-27 table.close:28-28 run:30-30"
+}
+
+test "Go symbols" {
+    let src = r##"package main
+
+func (s *Server[T]) Run(ctx context.Context) (interface{}, error) {
+	q := `raw } "`
+	r := '{'
+	go func() { s.run(q, r) }()
+	return nil, nil
+}
+func Map(m map[string]struct{}) map[string]interface{} { return nil }
+type Server[T any] struct {
+	n int
+}
+type (
+	ID string
+	Pair struct {
+		a, b int
+	}
+)
+"##
+    assert listing("a.go", src)? == "Server.Run:3-8 Map:9-9 Server:10-12 ID:14-14 Pair:15-17"
+}
+
+test "Rust symbols" {
+    let src = r##"use std::fmt;
+#[derive(Clone)]
+pub struct Foo<'a> { s: &'a str }
+pub struct Unit;
+impl<'a, T: Fn() -> u8> fmt::Display for Foo<'a> where T: Copy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let c = '}'; let b = b'{'; write!(f, "{}", self.s) }
+}
+impl Foo<'_> {
+    pub(crate) async fn go(&self) -> [u8; 2] { const N: u8 = 1; [N, b'}'] }
+}
+trait Shape { fn area(&self) -> f64; fn name(&self) -> String { r#"}"#.into() } }
+/* outer /* inner } */ } */
+macro_rules! two { () => { 2 }; }
+pub const MAX: usize = 10;
+"##
+    assert listing("a.rs", src)? == "Foo:3-3 Unit:4-4? Foo.fmt:6-6 Foo.go:9-9 Shape:11-11 Shape.area:11-11? Shape.name:11-11 two:13-13 MAX:14-14"
+}
+
+test "C symbols" {
+    let src = r##"#include <stdio.h>
+#define OPEN {
+static int count(const char *s);
+typedef struct node { struct node *next; } node_t;
+struct opts {
+  int a;
+};
+extern "C" {
+EXPORT(int) seen(void) { return 1; }
+}
+static int
+count(const char *s)
+{
+#ifdef WIDE
+  if (s) {
+#else
+  if (*s) {
+#endif
+    puts("}");
+  }
+  return '}';
+}
+int table[] = { f(1), 2 };
+#if 0
+int dead(void) {
+#else
+int live(void) {
+#endif
+  return 0; }
+"##
+    assert listing("a.c", src)? == "count:3-3? node:4-4 node_t:4-4 opts:5-7 seen:9-9 count:11-22 live:27-29"
+}
+
+test "shell symbols" {
+    let src = r##"#!/bin/sh
+say-hi() {
+  echo "it's ${x:-don't} $(echo "}" ')') # no"  # it's }
+  cat <<EOF | grep '{'
+} unbalanced '
+EOF
+  case $1 in a) echo \} ;; esac
+}
+function two { n=${#x}; echo $((1<<3)); }
+"##
+    assert listing("a.sh", src)? == "say-hi:2-8 two:9-9"
+}
+
+test "unclear source is refused" {
+    let got = try { listing("a.c", "int f(void) {\n")? } catch { Refusal { code, .. } => code.clone() }
+    assert got == "symbols_unclear"
+}

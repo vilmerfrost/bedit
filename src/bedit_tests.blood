@@ -1,0 +1,255 @@
+namespace bedit
+
+fn code_of(e: Edit) -> str { try { check_edit(e)?; "ok" } catch { r => r.code.clone() } }
+
+fn planned(src: str, path: str, e: Edit) -> str {
+    try {
+        check_edit(e)?
+        let lines = Lines.of(src)
+        let spans: Vec<Span> = if e.op is .Replace { plan_replace(src, path, lines, e)? } else { [plan_lines(src, lines, e)?] }
+        std.text.from_utf8_lossy(rebuild(src, spans))
+    } catch { r => "${r.code}: ${r.message}" }
+}
+
+test "lines and offsets" {
+    let l = Lines.of("a\n\nbc")
+    assert l.count() == 3
+    assert l.begin(3) == 3 && l.end(3) == 5 && l.end(1) == 2
+    assert l.at(0) == 1 && l.at(1) == 1 && l.at(2) == 2 && l.at(4) == 3
+    assert Lines.of("").count() == 0 && Lines.of("\n").count() == 1
+}
+
+test "edits without sense are refused before a file is read" {
+    let e = Edit { file: "a", op: .Replace, old: "x", text: "y" }
+    assert code_of(e) == "ok"
+    assert code_of(Edit { old: "", ..e.clone() }) == "usage"
+    assert code_of(Edit { text: "x", ..e.clone() }) == "no_change"
+    assert code_of(Edit { all: true, line: 1, ..e.clone() }) == "usage"
+    assert code_of(Edit { sha256: "xyz", ..e.clone() }) == "usage"
+    assert code_of(Edit { file: "", ..e.clone() }) == "usage"
+    assert code_of(Edit { op: .Lines, start: 2, end: 1, ..e.clone() }) == "usage"
+    assert code_of(Edit { op: .Before, ..e.clone() }) == "usage"
+}
+
+fn at(src: str, op: Op, start: u64, end: u64, text: str) -> str { planned(src, "a", Edit { file: "a", op, start, end, text: text.clone() }) }
+
+test "line edits keep the end of the file" {
+    assert at("a\nb", .Lines, 2, 2, "x") == "a\nx"
+    assert at("a\nb", .Lines, 2, 2, "x\n") == "a\nx\n"
+    assert at("a\nb\n", .Lines, 1, 1, "x") == "x\nb\n"
+    assert at("a\nb\n", .Lines, 1, 2, "x\n") == "x\n"
+    assert at("a\nb", .After, 0, 2, "x") == "a\nb\nx"
+    assert at("a\nb\n", .After, 0, 2, "x") == "a\nb\nx\n"
+    assert at("a\nb\n", .Before, 3, 0, "x") == "a\nb\nx\n"
+    assert at("", .Before, 1, 0, "x") == "x\n"
+    assert at("a\r\nb\r\n", .After, 0, 1, "x\ny") == "a\r\nx\r\ny\r\nb\r\n"
+    assert at("a\n", .Delete, 1, 1, "") == ""
+    assert at("a\n", .After, 0, 2, "x") == "no_such_line: line 2 does not exist: the file has 1 line"
+}
+
+test "a match that overlaps itself is ambiguous" {
+    assert planned("aaa", "a", Edit { file: "a", op: .Replace, old: "aa", text: "b" }).starts_with("ambiguous")
+    assert planned("aaaa", "a", Edit { file: "a", op: .Replace, old: "aa", text: "b", all: true }) == "bb"
+}
+
+test "a multi-line match can be picked by any of its lines" {
+    let e = Edit { file: "a", op: .Replace, old: "x\ny", text: "z", line: 5 }
+    assert planned("x\ny\n\nx\ny\n", "a", e) == "x\ny\n\nz\n"
+}
+
+test "a line picks one of several symbols" {
+    let src = "class A:\n    def run(self):\n        return 1\nclass B:\n    def run(self):\n        return 1\n"
+    let e = Edit { file: "a.py", op: .Replace, old: "return 1", text: "return 2", symbol: "run", line: 5 }
+    assert planned(src, "a.py", e) == "class A:\n    def run(self):\n        return 1\nclass B:\n    def run(self):\n        return 2\n"
+}
+
+test "overlapping edits are refused, touching ones are not" {
+    let l = Lines.of("abcdef")
+    let touch: Vec<Span> = [Span { from: 2, to: 4, text: [], edit: 0 }, Span { from: 0, to: 2, text: [], edit: 1 }, Span { from: 2, to: 2, text: [], edit: 2 }]
+    settle(mut touch, l)?
+    assert touch[1].edit == 2
+    let cross: Vec<Span> = [Span { from: 0, to: 3, text: [], edit: 0 }, Span { from: 2, to: 4, text: [], edit: 1 }]
+    let code = try { settle(mut cross, l)?; "" } catch { Refusal { code, .. } => code.clone() }
+    assert code == "overlap"
+}
+
+test "nearest place" {
+    let src = "alpha beta\n\tgamma delta(1)\nomega\n"
+    let .Some(n) = nearest(src, Lines.of(src), 0, src.len(), "alpha beta\n  gamma delta(1)\n") else { assert false; return }
+    assert n.start == 1 && n.end == 2 && n.whitespace_only && n.alike == 100
+    assert n.differs.len() == 1 && n.differs[0].file == "\tgamma delta(1)"
+    assert nearest(src, Lines.of(src), 0, src.len(), "qqqqqq").is_none()
+    assert nearest("", Lines.of(""), 0, 0, "x").is_none()
+}
+
+/// Applies a unified diff, as a reader of the output would.
+fn patched(old: str, diff: str) -> str {
+    let a = Lines.of(old)
+    let out: str = ""
+    let at: u64 = 0
+    let last: str = ""
+    for line in diff.split("\n") {
+        if line.starts_with("---") || line.starts_with("+++") || line == "" { continue }
+        if line.starts_with("@@") {
+            let word = line[4..line.find(" +") ?? 4].clone()
+            let comma = word.find(",") ?? word.len()
+            let from = std.num.parse_u64(word[0..comma]) ?? 0
+            let none = word.ends_with(",0")
+            let to = if none { from } else { from - 1 }
+            while at < to { out.push(std.text.from_utf8_lossy(line_of(old, a, at))); at += 1 }
+            continue
+        }
+        if line.starts_with("\\") { if last != "-" { out = out[0..out.len() - 1].clone() }; continue }
+        last = line[0..1].clone()
+        if last != "+" { at += 1 }
+        if last != "-" { out.push("${line[1..]}\n") }
+    }
+    while at < a.count() { out.push(std.text.from_utf8_lossy(line_of(old, a, at))); at += 1 }
+    out
+}
+
+fn roll(mut s: u64, n: u64) -> u64 { s = (s * 1103515245 + 12345) % 2147483648; (s / 65536) % n }
+
+test "the diff says what the edit does" (seed: u64) {
+    let state = seed * 7919 + 17
+    for _ in 0..300 {
+        let src: str = ""
+        for _ in 0..roll(mut state, 14) { src.push(["a\n", "b\n", "c\n", "\n"][roll(mut state, 4)]) }
+        if roll(mut state, 3) == 0 { src.push("end") }
+        let spans: Vec<Span> = []
+        let from: u64 = 0
+        while spans.len() < 4 {
+            from += roll(mut state, 6)
+            let to = from + roll(mut state, 5)
+            if to > src.len() { break }
+            let text = std.bytes.of_str(["", "x", "x\n", "a\nb\n", "\n"][roll(mut state, 5)])
+            if to > from || text.len() > 0 { spans.push(Span { from, to, text, edit: spans.len() }) }
+            from = to + 1
+        }
+        let new = std.text.from_utf8_lossy(rebuild(src, spans))
+        let out = std.bytes.Bytes.new()
+        let at: Vec<u64> = []
+        let t = describe("f", src, new, spans, true, mut out, mut at)
+        assert patched(src, out.to_str()?) == new
+        assert t.hunks == at.len()
+        assert t.added + t.removed > 0 || src == new
+        assert Lines.of(src).count() + t.added == Lines.of(new).count() + t.removed
+    }
+}
+
+fn batch_code(text: str) -> str {
+    try { let e = parse_batch(text)?; "${e.len()}" } catch { Rejected { errors, .. } => errors[0].message.clone() }
+}
+
+test "a batch is read strictly" {
+    assert batch_code(r#"[{"file":"a","op":"replace","old":"x","new":"y","line":3},{"file":"a","op":"insert","end":0,"new":"t"}]"#) == "2"
+    assert batch_code("{}").contains("JSON array")
+    assert batch_code("[]").contains("at least one edit")
+    assert batch_code(r#"[{"file":"a"}]"#).contains("needs \"op\"")
+    assert batch_code(r#"[{"file":"a","op":"replace","old":"x"}]"#).contains("new is missing")
+    assert batch_code(r#"[{"file":"a","op":"lines","start":"1","new":"x"}]"#).contains("not a whole number")
+    assert batch_code(r#"[{"file":"a","op":"lines","start":-1,"new":"x"}]"#).contains("not a whole number")
+    assert batch_code(r#"[{"file":"a","file":"b","op":"delete","start":1}]"#).contains("twice")
+    assert batch_code(r#"[{"file":"a","op":"insert","start":1,"end":1,"new":"x"}]"#).contains("needs start")
+    assert batch_code(r#"[{"file":"a","op":"delete","old":"x","start":1}]"#).contains("unknown field")
+    assert batch_code("[null]").contains("needs \"op\"")
+}
+
+fn parsed(args: Vec<str>) -> str { try { let a = parse(args)?; check_shape(a)?; "ok" } catch { r => r.message.clone() } }
+
+test "flags" {
+    assert parsed(["replace", "f", "--old=a=b", "--new", "--old"]) == "ok"
+    assert parsed(["replace", "f", "--nwe", "x"]).contains("unknown flag --nwe")
+    assert parsed(["lines", "f", "--old", "x"]).contains("unknown flag --old")
+    assert parsed(["replace", "f", "--all=yes"]).contains("takes no value")
+    assert parsed(["replace", "f", "--json", "--json"]).contains("twice")
+    assert parsed(["mcp", "--root", "a", "--root", "b"]) == "ok"
+    assert parsed(["batch", "a", "--root", "a", "--root", "b"]).contains("twice")
+    assert parsed(["batch"]).contains("needs one SPEC.json")
+}
+
+test "file types" {
+    assert language("a/b.TSX") == Option.Some(Lang.Script)
+    assert language("a.blood/README").is_none()
+    assert language("Makefile").is_none()
+}
+
+fn worst(codes: Vec<str>) -> u8 { Rejected { errors: [Refusal.new(c, "") for c in codes], checked: 1 }.exit() }
+
+test "the worst error decides the exit status" {
+    assert worst(["not_found"]) == 2
+    assert worst(["not_found", "sha256_mismatch"]) == 4
+    assert worst(["io", "secret", "changed"]) == 3
+    assert worst(["io"]) == 5
+}
+
+test "roots and links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("one/sub")?)?
+        std.sys.Fs.make_dir_all(tmp.join("two")?)?
+        for n in ["one/a", "one/sub/b", "two/c"] { std.sys.Fs.write_atomic(tmp.join(n)?, "1\n")? }
+        let a = Access.open([tmp.join("one")?, tmp.join("two")?], true)?
+        assert load(a, "sub/../a")?.rel == "a"
+        assert load(a, "./sub//b")?.rel == "sub/b"
+        assert load(a, tmp.join("two/c")?)?.rel == "c"
+        for bad in ["../two/c", "sub/../../two/c", "/etc/hosts"] {
+            let code = try { load(a, bad)?; "" } catch { r => r.code.clone() }
+            assert code == "outside"
+        }
+        assert repository(std.sys.Fs.resolve(tmp.join("one/sub")?)?) == std.sys.Fs.resolve(tmp.join("one/sub")?)?
+    }
+}
+
+test "a file that was replaced while open is not a hard link" {
+    assert pinned_refusal(.HardLinked { links: 0 }).code == "changed"
+    assert pinned_refusal(.HardLinked { links: 2 }).exit() == 3
+}
+
+test "a changed file is not overwritten" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.write_atomic(tmp.join("a")?, "1\n")?
+        let a = Access.open([tmp.path().clone()], true)?
+        let file = load(a, "a")?
+        std.sys.Fs.write_atomic(tmp.join("a")?, "2\n")?
+        let at: u64 = 0
+        let code = try { commit([Change { file, bytes: std.bytes.of_str("3\n") }], mut at)?; "" } catch { r => r.code.clone() }
+        assert code == "changed"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "2\n"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "MCP answers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let a = Access { roots: [], base: "/" }
+        assert std.json.Value.parse(TOOLS)?.is_object()
+        assert respond(a, "nonsense").text.contains("-32700")
+        assert respond(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}").text == ""
+        assert respond(a, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").text.contains("-32600")
+        assert respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rm\"}}").text.contains("\"isError\":true")
+    }
+}
+
+test "help and version" {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        provide { std.sys.Stdio.Capture } {
+            assert run(["--version"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "bedit $VERSION\n"
+            assert run(["replace", "--help"])? == 0
+            assert run(["replace", "--frob"])? == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("--frob")
+        }
+    }
+}
+
+test "telemetry labels are constants" {
+    assert telemetry_command(["replace", "x"]) == "replace"
+    assert telemetry_command(["private"]) == ""
+    assert telemetry_command([]) == ""
+    assert tool_label("bedit_batch") == "mcp-batch" && tool_label("private") == ""
+    assert serves(["mcp", "--root", "a"]) && !serves(["mcp", "--help"]) && !serves(["mcp", "--bogus"]) && !serves(["replace"])
+}

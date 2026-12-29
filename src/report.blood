@@ -1,0 +1,61 @@
+namespace bedit
+
+// What a caller reads: one short line for each file, or JSON.
+
+const MAX_SHOWN: u64 = 20
+
+@derive(std.Json)
+struct ErrorJson {
+    code: str, message: str, exit: u8, edit: u64,
+    @std.Json(omit_empty) file: str,
+    @std.Json(omit_empty) lines: Vec<u64>,
+    @std.Json(omit_empty) closest: Option<Near>,
+}
+@derive(std.Json)
+struct RejectedJson { ok: bool, exit: u8, checked: u64, failed: u64, errors: Vec<ErrorJson> }
+
+/// Off limits weighs most, then a disk error, then a stale file.
+pub fn Rejected.exit(r: Rejected) -> u8 {
+    let worst: u8 = 2
+    for e in r.errors {
+        let code = e.exit()
+        if code == 3 { return 3 }
+        if code > worst { worst = code }
+    }
+    worst
+}
+
+fn report(o: Outcome, json: bool) -> str {
+    if json { return "${std.json.encode(o)}\n" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(o.diff)
+    for r in o.results {
+        let where = if r.lines.len() == 0 { "no change" } else { "${line_list(r.lines)}, +${r.added} -${r.removed}" }
+        if !o.dry_run { out.push_str("${r.file}: $where, sha256 ${r.sha256[0..12]}\n") }
+    }
+    if o.dry_run || o.files > 1 { out.push_str("${if o.dry_run { "dry run, nothing written: " } else { "" }}${plural(o.files, "file")}, ${plural(o.hunks, "hunk")}, +${o.added} -${o.removed}\n") }
+    std.text.from_utf8_lossy(out)
+}
+
+fn report_errors(r: Rejected, json: bool) -> str {
+    if json {
+        let errors = [ErrorJson { code: e.code.clone(), message: e.message.clone(), exit: e.exit(), edit: e.edit, file: e.file.clone(), lines: e.lines.clone(), closest: e.near.clone() } for e in r.errors]
+        return "${std.json.encode(RejectedJson { ok: false, exit: r.exit(), checked: r.checked, failed: errors.len(), errors })}\n"
+    }
+    let out: str = ""
+    for i in 0..std.num.min(r.errors.len(), MAX_SHOWN) {
+        let e = r.errors[i]
+        out.push("bedit: ")
+        if r.checked > 1 { out.push("edit ${e.edit}: ") }
+        if e.file != "" { out.push("${e.file}: ") }
+        out.push("${e.message}\n")
+        if e.near is .Some(n) {
+            out.push("  closest: lines ${n.start}-${n.end}, ${n.alike}% alike${if n.whitespace_only { ", only white space differs" } else { "" }}\n")
+            for d in n.differs { out.push("  ${d.line} file: ${std.json.encode(d.file)}\n  ${d.line} old:  ${std.json.encode(d.old)}\n") }
+        }
+    }
+    if r.errors.len() > MAX_SHOWN { out.push("bedit: ${r.errors.len() - MAX_SHOWN} more errors\n") }
+    // After a disk error the message itself says what could not be put back.
+    if r.checked > 1 && r.exit() != 5 { out.push("bedit: ${r.errors.len()} of ${r.checked} edits failed, so nothing was written\n") }
+    out
+}

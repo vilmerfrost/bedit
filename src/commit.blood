@@ -1,0 +1,215 @@
+namespace bedit
+
+// Writes all files or none. Every new version is complete on disk, beside its target, before the first target
+// changes. Then each pair of names is exchanged in one step, which keeps the original under the other name
+// until the end: it proves that nobody changed the file meanwhile, and it is what a rollback puts back.
+
+pub struct Change { file: Loaded, bytes: Vec<u8> }
+
+/// Nanoseconds to wait for another `bedit` in the same folder.
+const LOCK_WAIT: u64 = 10_000_000_000
+
+@derive(Copy, Eq)
+enum Stage { Written, Exchanged, Linked }
+
+struct Staged {
+    dir: str, folder: Option<std.sys.FileId>, name: str, shown: str,
+    /// Holds the new version, then the original.
+    temp: str,
+    old: std.sys.Stat, new: std.sys.Stat, stage: Stage = .Written,
+}
+
+/// An open folder and a path that leads to it by identity. Swapping a folder for a link leads nobody astray.
+linear struct Folder { fd: std.os.Fd, path: str }
+
+fn disk(what: str, e: std.sys.IoError) -> Refusal { Refusal.new("io", "$what: ${e.kind.message()}") }
+
+fn is_folder(path: str, id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .Dir && st.file_id() == id
+}
+
+fn enter(dir: str, id: Option<std.sys.FileId>) -> Folder needs { std.sys.Fs } fails { Refusal } {
+    let fd = try { std.sys.Fs.open(dir, .Read)? } catch { e => fail disk("cannot open the folder", e) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => { std.sys.Fs.close_quiet(move fd); fail disk("cannot open the folder", e) } }
+    if st.file_id() != id { std.sys.Fs.close_quiet(move fd); fail Refusal.new("changed", "the folder of the file was replaced. Try again") }
+    let raw = fd.borrow().raw_fd()
+    let pinned = if std.os.linux() { "/proc/self/fd/$raw" } else { "/.vol/${st.dev}/${st.inode}" }
+    if !is_folder(pinned, id) { pinned = dir.clone() }
+    Folder { fd: move fd, path: pinned }
+}
+
+fn leave(move f: Folder) needs { std.sys.Fs } {
+    let Folder { fd, path: _ } = move f
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Same file with the same content, as far as size and time tell. A rename moves `changed`, so it stays out.
+fn same_content(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified }
+
+fn stands(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let now = std.sys.Fs.lstat(path) ?? return false
+    same_content(now, st)
+}
+
+/// Whether the file that was read is at `path`, by its bytes. Size, time and inode are not enough: Linux gives the
+/// inode of a deleted file to the next new one, and two writes within one clock tick have the same time.
+fn is_original(path: str, s: Staged, c: Change) -> bool needs { std.sys.Fs } {
+    if !stands(path, s.old) { return false }
+    let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch { std.sys.IoError { .. } => return false }
+    std.bytes.cmp(now, c.file.bytes) is .Equal
+}
+
+fn write_new(f: Folder, temp: str, c: Change) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    // Asking to write the original finds a missing permission that a rename would step over.
+    let probe = std.sys.Fs.open("${f.path}/${std.path.file_name(c.file.path) ?? ""}", .WriteOnlyNoFollow)?
+    std.sys.Fs.close_quiet(move probe)
+    let path = "${f.path}/$temp"
+    // O_CREAT | O_EXCL: never an existing file and never a link.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    std.sys.Fs.write_all(fd, c.bytes)?
+    if c.file.stat.mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), (c.file.stat.mode & 4095).to_u32())? }
+    std.sys.Fs.stat_fd(fd)?
+}
+
+fn stage(c: Change) -> Staged needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let f = enter(c.file.dir, c.file.folder)?
+    defer leave(move f)
+    let name = std.path.file_name(c.file.path) ?? ""
+    let (pid, nonce) = std.sys.Fs.temp_seed(name)
+    let temp = ".bedit-$pid-$nonce.tmp"
+    let new = try { write_new(f, temp, c)? } catch {
+        std.sys.IoError { path: _, kind } => fail if kind is .Denied | .NotPermitted { Refusal.new("read_only", "no permission to write the file or its folder") } else { Refusal.new("io", "cannot write: ${kind.message()}") },
+        std.os.Errno { code } => fail Refusal.new("io", "cannot keep the file mode: error $code"),
+    }
+    Staged { dir: c.file.dir.clone(), folder: c.file.folder, name, shown: c.file.rel.clone(), temp, old: c.file.stat, new }
+}
+
+/// Whether this file system has no exchange, as opposed to an exchange that failed.
+fn unsupported(kind: std.sys.IoKind) -> bool {
+    match kind { .Invalid => true, .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS, _ => false }
+}
+
+/// Puts the new version in place and keeps the original at `temp`.
+fn swap(mut s: Staged, c: Change) needs { std.sys.Fs } fails { Refusal } {
+    let f = enter(s.dir, s.folder)?
+    defer leave(move f)
+    let target = "${f.path}/${s.name}"
+    let temp = "${f.path}/${s.temp}"
+    let changed = "the file changed after it was read. Read it again"
+    if !is_original(target, s, c) { fail Refusal.new("changed", changed) }
+    let exchanged = try { std.sys.Fs.exchange(temp, target)?; true } catch {
+        std.sys.IoError { path: _, kind } => {
+            if !unsupported(kind) { fail Refusal.new(if kind is .NotFound { "changed" } else { "io" }, "cannot replace the file: ${kind.message()}") }
+            false
+        }
+    }
+    if exchanged {
+        s.stage = .Exchanged
+        if !is_original(temp, s, c) { fail Refusal.new("changed", changed) }
+        return
+    }
+    // A file system without an exchange: a second name keeps the original, then a rename replaces the first.
+    let kept = "$temp.old"
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(kept))?
+        s.stage = .Linked
+        if !is_original(kept, s, c) { std.sys.Fs.remove(kept)?; s.stage = .Written; fail Refusal.new("changed", changed) }
+        std.sys.Fs.rename(temp, target)?
+    } catch {
+        std.sys.IoError { path: _, kind } => fail Refusal.new("io", "cannot replace the file: ${kind.message()}"),
+        _ => ?,
+    }
+    if !is_original(kept, s, c) { fail Refusal.new("changed", changed) }
+}
+
+fn remove_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { path: _, kind } => kind is .NotFound } }
+
+/// Puts one original back. False when it could not: then the original stays at its other name.
+fn restore(s: Staged) -> bool needs { std.sys.Fs } {
+    let f = try { enter(s.dir, s.folder)? } catch { Refusal { .. } => return s.stage is .Written }
+    defer leave(move f)
+    let target = "${f.path}/${s.name}"
+    let temp = "${f.path}/${s.temp}"
+    match s.stage {
+        .Written => remove_quiet(temp),
+        .Exchanged => {
+            // Someone who wrote after the exchange keeps that work.
+            if !stands(target, s.new) { return false }
+            let back = try { std.sys.Fs.exchange(temp, target)?; true } catch { std.sys.IoError { .. } => false }
+            back && remove_quiet(temp)
+        },
+        .Linked => {
+            // Before the rename the target is still the original.
+            if stands(target, s.old) { return remove_quiet("$temp.old") && remove_quiet(temp) }
+            if !stands(target, s.new) { return false }
+            try { std.sys.Fs.rename("$temp.old", target)?; true } catch { std.sys.IoError { .. } => false }
+        },
+    }
+}
+
+/// Locks the folders of a commit. Only an exchange tells whether the target was still the original, and with a
+/// third writer an exchange back can take that one's work away. So one `bedit` at a time exchanges in a folder.
+fn lock_folders(staged: Vec<Staged>) -> Vec<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let dirs: Vec<str> = []
+    let ids: Vec<Option<std.sys.FileId>> = []
+    // One order for everybody, so that no two processes wait for each other.
+    for s in staged { if !dirs.contains(s.dir) { dirs.push(s.dir.clone()) } }
+    dirs.sort()
+    let held = Vec.new_linear<std.os.Fd>()
+    let start = std.sys.Clock.now()
+    let busy = false
+    for d in dirs {
+        if busy { break }
+        let fd = std.sys.Fs.open(d, .Read) ?? continue
+        let id = try { std.sys.Fs.stat_fd(fd)?.file_id() } catch { std.sys.IoError { .. } => .None }
+        // The same folder under two paths must not wait for itself.
+        let mine = !ids.contains(id)
+        while mine {
+            let kind = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch { std.sys.IoError { path: _, kind } => kind }
+            // Some network file systems have no locks. The check after the exchange is still there.
+            if !(kind is .WouldBlock) { break }
+            if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { busy = true; break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        ids.push(id)
+        held.push_linear(move fd)
+    }
+    if busy { release(move held); fail Refusal.new("io", "another edit holds the folder for over 10 seconds") }
+    held
+}
+
+fn release(move held: Vec<std.os.Fd>) needs { std.sys.Fs } { held.drain_with { move fd => std.sys.Fs.close_quiet(move fd) } }
+
+/// Takes everything back, the last exchange first.
+fn undo(staged: Vec<Staged>, mut why: Refusal) needs { std.sys.Fs } {
+    let stuck: Vec<str> = []
+    for back in 1..=staged.len() {
+        let s = staged[staged.len() - back]
+        if !restore(s) { stuck.push("${s.shown} (original in ${s.dir}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }})") }
+    }
+    if stuck.len() > 0 { why.code = "io"; why.message.push(". Not restored: ${std.text.join(stuck, ", ")}") }
+}
+
+/// Writes every change, or fails with the disk as it was. `at` tells which change failed.
+pub fn commit(changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    let staged: Vec<Staged> = []
+    try { for i in 0..changes.len() { at = i; staged.push(stage(changes[i])?) } } catch { e => { undo(staged, mut e); fail e } }
+    let held = try { lock_folders(staged)? } catch { e => { undo(staged, mut e); fail e } }
+    let failure: Option<Refusal> = .None
+    for i in 0..staged.len() {
+        at = i
+        try { swap(mut staged[i], changes[i])? } catch { e => { undo(staged, mut e); failure = .Some(e); break } }
+    }
+    if failure.is_none() {
+        for s in staged {
+            let f = enter(s.dir, s.folder) ?? continue
+            let _ = remove_quiet("${f.path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
+            leave(move f)
+        }
+    }
+    release(move held)
+    if failure is .Some(e) { fail e.clone() }
+}

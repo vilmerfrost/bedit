@@ -1,0 +1,553 @@
+namespace bedit
+
+// Finds the declaration that `--symbol` names. The source is masked first, then read as tokens with matched
+// brackets. When the brackets do not add up the answer is an error, never a guess.
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// `kind` is 'a' for a word, '"' for a string, else the punctuation byte.
+@derive(Copy)
+struct Tok { kind: u8, first: bool, at: u64, end: u64, mate: u64 }
+
+pub struct Symbol {
+    kind: str, name: str,
+    /// Byte range in the source, `to` exclusive.
+    from: u64, to: u64,
+    /// False for a prototype, an overload or another declaration without its body.
+    body: bool = true,
+    /// Only a place for other names, as a Rust `impl` is.
+    hidden: bool = false,
+}
+
+struct Code { lang: Lang, text: Vec<u8>, toks: Vec<Tok>, broken: str }
+
+fn read_code(src: [u8], lang: Lang) -> Code {
+    let m = mask(src, lang)
+    let toks: Vec<Tok> = []
+    let open: Vec<u64> = []
+    let first = true
+    let i: u64 = 0
+    let n = m.out.len()
+    while i < n {
+        let c = m.out[i]
+        if c == '\n' { first = true; i += 1; continue }
+        if blank_byte(c) { i += 1; continue }
+        let from = i
+        i += 1
+        let kind = c
+        if c == TEXT {
+            kind = '"'
+            while i < n && m.out[i] == TEXT { i += 1 }
+        } else if word_byte(c) || (c == '$' && lang is .Script) {
+            kind = 'a'
+            while i < n && (word_byte(m.out[i]) || (m.out[i] == '$' && lang is .Script) ||
+                (lang is .Shell && (m.out[i] == '-' || m.out[i] == ':' || m.out[i] == '.'))) { i += 1 }
+        }
+        let mate = NONE
+        let at = toks.len()
+        if kind == '(' || kind == '[' || kind == '{' { open.push(at) }
+        if kind == ')' || kind == ']' {
+            let want: u8 = if kind == ')' { '(' } else { '[' }
+            if open.len() > 0 && toks[open[open.len() - 1]].kind == want { mate = open.pop() ?? NONE }
+        }
+        if kind == '}' {
+            while open.len() > 0 && toks[open[open.len() - 1]].kind != '{' { let _ = open.pop() ?? NONE }
+            mate = open.pop() ?? NONE
+            if mate == NONE { give_up(mut m, "a closing brace has no opening one") }
+        }
+        if mate != NONE { toks[mate].mate = at }
+        toks.push(Tok { kind, first, at: from, end: i, mate })
+        first = false
+    }
+    for at in open { if toks[at].kind == '{' { give_up(mut m, "an opening brace is never closed") } }
+    Code { lang, broken: m.broken.clone(), text: m.out.clone(), toks }
+}
+
+fn kind_at(c: Code, i: u64) -> u8 { if i < c.toks.len() { c.toks[i].kind } else { 0 } }
+fn is_name(c: Code, i: u64) -> bool { kind_at(c, i) == 'a' && !(c.text[c.toks[i].at] >= '0' && c.text[c.toks[i].at] <= '9') }
+fn spell(c: Code, i: u64) -> str { std.text.from_utf8_lossy(c.text[c.toks[i].at..c.toks[i].end]) }
+fn says(c: Code, i: u64, w: str) -> bool {
+    kind_at(c, i) == 'a' && c.toks[i].end - c.toks[i].at == w.len() && has(c.text, c.toks[i].at, w)
+}
+fn says_any(c: Code, i: u64, words: str) -> bool {
+    if kind_at(c, i) != 'a' { return false }
+    let from: u64 = 0
+    while from < words.len() {
+        let end = std.bytes.find_byte(words, from, words.len(), ' ')
+        if c.toks[i].end - c.toks[i].at == end - from && has(c.text, c.toks[i].at, words[from..end]) { return true }
+        from = end + 1
+    }
+    false
+}
+/// The token behind `i`, and behind its whole bracket when `i` opens one.
+fn past(c: Code, i: u64) -> u64 {
+    let k = kind_at(c, i)
+    if (k == '(' || k == '[' || k == '{') && c.toks[i].mate != NONE { c.toks[i].mate + 1 } else { i + 1 }
+}
+fn is_first(c: Code, i: u64) -> bool { i < c.toks.len() && c.toks[i].first }
+/// `=>`, with `i` on the `>`.
+fn is_arrow(c: Code, i: u64) -> bool { i > 0 && kind_at(c, i) == '>' && kind_at(c, i - 1) == '=' && c.toks[i - 1].end == c.toks[i].at }
+
+/// The first token of the statement that holds `i`: back over modifiers on the same line.
+fn start_of(c: Code, i: u64) -> u64 {
+    let k = i
+    while k > 0 && !c.toks[k].first {
+        let p = c.toks[k - 1].kind
+        if p == ')' && c.toks[k - 1].mate != NONE { k = c.toks[k - 1].mate; continue }
+        if p != 'a' && p != '"' && p != '@' && p != '*' && p != '#' && p != '.' { break }
+        k -= 1
+    }
+    k
+}
+
+fn symbol(c: Code, kind: str, name: str, from: u64, last: u64, body: bool) -> Symbol {
+    Symbol { kind: kind.clone(), name: name.clone(), from: c.toks[from].at, to: c.toks[last].end, body }
+}
+
+/// Where a declaration ends: `(last token, has a body)`. A `{` behind one of `clauses` belongs to the head.
+fn block_from(c: Code, from: u64, clauses: str, stops: str) -> (u64, bool) {
+    let j = from
+    while j < c.toks.len() {
+        let k = c.toks[j].kind
+        if k == '{' {
+            if says_any(c, j - 1, clauses) { j = past(c, j); continue }
+            if c.toks[j].mate == NONE { return (j, false) }
+            return (c.toks[j].mate, true)
+        }
+        if k == ';' { return (j, false) }
+        if k == '}' { return (j - 1, false) }
+        if j > from && c.toks[j].first && (stops == "*" || k == '@' || says_any(c, j, stops)) { return (j - 1, false) }
+        j = past(c, j)
+    }
+    (c.toks.len() - 1, false)
+}
+
+fn joins_next(c: Code, i: u64) -> bool {
+    let k = kind_at(c, i)
+    for x in std.bytes.of_str("=+-*/%&|^?:,.<(") { if k == x { return true } }
+    is_arrow(c, i) || says_any(c, i, "return typeof extends keyof in of instanceof as satisfies new await")
+}
+fn joins_last(c: Code, i: u64) -> bool {
+    let k = kind_at(c, i)
+    for x in std.bytes.of_str(".?:=+-*/&|<>,%^") { if k == x { return true } }
+    says_any(c, i, "in instanceof as satisfies extends")
+}
+
+/// The last token of an expression or a one-line declaration. `comma` ends it too, for an object member.
+fn statement_from(c: Code, from: u64, comma: bool) -> u64 {
+    let j = from
+    while j < c.toks.len() {
+        let k = c.toks[j].kind
+        if k == ';' { return j }
+        if k == ')' || k == ']' || k == '}' || (k == ',' && comma) { return j - 1 }
+        if j > from && c.toks[j].first && !joins_next(c, j - 1) && !joins_last(c, j) {
+            let call = (k == '(' || k == '[') && c.toks[j - 1].kind != '}'
+            if !call { return j - 1 }
+        }
+        j = past(c, j)
+    }
+    c.toks.len() - 1
+}
+
+fn dotted(c: Code, from: u64) -> (str, u64) {
+    let name = spell(c, from)
+    let j = from + 1
+    while kind_at(c, j) == '.' && is_name(c, j + 1) && c.toks[j].at == c.toks[j - 1].end { name.push(".${spell(c, j + 1)}"); j += 2 }
+    (name, j)
+}
+
+const BLOOD_ITEMS: str = "pub priv fn struct enum union trait service layer bundle type const impl test namespace linear extern shareable"
+
+fn blood_at(c: Code, i: u64, mut out: Vec<Symbol>) {
+    if !says_any(c, i, "fn struct enum union trait service layer bundle type const") || !is_name(c, i + 1) { return }
+    if !c.toks[i].first && !says_any(c, i - 1, "pub priv linear extern shareable") && c.toks[i - 1].kind != ')' && c.toks[i - 1].kind != '{' { return }
+    let kind = spell(c, i)
+    let (name, next) = dotted(c, i + 1)
+    if kind == "type" || kind == "const" || kind == "bundle" {
+        out.push(symbol(c, kind, name, start_of(c, i), statement_from(c, next, false), true))
+        return
+    }
+    let (last, body) = block_from(c, next, "needs fails ensures from", BLOOD_ITEMS)
+    out.push(symbol(c, kind, name, start_of(c, i), last, body))
+}
+
+fn rust_at(c: Code, i: u64, mut out: Vec<Symbol>) {
+    if says(c, i, "impl") && (c.toks[i].first || says_any(c, i - 1, "unsafe default")) {
+        let (last, body) = block_from(c, i + 1, "", "")
+        if !body { return }
+        // The type is behind `for` when there is one, without its path and its arguments.
+        let j = i + 1
+        let level: u64 = 0
+        let name: str = ""
+        let done = false
+        while j < c.toks.len() && c.toks[j].kind != '{' && !says(c, j, "where") {
+            let k = c.toks[j].kind
+            if k == '<' { level += 1; if name != "" { done = true } }
+            if k == '>' && !is_arrow(c, j) && kind_at(c, j - 1) != '-' && level > 0 { level -= 1 }
+            if level == 0 && k == 'a' {
+                if says(c, j, "for") { name = ""; done = false }
+                else if !done && !says_any(c, j, "dyn mut const") { name = spell(c, j) }
+            }
+            j = past(c, j)
+        }
+        let s = symbol(c, "impl", name, start_of(c, i), last, true)
+        s.hidden = true
+        out.push(move s)
+        return
+    }
+    if says(c, i, "macro_rules") && is_name(c, i + 2) {
+        let (last, body) = block_from(c, i + 3, "", "")
+        out.push(symbol(c, "macro", spell(c, i + 2), i, last, body))
+        return
+    }
+    if !says_any(c, i, "fn struct enum union trait mod const static type") { return }
+    let at = if says(c, i + 1, "mut") { i + 2 } else { i + 1 }
+    if !is_name(c, at) || says_any(c, at, "fn unsafe async extern") { return }
+    let kind = spell(c, i)
+    if kind == "union" && kind_at(c, at + 1) != '{' && kind_at(c, at + 1) != '<' { return }
+    if kind == "const" || kind == "static" || kind == "type" {
+        if (kind == "const" && kind_at(c, i - 1) == '*') || (kind_at(c, at + 1) != ':' && kind_at(c, at + 1) != '=' && kind_at(c, at + 1) != '<') { return }
+        out.push(symbol(c, kind, spell(c, at), start_of(c, i), statement_from(c, at + 1, false), true))
+        return
+    }
+    let (last, body) = block_from(c, at + 1, "", "")
+    out.push(symbol(c, kind, spell(c, at), start_of(c, i), last, body))
+}
+
+fn go_at(c: Code, i: u64, mut out: Vec<Symbol>) {
+    if !c.toks[i].first { return }
+    if says(c, i, "func") {
+        let at = i + 1
+        let name: str = ""
+        if kind_at(c, at) == '(' {
+            let j = at + 1
+            while j < c.toks.len() && c.toks[j].kind != ')' { if is_name(c, j) { name = "${spell(c, j)}." }; j = past(c, j) }
+            at = past(c, at)
+        }
+        if !is_name(c, at) { return }
+        name.push(spell(c, at))
+        let (last, body) = block_from(c, at + 1, "interface struct", "*")
+        out.push(symbol(c, "func", name, i, last, body))
+        return
+    }
+    if !says(c, i, "type") { return }
+    if is_name(c, i + 1) { out.push(symbol(c, "type", spell(c, i + 1), i, statement_from(c, i + 2, false), true)); return }
+    if kind_at(c, i + 1) != '(' || c.toks[i + 1].mate == NONE { return }
+    let j = i + 2
+    while j < c.toks[i + 1].mate {
+        if c.toks[j].first && is_name(c, j) {
+            let last = statement_from(c, j + 1, false)
+            out.push(symbol(c, "type", spell(c, j), j, last, true))
+            j = last + 1
+        } else { j = past(c, j) }
+    }
+}
+
+/// C has no keyword for a function, so whole statements at the top level are read in order.
+fn c_all(c: Code, mut out: Vec<Symbol>) {
+    let start: u64 = 0
+    let j: u64 = 0
+    let value = false
+    let tags: Vec<(str, str)> = []
+    while j < c.toks.len() {
+        let k = c.toks[j].kind
+        if k == ';' {
+            if says(c, start, "typedef") && j > start && is_name(c, j - 1) { tags.push(("typedef", spell(c, j - 1))) }
+            for t in tags { out.push(symbol(c, t.0, t.1, start, j, true)) }
+        }
+        if k == ';' || k == '}' { tags.clear(); value = false; start = j + 1; j += 1; continue }
+        if k == '=' { value = true }
+        if k == '{' && j > 1 && kind_at(c, j - 1) == '"' && says(c, j - 2, "extern") { start = j + 1; j += 1; continue }
+        if says_any(c, j, "struct enum union") && is_name(c, j + 1) && kind_at(c, j + 2) == '{' { tags.push((spell(c, j), spell(c, j + 1))) }
+        let callable = !value && is_name(c, j) && kind_at(c, j + 1) == '(' && c.toks[j + 1].mate != NONE &&
+            !says_any(c, j, "if while for switch return sizeof __attribute__ __declspec typeof _Static_assert static_assert _Alignas")
+        if callable {
+            let t = c.toks[j + 1].mate + 1
+            while is_name(c, t) && (kind_at(c, t + 1) != '(' || has(c.text, c.toks[t].at, "__")) {
+                t = if kind_at(c, t + 1) == '(' { past(c, t + 1) } else { t + 1 }
+            }
+            if kind_at(c, t) == '{' && c.toks[t].mate != NONE {
+                out.push(symbol(c, "function", spell(c, j), start, c.toks[t].mate, true))
+                j = c.toks[t].mate + 1
+                start = j
+                continue
+            }
+            if kind_at(c, t) == ';' && j > start && !says(c, start, "typedef") { out.push(symbol(c, "function", spell(c, j), start, t, false)); j = t; continue }
+        }
+        j = past(c, j)
+    }
+}
+
+fn shell_at(c: Code, i: u64, mut out: Vec<Symbol>) {
+    let word = says(c, i, "function")
+    let at = if word { i + 1 } else { i }
+    if !is_name(c, at) || (i > 0 && !c.toks[i].first && kind_at(c, i - 1) != ';' && kind_at(c, i - 1) != '{' && kind_at(c, i - 1) != '}') { return }
+    let body = at + 1
+    if kind_at(c, body) == '(' && c.toks[body].mate == body + 1 { body += 2 } else if !word { return }
+    if (kind_at(c, body) != '{' && kind_at(c, body) != '(') || c.toks[body].mate == NONE { return }
+    out.push(symbol(c, "function", spell(c, at), i, c.toks[body].mate, true))
+}
+
+/// The body of a function whose parameters open at `open`, past a return type. `NONE` without a body.
+fn script_body(c: Code, open: u64) -> u64 {
+    if kind_at(c, open) != '(' || c.toks[open].mate == NONE { return NONE }
+    let j = c.toks[open].mate + 1
+    if kind_at(c, j) == ':' {
+        j += 1
+        while j < c.toks.len() {
+            let k = c.toks[j].kind
+            if k == '{' {
+                let p = kind_at(c, j - 1)
+                if !(p == ':' || p == '|' || p == '&' || p == ',' || p == '<' || is_arrow(c, j - 1) || says_any(c, j - 1, "keyof extends infer readonly")) { break }
+            } else if k == ';' || k == '}' || k == ')' || k == ',' { return NONE }
+            else if c.toks[j].first && !joins_next(c, j - 1) && !joins_last(c, j) { return NONE }
+            j = past(c, j)
+        }
+    }
+    if kind_at(c, j) == '{' && c.toks[j].mate != NONE { j } else { NONE }
+}
+
+fn past_angles(c: Code, i: u64) -> u64 {
+    if kind_at(c, i) != '<' { return i }
+    let level: u64 = 0
+    let j = i
+    while j < c.toks.len() {
+        let k = c.toks[j].kind
+        if k == '<' { level += 1 }
+        if k == '>' && !is_arrow(c, j) { level -= 1; if level == 0 { return j + 1 } }
+        if k == ';' || k == ')' || k == '}' { return i }
+        j = past(c, j)
+    }
+    i
+}
+
+/// Whether the value at `i` is a function or a class, also inside one call as in `memo(() => ..)`.
+fn makes_function(c: Code, i: u64, wrapped: bool) -> bool {
+    let j = if says(c, i, "async") { i + 1 } else { i }
+    if says_any(c, j, "function class") { return true }
+    if is_name(c, j) && is_arrow(c, j + 2) { return true }
+    let open = past_angles(c, j)
+    if kind_at(c, open) == '(' && c.toks[open].mate != NONE {
+        let after = c.toks[open].mate + 1
+        if is_arrow(c, after + 1) { return true }
+        if kind_at(c, after) != ':' { return false }
+        while after < c.toks.len() {
+            if is_arrow(c, after) { return true }
+            let k = c.toks[after].kind
+            if k == ';' || k == ',' || k == ')' || k == '}' { return false }
+            after = past(c, after)
+        }
+        return false
+    }
+    if wrapped || !is_name(c, j) { return false }
+    let call = if says(c, j, "React") && kind_at(c, j + 1) == '.' { j + 3 } else { j + 1 }
+    call = past_angles(c, call)
+    kind_at(c, call) == '(' && makes_function(c, call + 1, true)
+}
+
+/// Behind a type annotation, at the `=` of the value. `NONE` when there is no value.
+fn value_sign(c: Code, i: u64) -> u64 {
+    let j = i
+    if kind_at(c, j) == ':' {
+        j += 1
+        while j < c.toks.len() && !(c.toks[j].kind == '=' && !is_arrow(c, j + 1)) {
+            let k = c.toks[j].kind
+            if k == ';' || k == ',' || k == ')' || k == '}' || (c.toks[j].first && !joins_next(c, j - 1) && !joins_last(c, j)) { return NONE }
+            j = past(c, j)
+        }
+    }
+    if kind_at(c, j) == '=' && !is_arrow(c, j + 1) && kind_at(c, j + 1) != '=' { j } else { NONE }
+}
+
+const MEMBER_WORDS: str = "public private protected static readonly async override abstract get set declare accessor"
+
+fn script_at(c: Code, i: u64, mut out: Vec<Symbol>) {
+    if !is_name(c, i) { return }
+    let last_kind = if i > 0 { kind_at(c, i - 1) } else { 0u8 }
+    if last_kind == '.' && !(i > 1 && kind_at(c, i + 1) == '=') { return }
+    if says(c, i, "function") {
+        let at = if kind_at(c, i + 1) == '*' { i + 2 } else { i + 1 }
+        if !is_name(c, at) { return }
+        let open = past_angles(c, at + 1)
+        if kind_at(c, open) != '(' { return }
+        let body = script_body(c, open)
+        let last = if body != NONE { c.toks[body].mate } else { statement_from(c, open, false) }
+        out.push(symbol(c, "function", spell(c, at), start_of(c, i), last, body != NONE))
+        return
+    }
+    if says_any(c, i, "class interface enum namespace module type") && is_name(c, i + 1) && !says_any(c, i + 1, "extends implements") {
+        let kind = spell(c, i)
+        if kind != "class" && !c.toks[i].first && !says_any(c, i - 1, "export declare const default") { return }
+        if kind == "type" {
+            let sign = past_angles(c, i + 2)
+            if kind_at(c, sign) == '=' { out.push(symbol(c, kind, spell(c, i + 1), start_of(c, i), statement_from(c, sign, false), true)) }
+            return
+        }
+        let j = i + 2
+        while j < c.toks.len() && c.toks[j].kind != ';' {
+            if c.toks[j].kind == '<' { j = std.num.max(past_angles(c, j), j + 1); continue }
+            if c.toks[j].kind == '{' {
+                if c.toks[j].mate != NONE { out.push(symbol(c, kind, spell(c, i + 1), start_of(c, i), c.toks[j].mate, true)) }
+                return
+            }
+            j = past(c, j)
+        }
+        return
+    }
+    if says_any(c, i, "const let var") && is_name(c, i + 1) && !says(c, i + 1, "enum") {
+        let sign = value_sign(c, i + 2)
+        let works = sign != NONE && makes_function(c, sign + 1, false)
+        out.push(symbol(c, if works { "function" } else { "var" }, spell(c, i + 1), start_of(c, i), statement_from(c, i + 2, false), true))
+        return
+    }
+    // A class member, an object member or an assignment such as `exports.run = () => {..}`.
+    if says_any(c, i, "if for while switch catch with return typeof await new super import do else function") { return }
+    let begins = c.toks[i].first || last_kind == '{' || last_kind == ',' || last_kind == ';' || last_kind == '}' || last_kind == '*' || last_kind == '#' || last_kind == '.' || says_any(c, i - 1, MEMBER_WORDS)
+    if i > 0 && !begins { return }
+    let name = if last_kind == '#' { "#${spell(c, i)}" } else { spell(c, i) }
+    let from = start_of(c, i)
+    let body = script_body(c, past_angles(c, i + 1))
+    if body != NONE && last_kind != '.' { out.push(symbol(c, "method", name, from, c.toks[body].mate, true)); return }
+    let sign = value_sign(c, i + 1)
+    if sign != NONE && makes_function(c, sign + 1, false) { out.push(symbol(c, "function", name, from, statement_from(c, sign + 1, false), true)); return }
+    if kind_at(c, i + 1) == ':' && (last_kind == '{' || last_kind == ',') && makes_function(c, i + 2, false) {
+        out.push(symbol(c, "function", name, from, statement_from(c, i + 2, true), true))
+    }
+}
+
+@derive(Copy)
+struct Open { at: u64, indent: u64 }
+
+/// Python has no brackets to match: a block ends where the indentation falls back.
+fn python_all(c: Code, mut out: Vec<Symbol>) {
+    let text: [u8] = c.text
+    let open: Vec<Open> = []
+    let level: u64 = 0
+    let joined = false
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at)
+        let from = at
+        let indent: u64 = 0
+        while from < end && (text[from] == ' ' || text[from] == '\t') { indent += if text[from] == '\t' { 8 - indent % 8 } else { 1u64 }; from += 1 }
+        let last = end
+        while last > from && (text[last - 1] == ' ' || text[last - 1] == '\t' || text[last - 1] == '\r') { last -= 1 }
+        let fresh = level == 0 && !joined
+        if last > from {
+            let note = fresh && text[from] == NOTE
+            if fresh && !note { while open.len() > 0 && open[open.len() - 1].indent >= indent { let _ = open.pop() ?? break } }
+            for o in open { if !note || o.indent < indent { out[o.at].to = last } }
+            if fresh && !note {
+                let k = if has(text, from, "async ") { from + 6 } else { from }
+                while k < last && text[k] == ' ' { k += 1 }
+                let kind = if has(text, k, "def ") { "function" } else if has(text, k, "class ") { "class" } else { "" }
+                if kind != "" {
+                    k += if kind == "class" { 6u64 } else { 4u64 }
+                    while k < last && text[k] == ' ' { k += 1 }
+                    let start = k
+                    while k < last && word_byte(text[k]) { k += 1 }
+                    open.push(Open { at: out.len(), indent })
+                    out.push(Symbol { kind, name: std.text.from_utf8_lossy(text[start..k]), from, to: last })
+                }
+            }
+            for b in text[from..last] {
+                if b == '(' || b == '[' || b == '{' { level += 1 }
+                if (b == ')' || b == ']' || b == '}') && level > 0 { level -= 1 }
+            }
+            joined = text[last - 1] == '\\'
+        } else { joined = false }
+        at = end + 1
+    }
+}
+
+/// Every declaration, in the order of the source, with the full name `Outer.inner`.
+pub fn symbols(src: [u8], lang: Lang) -> Vec<Symbol> fails { Refusal } {
+    let c = read_code(src, lang)
+    if c.broken != "" { fail Refusal.new("symbols_unclear", "cannot tell where symbols end: ${c.broken}. Use --line or more context in place of --symbol") }
+    let found: Vec<Symbol> = []
+    match lang {
+        .Python => python_all(c, mut found),
+        .C => c_all(c, mut found),
+        _ => for i in 0..c.toks.len() {
+            match lang {
+                .Blood => blood_at(c, i, mut found),
+                .Rust => rust_at(c, i, mut found),
+                .Go => go_at(c, i, mut found),
+                .Shell => shell_at(c, i, mut found),
+                _ => script_at(c, i, mut found),
+            }
+        },
+    }
+    found.sort_by { (a: Symbol, b: Symbol) -> Ordering => a.from.cmp(b.from).then(b.to.cmp(a.to)) }
+    let out: Vec<Symbol> = []
+    let around: Vec<u64> = []
+    for s in move found {
+        while around.len() > 0 && out[around[around.len() - 1]].to <= s.from { let _ = around.pop() ?? break }
+        let twin = false
+        for i in around {
+            let p = out[i]
+            if p.from == s.from && p.to == s.to && (p.name == s.name || p.name.ends_with(".${s.name}")) { twin = true }
+        }
+        let local = false
+        for i in around { if out[i].kind == "function" || out[i].kind == "method" || out[i].kind == "fn" { local = true } }
+        if twin || (local && (s.kind == "var" || s.kind == "const" || s.kind == "static" || s.kind == "type")) { continue }
+        if around.len() > 0 {
+            let p = out[around[around.len() - 1]]
+            if p.from != s.from || p.to != s.to { s.name = "${p.name}.${s.name}" }
+        }
+        around.push(out.len())
+        out.push(move s)
+    }
+    out
+}
+
+/// The one declaration that `name` means. `line` (0: none) picks among several.
+pub fn find_symbol(src: [u8], path: str, name: str, line: u64) -> Symbol fails { Refusal } {
+    let .Some(lang) = language(path) else {
+        fail Refusal.new("no_symbols", "--symbol does not know this file type. It reads .blood .py .ts .tsx .js .go .rs .c .h .sh")
+    }
+    let want = name.replace("::", ".")
+    let tail = ".$want"
+    let all = symbols(src, lang)?
+    let hits: Vec<Symbol> = []
+    for s in all { if !s.hidden && (s.name == want || s.name.ends_with(tail)) { hits.push(s.clone()) } }
+    // A prototype steps back for the definition.
+    let whole = false
+    for s in hits { if s.body { whole = true } }
+    if whole { hits.retain { s => s.body } }
+    let lines = Lines.of(src)
+    if hits.len() > 1 && line > 0 && line <= lines.count() {
+        let at = lines.begin(line)
+        let end = lines.end(line)
+        hits.retain { s => s.from < end && s.to > at }
+        // The innermost one when they nest.
+        let inner = hits.len().saturating_sub(1)
+        if inner > 0 && hits[0].to >= hits[inner].to { hits = [hits[inner].clone()] }
+    }
+    if hits.len() == 1 { let .Some(s) = hits.get_cloned(0) else { fail Refusal.new("no_symbols", "no symbol") }; return s }
+    if hits.len() > 1 {
+        let places = [ "${s.kind} ${s.name} (lines ${lines.at(s.from)}-${lines.at(s.to - 1)})" for s in hits ]
+        let e = Refusal.new("symbol_ambiguous", "${hits.len()} symbols are named $name: ${std.text.join(places, ", ")}. Name it in full, as Outer.inner, or add --line N")
+        e.lines = [lines.at(s.from) for s in hits]
+        fail e
+    }
+    let e = Refusal.new("symbol_not_found", "no symbol is named $name")
+    let last = want.split(".")
+    let short = last[last.len() - 1].clone()
+    let near: Vec<str> = []
+    for s in all { if !s.hidden && near.len() < 6 && likeness(short, s.name[(std.bytes.rfind_byte(s.name, '.') ?? 0)..]) >= 50 { near.push("${s.name} (line ${lines.at(s.from)})") } }
+    if near.len() > 0 { e.message.push(". Close: ${std.text.join(near, ", ")}") }
+    else if all.len() > 0 && all.len() <= 12 { e.message.push(". It has: ${std.text.join([s.name.clone() for s in all if !s.hidden], ", ")}") }
+    fail e
+}
+
+/// The bytes that belong to a symbol: whole lines, unless something else shares them.
+pub fn symbol_range(src: [u8], s: Symbol) -> (u64, u64) {
+    let from = s.from
+    while from > 0 && (src[from - 1] == ' ' || src[from - 1] == '\t') { from -= 1 }
+    if from > 0 && src[from - 1] != '\n' { from = s.from }
+    let to = s.to
+    while to < src.len() && (src[to] == ' ' || src[to] == '\t' || src[to] == '\r' || src[to] == ';' || src[to] == ',') { to += 1 }
+    if to >= src.len() { return (from, src.len()) }
+    if src[to] == '\n' { (from, to + 1) } else { (from, s.to) }
+}
