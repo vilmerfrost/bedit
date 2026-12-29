@@ -137,8 +137,14 @@ fn joins_last(c: Code, i: u64) -> bool {
 /// The last token of an expression or a one-line declaration. `comma` ends it too, for an object member.
 fn statement_from(c: Code, from: u64, comma: bool) -> u64 {
     let j = from
+    let seen_arrow = false
     while j < c.toks.len() {
         let k = c.toks[j].kind
+        // Skip generic commas in the signature. After =>, a comparison can precede the next member.
+        if comma && !seen_arrow {
+            if is_arrow(c, j) { seen_arrow = true }
+            if k == '<' { j = std.num.max(past_angles(c, j), j + 1); continue }
+        }
         if k == ';' { return j }
         if k == ')' || k == ']' || k == '}' || (k == ',' && comma) { return j - 1 }
         if j > from && c.toks[j].first && !joins_next(c, j - 1) && !joins_last(c, j) {

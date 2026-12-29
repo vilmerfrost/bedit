@@ -749,11 +749,23 @@ fn hint_details(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
 
 fn generic_members(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let src = "class S { load = (id: string): Map<string, number> => { return call(1) }; handle: Record<string, any> = (x: string) => { return call(1) } }\nfunction View() { const act: Handler<Req, Res> = () => { return call(1) } }\n"
+    src.push(r#"const api = {
+  load: (id: string): Map<string, number> => {
+    return call(1)
+  },
+  transform: <T, U>(x: T): Record<T, U> => { return call(1) }
+}
+const obj = { load: (m: Map<string, number>): Record<string, Map<string, boolean>> => { return call(1) }, cmp: (a, b) => a < b, next: (c) => c > 0 }
+"#)
     c.put("a.ts", src)?
-    for name in ["S.load", "S.handle", "View.act"] {
+    for name in ["S.load", "S.handle", "View.act", "api.load", "api.transform", "obj.load"] {
         let _ = c.want(0, "", ["replace", "a.ts", "--symbol", name.clone(), "--old", "call(1)", "--new", "call(2)"])?
     }
-    c.same("a.ts", src.replace("call(1)", "call(2)"))?
+    let _ = c.want(2, "elsewhere", ["replace", "a.ts", "--symbol", "obj.cmp", "--old", "c > 0", "--new", "false"])?
+    let _ = c.want(0, "", ["replace", "a.ts", "--symbol", "obj.cmp", "--old", "a < b", "--new", "a <= b"])?
+    let _ = c.want(0, "", ["replace", "a.ts", "--symbol", "obj.next", "--old", "c > 0", "--new", "c >= 0"])?
+    c.same("a.ts", src.replace("call(1)", "call(2)").replace("a < b", "a <= b").replace("c > 0", "c >= 0"))?
+
     let many: str = "class A { rub() {} }\n"
     for i in 0..15 { many.push("function f$i() {}\n") }
     c.put("a.ts", many)?

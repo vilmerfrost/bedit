@@ -90,6 +90,8 @@ regular expressions, templates and here-documents do not count. Decorators, attr
 are outside its range. When several symbols share a name, the error lists them. When the brackets of a file do not add up,
 `--symbol` refuses instead of guessing. In C, only the first branch of an `#if` is read, or the `#else` of an `#if 0`.
 TypeScript methods, arrow functions and typed properties accept generic types such as `Map<string, Set<number>>`.
+For an object member such as `load: <T, U>(x: T): Record<T, U> => { ... }`, `--symbol api.load` includes the
+whole body. A comparison such as `a < b` in the body keeps the next member outside the range.
 A missing symbol shows similar names or a sample of up to 12 visible declarations and the number omitted.
 A Rust file can start with `const`.
 

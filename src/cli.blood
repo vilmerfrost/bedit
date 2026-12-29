@@ -51,7 +51,8 @@ Usage: bedit replace FILE --old TEXT --new TEXT [OPTIONS]
   --all                replace every occurrence
   --line N             take the occurrence on line N, or the symbol at line N
   --symbol NAME        look only inside this function, class, struct or method.
-                       Outer.inner names a member. Reads .blood .py .ts .tsx .js .go .rs .c .h .sh
+                       Outer.inner names a member, including a generic TypeScript arrow function.
+                       Reads .blood .py .ts .tsx .js .go .rs .c .h .sh
   --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
   --dry-run            show a unified diff and current/result SHA-256 prefixes without writing
   --root DIR           the folder to stay in. Relative paths then start there.

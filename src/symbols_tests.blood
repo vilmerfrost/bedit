@@ -200,6 +200,18 @@ test "generic commas do not end arrow functions or typed members" {
         let e = Edit { file: "a.ts", op: .Replace, symbol: name.clone(), old: old.clone(), text: "fixed()" }
         assert planned(src, "a.ts", e) == src.replace(old, "fixed()")
     }
+
+    let load = "load: (id: string): Map<string, number> => {\n    return call(id)\n  }"
+    let transform = "transform: <T, U>(x: T): Record<T, U> => { return convert(x) }"
+    let nested = "load: (m: Map<string, number>): Record<string, Map<string, boolean>> => { return wrap(m) }"
+    let cmp = "cmp: (a, b) => a < b"
+    let next = "next: (c) => c > 0"
+    let objects = "const api = {\n  $load,\n  $transform\n}\nconst obj = { $nested, $cmp, $next }\n"
+    let lines = Lines.of(objects)
+    for (name, member) in [("api.load", load), ("api.transform", transform), ("obj.load", nested), ("obj.cmp", cmp), ("obj.next", next)] {
+        let s = find_symbol_indexed(objects, lines, "a.ts", name, 0)?
+        assert objects[s.from..s.to] == member
+    }
 }
 
 test "symbol hints use the leaf name and count omitted declarations" {
