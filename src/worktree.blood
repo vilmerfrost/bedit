@@ -1,0 +1,64 @@
+namespace bedit
+
+// MCP root selection. Read only Git's small registration records. Never run a command or
+// load repository configuration on a caller's behalf. These records never enter a reply.
+
+fn git_record(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .File) || st.nlink != 1 { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8192) ?? return ""
+    let text = std.text.trim_end(bytes.to_str() ?? return "")
+    if text.contains("\n") || has_byte(text, 0) { return "" }
+    text
+}
+
+fn git_path(base: str, record: str) -> str needs { std.sys.Fs } {
+    if record == "" { return "" }
+    let path = if record.starts_with("/") { record.clone() } else { child_path(base, record) }
+    let real = std.sys.Fs.resolve(path) ?? return ""
+    if real != std.path.normalize(path) { return "" }
+    real
+}
+
+/// Accept a main checkout or a linked checkout with reciprocal gitdir and commondir records.
+/// A .git pointer copied into another directory does not confer access to it.
+fn common_dir(dir: str) -> str needs { std.sys.Fs } {
+    let marker = child_path(dir, ".git")
+    let st = std.sys.Fs.lstat(marker) ?? return ""
+    if st.kind is .Dir { return marker }
+    let line = git_record(marker)
+    if !line.starts_with("gitdir: ") { return "" }
+    let admin = git_path(dir, line[8..].clone())
+    let registrations = std.path.parent(admin) ?? return ""
+    let common = std.path.parent(registrations) ?? return ""
+    if (std.path.file_name(common) ?? "") != ".git" || registrations != child_path(common, "worktrees") { return "" }
+    if git_path(admin, git_record("$admin/commondir")) != common { return "" }
+    if git_path(admin, git_record("$admin/gitdir")) != marker { return "" }
+    common
+}
+
+fn permits(a: Access, dir: str) -> bool needs { std.sys.Fs } {
+    if !a.locked { return true }
+    for r in a.roots {
+        if r.id.is_none() || !is_folder(r.real, r.id) { continue }
+        if r.real == dir || under(r.real, dir).is_some() { return true }
+        let common = common_dir(r.real)
+        if common != "" && common_dir(dir) == common { return true }
+    }
+    false
+}
+
+/// The selection lasts for one call. The original set of roots is never widened or mutated.
+fn select_root(a: Access, requested: Option<str>) -> Access needs { std.sys.Fs } fails { Refusal } {
+    let .Some(dir) = requested else { return a.clone() }
+    if dir == "" { fail usage("root must name an existing folder") }
+    let path = if dir.starts_with("/") { dir.clone() } else { child_path(a.base, dir) }
+    no_secret(path)?
+    let real = real_dir(path)?
+    check_root_path(path, real)?
+    let root = root_at(path, real)?
+    if root.id.is_none() || !permits(a, real) || !is_folder(real, root.id) {
+        fail Refusal.new("outside", "root is outside the configured folders and their linked worktrees")
+    }
+    Access { roots: [root], base: real, locked: true, selected: true }
+}

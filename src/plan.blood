@@ -5,6 +5,8 @@ namespace bedit
 
 @derive(Copy, Eq, Show)
 pub enum Op {
+    /// One standalone file, with its exact line endings.
+    Create,
     /// `old` becomes `text`.
     Replace,
     /// Lines `start..=end` become `text`.
@@ -21,6 +23,7 @@ pub struct Edit {
     file: str, op: Op, old: str = "", text: str = "",
     all: bool = false, line: u64 = 0, symbol: str = "",
     start: u64 = 0, end: u64 = 0, sha256: str = "",
+    mkdir: bool = false, overwrite: bool = false,
 }
 
 /// Bytes `from..to` of the original become `text`.
@@ -37,6 +40,10 @@ fn check_edit(e: Edit) fails { Refusal } {
     if e.file == "" { fail Refusal.new("usage", "no file is named") }
     if e.sha256 != "" && !hex_prefix(e.sha256) { fail Refusal.new("usage", "the sha256 needs 12 to 64 hex digits") }
     match e.op {
+        .Create => {
+            if e.text.len() > MAX_FILE { fail Refusal.new("too_large", "content is over 32 MiB") }
+            if has_byte(e.text, 0) { fail Refusal.new("not_text", "content contains a NUL byte") }
+        },
         .Replace => {
             if e.old == "" { fail Refusal.new("usage", "the old text is empty. Insert with lines --insert-after N") }
             if e.old == e.text { fail Refusal.new("no_change", "the old and the new text are the same") }

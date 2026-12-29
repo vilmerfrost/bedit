@@ -200,6 +200,140 @@ test "the worst error decides the exit status" {
     assert worst(["io"]) == 5
 }
 
+test "create has its own flags and keeps batch unchanged" {
+    assert parsed(["create", "f", "--content=--json", "--repo", ".", "--mkdir"]) == "ok"
+    assert parsed(["create", "f", "--root", ".", "--repo", "."]).contains("twice")
+    assert parsed(["create", "f", "--content", "--overwrite"]).contains("needs a value")
+    assert parsed(["create", "f", "--overwrite", "--overwrite"]).contains("twice")
+    assert parsed(["replace", "f", "--overwrite"]).contains("unknown flag")
+    assert batch_code(r#"[{"file":"a","op":"create","new":"b"}]"#).contains("needs \"op\"")
+    assert telemetry_command(["create"]) == "create" && tool_label("bedit_create") == "mcp-create"
+}
+
+test "create checks all prefixes before making a directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        for bad in ["sub/credentials/f", "sub/.env", "sub/.ssh/file", "sub/.git/config", "sub/a.key/file", "sub/a.pem", "sub/../x", "../x", "/outside"] {
+            let code = try { apply_create(a, Edit { file: bad.clone(), op: .Create, mkdir: true }, false)?; 0u8 } catch { r => r.exit() }
+            assert code == 3
+        }
+        assert code_of(Edit { file: "x", op: .Create, text: "a\0b" }) == "not_text"
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "create preserves exact bytes and requires explicit overwrite" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let e = Edit { file: "d/file", op: .Create, text: "α\r\nβ", mkdir: true }
+        let path = tmp.join("d/file")?
+        assert apply_create(a, e, true)?.diff.starts_with("--- /dev/null\n+++ b/d/file\n")
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        assert apply_create(a, e, false)?.added == 2
+        let before = std.sys.Fs.lstat(path)?
+        assert before.nlink == 1 && (before.mode & 63) == 0
+        assert (try { apply_create(a, e, false)?; "" } catch { r => r.code.clone() }) == "exists"
+        assert std.sys.Fs.read_text(path)? == e.text
+        let empty = Edit { overwrite: true, text: "", ..e }
+        assert apply_create(a, empty, true)?.removed == 2
+        assert std.sys.Fs.lstat(path)? == before
+        assert apply_create(a, empty, false)?.removed == 2
+        assert std.sys.Fs.read_text(path)? == ""
+        assert std.sys.Fs.lstat(path)?.mode == before.mode
+    }
+}
+
+/// A writer that ignores the advisory folder lock wins immediately before link(2).
+layer PublishRace: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(to, .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "winner")?
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+
+test "create never replaces a competing file at publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        provide { PublishRace } {
+            let e = Edit { file: "a", op: .Create, text: "loser" }
+            let code = try { apply_create(a, e, false)?; "" } catch { r => r.code.clone() }
+            assert code == "exists"
+        }
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "winner"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "create over MCP refuses missing content and invalid options" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        for args in [r#"{"file":"a"}"#, r#"{"file":"a","content":"","overwrite":"true"}"#, r#"{"file":"a","content":"a\u0000b"}"#, r#"{"file":"a","content":"","extra":true}"#] {
+            let reply = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_create\",\"arguments\":$args}}")
+            assert reply.failed && reply.label == "mcp-create"
+        }
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "MCP global root selection is per call and explicit roots stay locked" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$base/main/sub")?
+        std.sys.Fs.make_dir_all("$base/other")?
+        std.sys.Fs.symlink("sub", "$base/main/alias")?
+        let global = Access.open([], true)?
+        let chosen = select_root(global, .Some("$base/other"))?
+        assert chosen.base == "$base/other" && chosen.selected
+        assert select_root(global, .None)?.base == global.base
+        let locked = Access.open(["$base/main"], true)?
+        assert select_root(locked, .Some("sub"))?.base == "$base/main/sub"
+        for dir in ["../other", "alias", "missing", "", "$base/main/.git"] {
+            let refused = try { let _ = select_root(locked, .Some(dir.clone()))?; false } catch { Refusal { .. } => true }
+            assert refused
+        }
+        let args = std.json.Value.parse("{\"root\":${std.json.encode("$base/other")},\"file\":\"test\",\"content\":\"first\"}")?
+        assert call_tool(global, "bedit_create", args)?.files == 1
+        assert std.sys.Fs.read_text("$base/other/test")? == "first"
+        assert (try { call_tool(locked, "bedit_create", args)?; 0u8 } catch { r => r.exit() }) == 3
+    }
+}
+
+test "MCP requires the linked checkout and Git registration to agree" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let admin = "$base/main/.git/worktrees/linked"
+        std.sys.Fs.make_dir_all(admin)?
+        std.sys.Fs.make_dir_all("$base/linked")?
+        std.sys.Fs.write_atomic("$base/linked/.git", "gitdir: ../main/.git/worktrees/linked\n")?
+        std.sys.Fs.write_atomic("$admin/commondir", "../..\n")?
+        let locked = Access.open(["$base/main"], true)?
+        assert !permits(locked, "$base/linked")
+        std.sys.Fs.write_atomic("$admin/gitdir", "../../../../linked/.git\n")?
+        let linked = select_root(locked, .Some("../linked"))?
+        let _ = apply_create(linked, Edit { file: "a", op: .Create, text: "one" }, false)?
+        let _ = apply(linked, [Edit { file: "a", op: .Replace, old: "one", text: "two" }], false)?
+        assert std.sys.Fs.read_text("$base/linked/a")? == "two"
+        assert permits(Access.open(["$base/linked"], true)?, "$base/main")
+        std.sys.Fs.write_atomic("$admin/commondir", "..\n")?
+        assert !permits(locked, "$base/linked")
+    }
+}
+
 test "roots and links" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bedit-test")?

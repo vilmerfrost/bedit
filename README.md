@@ -1,9 +1,10 @@
 # bedit
 
-Atomic edits for coding agents: exact text, line ranges, or many files at once. One binary, as a command line
+Create files and edit exact text, line ranges or many files at once. One binary, as a command line
 tool and as an MCP server. Pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
 
 ```sh
+bedit create docs/notes.md --mkdir --content '# Notes'
 bedit replace src/app.ts --symbol Store.save --old 'return null' --new 'return row'
 bedit lines notes.md --insert-after 12 --new 'one more line'
 bedit batch edits.json --dry-run
@@ -31,9 +32,36 @@ As an MCP server, for example in Claude Code:
 claude mcp add bedit -- /path/to/bedit mcp --root /path/to/repo
 ```
 
-The tools are `bedit_replace`, `bedit_lines` and `bedit_batch`.
+The tools are `bedit_create`, `bedit_replace`, `bedit_lines` and `bedit_batch`.
 Send one JSON-RPC message per line. Blank lines and notifications have no reply.
 If `tools/call` lacks a nonempty string in `params.name`, the server returns error `-32602` with the request ID.
+
+All four tools accept an optional `root` string for one call. Relative roots start at the server's first root.
+With no startup `--root`, any existing unfenced directory is available. With `--root`, choose that directory,
+a folder inside it, or a linked Git worktree of the same checkout. The worktree and Git's registration must
+point to each other. A copied `.git` file is insufficient. A selected root disallows symlinks and `..` in file paths.
+For a batch, put `root` beside `edits`. Omitting `root` keeps the server's original scope.
+
+## create
+
+`bedit create FILE (--content TEXT | --stdin) [--mkdir] [--overwrite] [--repo DIR] [--dry-run] [--json]`
+
+Write UTF-8 exactly as supplied, including empty text and line endings. NUL bytes and input over 32 MiB
+are refused. Use `--repo` or `--root` to set the base. Missing folders require `--mkdir`. A dry run creates
+nothing. An existing file requires `--overwrite`. Creation is a standalone operation outside batches.
+
+```sh
+printf 'hello\n' | bedit create docs/hello.txt --stdin --mkdir --repo .
+```
+
+This MCP call selects a worktree for one operation.
+
+```json
+{"name":"bedit_create","arguments":{"root":"../worktree","file":"docs/hello.txt","content":"hello\n","mkdir":true}}
+```
+
+Only `file` and `content` are required. The booleans `mkdir`, `overwrite` and `dry_run` default to false.
+The MCP limit of 32 MiB applies to the whole encoded request line.
 
 ## replace
 
@@ -89,7 +117,7 @@ at the end of a file that has none.
 Every edit refers to the files as they are before the batch, so line numbers do not shift. Two edits of the same text are an
 error. Unknown fields are an error. Edits are numbered from 0, and all failures are reported at once.
 
-## Every command
+## Edit options
 
 Use `--name=value` for values that start with `--` or equal `-h`. For example, `--new=--dry-run` inserts the
 literal text `--dry-run`. Writing `--new --dry-run` instead exits 2 and leaves the file alone.
@@ -98,7 +126,7 @@ Only `mcp` accepts multiple `--root` options.
 | Option | Meaning |
 |---|---|
 | `--dry-run` | Prints a unified diff and the totals. Writes nothing. |
-| `--check-sha256 HASH` | Refuses when the file is not this version. 12 to 64 hex digits; answers print the new hash. In a batch and in MCP: `sha256`. |
+| `--check-sha256 HASH` | For replace and lines, require a version by 12 to 64 hex digits. Use `sha256` for existing-file edits in a batch or MCP. |
 | `--root DIR` | The folder to stay in. Relative paths then start there. Default: the Git repository around the working folder. |
 | `--json` | Answers and errors as one JSON object on standard output. |
 | `--help` | Flags and examples of the command. |
@@ -107,8 +135,8 @@ Only `mcp` accepts multiple `--root` options.
 |---|---|
 | 0 | Done |
 | 1 | A torture check failed |
-| 2 | The request does not fit: bad flag, no match, several matches, no such line or file, read-only or binary file |
-| 3 | Off limits: a secret, `.git`, outside the root, a hard link, not a regular file |
+| 2 | Bad flag, missing parent, file already exists, invalid text or size, failed match, missing file or line, read-only file |
+| 3 | A secret, `.git`, outside the allowed roots, a forbidden link or a non-regular file |
 | 4 | The file is not the version you read |
 | 5 | The disk failed. The message names any file that could not be put back and where its original is. |
 
@@ -119,6 +147,14 @@ CRLF pasted into an LF file. An unterminated last line uses the previous line's 
 the file stay as they are, also when they are not UTF-8.
 
 ## How a write works
+
+For `create`, check the name and every parent before making folders. Open each folder by identity and
+lock the final folder. Write an exclusive temporary file (`O_CREAT | O_EXCL`, mode `0600`) and link it to
+the new name. The link fails if another writer claimed the name first. Remove the temporary name.
+An explicit overwrite uses the checked exchange below and refuses a file system without exchange support.
+New folders use mode `0700` and may remain if a later step fails.
+
+Existing-file edits use the following steps.
 
 1. Read every file through [bsafe](https://github.com/vilmerfrost/bsafe), which proves that the open file is the one that was
    checked. Resolve all edits in memory.
@@ -137,13 +173,14 @@ moment in which another writer's new file could be replaced.
 - `SIGKILL` or a power cut in that moment can leave a batch half done, with the originals in `.bedit-*.tmp`. `bedit` does not
   call `fsync`.
 - The new file belongs to you. Mode bits are kept; ownership by someone else, extended attributes and ACLs are not.
-- Files over 32 MiB are refused. `bedit` changes files; it does not create, rename or delete them.
+- Files over 32 MiB are refused. Only `create` can add a file.
 
 ## Safety
 
 A path is held against the fence as it is written and as it resolves. Environment files, private keys, `.ssh`, credential
-files and the other names in `bsafe` are refused, and so is everything in `.git`, hooks included. Links inside the root are
-followed and stay links. Links that lead out are refused. The answer never holds any text of a refused file. `--new-file`
+files and the other names in `bsafe` are refused, and so is everything in `.git`, hooks included. Creation rejects
+links and `..` components even with `--overwrite`. Other edits follow links within the root unless a per-call root
+was selected. Links that lead out are refused. The answer never holds any text of a refused file. `--new-file`
 and a batch file may lie outside the root, but the fence applies to them too.
 
 This keeps an agent from an accident. It is no sandbox: whoever runs `bedit` can also run other programs.
@@ -174,13 +211,14 @@ Each call appends one line to a local file through [btelemetry](https://github.c
 name, time, memory, bytes printed and exit status. Never arguments, paths or text. Nothing leaves the machine.
 `BLOODTOOLS_TELEMETRY=0` turns it off.
 
-`bedit mcp` writes one line for each tool call, right after its answer: `mcp-replace`, `mcp-lines` or `mcp-batch`, with the time
+`bedit mcp` records `mcp-create`, `mcp-replace`, `mcp-lines` or `mcp-batch` after each answer, with the time
 of that call, the bytes of its answer line and exit 0, or 1 for an error. The server itself, `tools/list`, unknown tools and
 other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && blood test` (32 tests), then `./bedit torture-check --all` (31 checks). The batch
+`blood check && blood lint && blood test` (39 tests), then `./bedit torture-check --all` (35 checks).
+The suite needs Git for a temporary linked worktree. It checks concurrent creation and worktree access. The batch
 checks include a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
 
 MIT. See [LICENSE](LICENSE).

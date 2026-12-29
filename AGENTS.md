@@ -1,4 +1,4 @@
-# AGENTS.md: `bedit` v1.0.0
+# AGENTS.md: `bedit` v1.0.1
 
 ## Rule #1: run `blood guide` first
 
@@ -7,6 +7,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 
 ## Use it
 
+- `bedit create FILE --content TEXT` or `--stdin`. Add `--mkdir` for missing parents and `--overwrite` only to replace a file.
+- All four MCP tools take an optional per-call `root`. A server with `--root` allows its trees and their registered linked worktrees.
 - `bedit replace FILE --symbol NAME --old TEXT --new TEXT` for a change in one function. Give little context.
 - `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large.
 - Exit 2 with `closest:` shows the real lines. Copy them. Exit 4 means: read the file again. Exit 3 is final.
@@ -21,12 +23,13 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 | `src/mcp.blood` | JSON-RPC over standard input and output; telemetry of each tool call |
 | `src/engine.blood` | `apply`: the one way from edits to files |
 | `src/access.blood` | Roots, the fence, reading |
+| `src/worktree.blood` | Per-call MCP scope and reciprocal Git worktree registration |
 | `src/plan.blood` | Edits to byte ranges. Pure |
 | `src/text.blood` | Lines, line ends, search, the nearest match. Pure |
 | `src/mask.blood` | Blanks strings and comments of seven languages. Pure |
 | `src/symbols.blood` | Declarations and their ranges. Pure |
 | `src/diff.blood` | Line diff and unified output. Pure |
-| `src/commit.blood` | Temporary files, folder lock, exchange, rollback. The only code that writes |
+| `src/commit.blood` | Parent creation, temporary files, folder locks, publication, exchange and rollback. The only production code that writes edits |
 | `src/refusal.blood`, `src/report.blood` | Errors, exit status, text and JSON answers |
 | `src/torture.blood` | The torture suite |
 
@@ -37,6 +40,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - Use `--new=--flag` for literal option text. A separate `--flag` must never be consumed as a missing value.
 - Functions stay at 450 lines or less, with the smallest `needs` that works.
 - **Only `commit.blood` writes to disk**, and only what `apply` has checked in full. MCP and the command line share `apply`.
+- **Create stays standalone.** Fence every prefix, refuse links, pin each parent and lock the final folder. Publish an exclusive temporary file with a no-clobber link. Only an explicit overwrite may exchange an existing file.
+- **Per-call roots expire after one call.** Check both Git pointers and the common directory before accepting a linked worktree. Keep file paths below the selected root without links.
 - **Exchange only under the folder lock.** Without it, an exchange back can take away what a third writer has just written.
 - **Compare bytes, not only metadata.** Linux reuses inodes at once and its file times are coarse, so another file can look the same.
 - Telemetry labels are constants (`telemetry_command`, `tool_label`), never a word from outside.
@@ -52,8 +57,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                            # 0 findings, 32/32
-blood build --release -o ./bedit && ./bedit torture-check --all    # 31/31
+blood check && blood lint && blood test                            # 0 findings, 39/39
+blood build --release -o ./bedit && ./bedit torture-check --all    # 35/35, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 ```
 

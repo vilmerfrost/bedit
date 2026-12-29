@@ -5,38 +5,47 @@ namespace bedit
 const MAX_FRAME: u64 = 33_554_432
 
 const TOOLS: str = r##"{"tools":[
-{"name":"bedit_replace","description":"Replace exact text in one file, atomically. The old text must occur once, unless all is true or line picks one. symbol limits the search to one function, class, struct or method, so little context is needed. A miss answers with the closest lines and how they differ.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"},"line":{"type":"integer","description":"Take the match on this line"},"symbol":{"type":"string","description":"name or Outer.inner"},"sha256":{"type":"string","description":"Refuse when the file is not this version (12 to 64 hex digits)"},"dry_run":{"type":"boolean","description":"Answer with a unified diff and write nothing"}},"required":["file","old","new"]}},
-{"name":"bedit_lines","description":"Replace lines start to end (counted from 1, end included), insert after or before a line, or delete lines, atomically.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"insert_after":{"type":"integer","description":"0 is the top of the file"},"insert_before":{"type":"integer"},"delete":{"type":"boolean","description":"Delete lines start to end"},"new":{"type":"string"},"sha256":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["file"]}},
-{"name":"bedit_batch","description":"Many edits in one or more files, all or nothing. Every edit is checked before the first write, all failures are reported at once, and a failed write rolls every file back. Line numbers and old text refer to the files as they are before the batch.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"edits":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"op":{"enum":["replace","lines","insert","delete"],"description":"replace: old, new. lines: start, end, new. insert: new, and start (before that line) or end (after it). delete: start, end or old."},"old":{"type":"string"},"new":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"line":{"type":"integer"},"symbol":{"type":"string"},"all":{"type":"boolean"},"sha256":{"type":"string"}},"required":["file","op"]}},"dry_run":{"type":"boolean"}},"required":["edits"]}}
+{"name":"bedit_create","description":"Create UTF-8 text atomically. No links. Overwrite is opt-in.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"file":{"type":"string"},"content":{"type":"string"},"mkdir":{"type":"boolean"},"overwrite":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["file","content"]}},
+{"name":"bedit_replace","description":"Replace exact text in one file, atomically. The old text must occur once, unless all is true or line picks one. symbol limits the search to one function, class, struct or method, so little context is needed. A miss answers with the closest lines and how they differ.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"file":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"},"line":{"type":"integer","description":"Take the match on this line"},"symbol":{"type":"string","description":"name or Outer.inner"},"sha256":{"type":"string","description":"Refuse when the file is not this version (12 to 64 hex digits)"},"dry_run":{"type":"boolean","description":"Answer with a unified diff and write nothing"}},"required":["file","old","new"]}},
+{"name":"bedit_lines","description":"Replace lines start to end (counted from 1, end included), insert after or before a line, or delete lines, atomically.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"file":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"insert_after":{"type":"integer","description":"0 is the top of the file"},"insert_before":{"type":"integer"},"delete":{"type":"boolean","description":"Delete lines start to end"},"new":{"type":"string"},"sha256":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["file"]}},
+{"name":"bedit_batch","description":"Many edits in one or more files, all or nothing. Every edit is checked before the first write, all failures are reported at once, and a failed write rolls every file back. Line numbers and old text refer to the files as they are before the batch.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"op":{"enum":["replace","lines","insert","delete"],"description":"replace: old, new. lines: start, end, new. insert: new, and start (before that line) or end (after it). delete: start, end or old."},"old":{"type":"string"},"new":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"line":{"type":"integer"},"symbol":{"type":"string"},"all":{"type":"boolean"},"sha256":{"type":"string"}},"required":["file","op"]}},"dry_run":{"type":"boolean"}},"required":["edits"]}}
 ]}"##
 
 fn rpc_error(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}" }
 
 fn call_tool(a: Access, name: str, args: std.json.Value) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    let (f, access, dry) = try {
+        let fields = match name {
+            "bedit_batch" => "edits",
+            "bedit_create" => "file content mkdir overwrite",
+            "bedit_replace" => "file old new all line symbol sha256",
+            "bedit_lines" => "file start end insert_after insert_before delete new sha256",
+            _ => fail usage("unknown tool ${std.json.encode(name)}"),
+        }
+        let f = Fields.of(args, name, "$fields dry_run root")?
+        let dry = f.flag("dry_run")?
+        let access = select_root(a, f.text("root")?)?
+        (f, access, dry)
+    } catch { r => fail Rejected { errors: [r], checked: if name == "bedit_batch" { 0 } else { 1 } } }
     if name == "bedit_batch" {
-        let f = try { Fields.of(args, "bedit_batch", "edits dry_run")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
-        let dry = try { f.flag("dry_run")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
         let list = args.get("edits") ?? .Null
         // Some clients send a nested array as text.
         let edits = if list.as_str() is .Some(text) { parse_batch(text)? } else { batch_edits(list)? }
-        return apply(a, edits, dry)?
+        return apply(access, edits, dry)?
     }
-    let dry = false
     let edit = try {
-        if name == "bedit_replace" {
-            let f = Fields.of(args, name, "file old new all line symbol sha256 dry_run")?
-            dry = f.flag("dry_run")?
+        if name == "bedit_create" {
+            Edit { file: f.need("file")?, op: .Create, text: f.need("content")?, mkdir: f.flag("mkdir")?, overwrite: f.flag("overwrite")? }
+        } else if name == "bedit_replace" {
             replace_edit(f, f.need("new")?)?
-        } else if name == "bedit_lines" {
-            let f = Fields.of(args, name, "file start end insert_after insert_before delete new sha256 dry_run")?
-            dry = f.flag("dry_run")?
+        } else {
             line_edit(f.need("file")?, f.text("sha256")? ?? "", LineChoice {
                 start: f.number("start")?, end: f.number("end")?, after: f.number("insert_after")?, before: f.number("insert_before")?,
                 delete: f.flag("delete")?, text: f.text("new")?,
             })?
-        } else { fail usage("unknown tool ${std.json.encode(name)}") }
+        }
     } catch { r => fail Rejected { errors: [r], checked: 1 } }
-    apply(a, [edit], dry)?
+    apply(access, [edit], dry)?
 }
 
 /// One answer. `label` names the tool in telemetry and is empty for everything but a call of one of our tools.
@@ -44,7 +53,7 @@ struct Answer { text: str, label: str = "", failed: bool = false }
 
 /// A constant for each tool, so that a name from outside never reaches the log.
 fn tool_label(name: str) -> str {
-    match name { "bedit_replace" => "mcp-replace", "bedit_lines" => "mcp-lines", "bedit_batch" => "mcp-batch", _ => "" }
+    match name { "bedit_create" => "mcp-create", "bedit_replace" => "mcp-replace", "bedit_lines" => "mcp-lines", "bedit_batch" => "mcp-batch", _ => "" }
 }
 
 fn respond(a: Access, frame: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {

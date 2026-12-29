@@ -6,12 +6,20 @@ namespace bedit
 const MAX_FILE: u64 = 33_554_432
 const READ_TRIES: u64 = 5
 
-struct Root { given: str, real: str }
+struct Root { given: str, real: str, id: Option<std.sys.FileId>, spelling: str }
+
+fn root_at(given: str, real: str) -> Root needs { std.sys.Fs } fails { Refusal } {
+    let st = std.sys.Fs.lstat(real) ?? fail Refusal.new("usage", "the root $given is not a folder")
+    let spelling = if given.starts_with("/") { given.clone() } else { child_path(real_dir(".")?, given) }
+    Root { given: std.path.normalize(given), real: real.clone(), id: st.file_id(), spelling }
+}
 
 pub struct Access {
     roots: Vec<Root>,
     /// Where relative paths start.
     base: str,
+    locked: bool = false,
+    selected: bool = false,
 }
 
 pub struct Loaded { root: str, rel: str, path: str, dir: str, folder: Option<std.sys.FileId>, bytes: Vec<u8>, stat: std.sys.Stat }
@@ -43,11 +51,11 @@ fn repository(dir: str) -> str needs { std.sys.Fs } {
 /// Without `dirs` the root is the repository around the working folder. `at_root` starts relative paths there.
 pub fn Access.open(dirs: Vec<str>, at_root: bool) -> Access needs { std.sys.Fs } fails { Refusal } {
     let roots: Vec<Root> = []
-    for d in dirs { roots.push(Root { given: std.path.normalize(d), real: real_dir(d)? }) }
-    if roots.len() > 0 { return Access { base: roots[0].real.clone(), roots } }
+    for d in dirs { roots.push(root_at(d, real_dir(d)?)?) }
+    if roots.len() > 0 { return Access { base: roots[0].real.clone(), roots, locked: true } }
     let here = real_dir(".")?
     let top = repository(here)
-    Access { base: if at_root { top.clone() } else { here }, roots: [Root { given: top.clone(), real: top }] }
+    Access { base: if at_root { top.clone() } else { here }, roots: [root_at(top, top)?] }
 }
 
 fn no_secret(path: str) fails { Refusal } {
@@ -57,6 +65,73 @@ fn no_secret(path: str) fails { Refusal } {
 fn secret(reason: str) -> Refusal {
     let why = if reason.contains("extra deny") { "Git keeps its own data there" } else { reason.clone() }
     Refusal.new("secret", "off limits: $why")
+}
+
+struct Destination { root: Root, rel: str, dir: str, name: str, parents: Vec<str> }
+
+fn child_path(dir: str, name: str) -> str { if dir == "/" { "/$name" } else { "$dir/$name" } }
+
+fn check_root_path(path: str, real: str) fails { Refusal } {
+    no_secret(path)?
+    let plain = std.path.normalize(path)
+    // macOS exposes temporary folders under both spellings.
+    if !std.os.linux() && (plain == "/tmp" || plain.starts_with("/tmp/") || plain == "/var" || plain.starts_with("/var/")) {
+        plain = "/private$plain"
+    }
+    if plain != real { fail Refusal.new("outside", "root must not follow links") }
+    let prefix: str = "/"
+    for part in real.split("/") {
+        if part == "" { continue }
+        prefix = child_path(prefix, part)
+        no_secret(prefix)?
+    }
+}
+
+/// Check every prefix as a leaf too. Some credential names are denied only in that position.
+/// Unlike place(), never resolve an alias to bring a path back inside a root.
+fn destination(a: Access, file: str) -> Destination fails { Refusal } {
+    let full = if file.starts_with("/") { file.clone() } else { child_path(a.base, file) }
+    no_secret(full)?
+    if file == "" || file.ends_with("/") || file.ends_with("/.") || file == "." { fail usage("expected a file name") }
+    if full.split("/").contains("..") { fail Refusal.new("outside", "refusing .. in a path") }
+    for r in a.roots {
+        let start = under(r.real, full) ?? under(r.given, full) ?? continue
+        check_root_path(r.spelling, r.real)?
+        let rel = std.path.normalize(full[start..].clone())
+        if rel == "." || rel.starts_with("/") { fail Refusal.new("outside", "expected a file below the root") }
+        let parents = rel.split("/")
+        let name = parents.pop() ?? fail usage("create needs a file name")
+        let dir = r.real.clone()
+        for part in parents {
+            dir = child_path(dir, part)
+            no_secret(dir)?
+        }
+        no_secret(child_path(dir, name))?
+        return Destination { root: r.clone(), rel, name, dir, parents }
+    }
+    fail Refusal.new("outside", "the file is outside the root")
+}
+
+fn entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Refusal } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        e => if e.kind is .NotFound { .None } else { fail disk("cannot inspect the path", e) },
+    }
+}
+
+fn exists_error() -> Refusal { Refusal.new("exists", "the file already exists. Use --overwrite to replace it") }
+
+/// Even an explicit overwrite cannot follow a link. Match the fenced read to the pinned folder and entry.
+fn original(a: Access, d: Destination, f: Folder, overwrite: bool) -> Option<Loaded> needs { std.sys.Fs } fails { Refusal } {
+    let .Some(st) = entry(child_path(f.path, d.name))? else { return .None }
+    if !(st.kind is .File) { fail Refusal.new("not_regular", "create requires a regular file, never a link") }
+    if st.nlink != 1 { fail pinned_refusal(.HardLinked { links: st.nlink }) }
+    if !overwrite { fail exists_error() }
+    let path = child_path(d.dir, d.name)
+    let old = load(a, path)?
+    if old.path != path || old.folder != f.id || !same_content(old.stat, st) || st.file_id().is_none() {
+        fail Refusal.new("changed", "the file changed before overwrite")
+    }
+    .Some(old)
 }
 
 /// The root of `file` and the path below it.
@@ -102,8 +177,16 @@ fn read_target(root: str, rel: str) -> bsafe.pinned.SafeFile needs { std.sys.Fs 
 }
 
 fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
-    let (root, rel) = place(a, file)?
+    let (root, rel) = if a.selected {
+        let d = destination(a, file)?
+        let path = child_path(d.dir, d.name)
+        if !is_folder(d.root.real, d.root.id) || (std.sys.Fs.resolve(path) ?? path.clone()) != path {
+            fail Refusal.new("outside", "a selected root does not allow links")
+        }
+        (d.root.real.clone(), d.rel.clone())
+    } else { place(a, file)? }
     let f = read_target(root, rel)?
+    if a.selected && f.path != child_path(root, rel) { fail Refusal.new("outside", "the file moved outside the selected path") }
     no_secret(f.path)?
     if f.stat.mode != 0 && (f.stat.mode & 146) == 0 { fail Refusal.new("read_only", "the file is read-only") }
     if has_byte(f.bytes, 0) { fail Refusal.new("not_text", "the file is binary") }

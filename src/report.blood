@@ -30,7 +30,7 @@ fn report(o: Outcome, json: bool) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(o.diff)
     for r in o.results {
-        let where = if r.lines.len() == 0 { "no change" } else { "${line_list(r.lines)}, +${r.added} -${r.removed}" }
+        let where = if r.created ?? false { "created, +${r.added}" } else if r.lines.len() == 0 { "no change" } else { "${line_list(r.lines)}, +${r.added} -${r.removed}" }
         if !o.dry_run { out.push_str("${r.file}: $where, sha256 ${r.sha256[0..12]}\n") }
     }
     if o.dry_run || o.files > 1 { out.push_str("${if o.dry_run { "dry run, nothing written: " } else { "" }}${plural(o.files, "file")}, ${plural(o.hunks, "hunk")}, +${o.added} -${o.removed}\n") }

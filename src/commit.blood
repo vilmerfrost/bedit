@@ -20,7 +20,7 @@ struct Staged {
 }
 
 /// An open folder and a path that leads to it by identity. Swapping a folder for a link leads nobody astray.
-linear struct Folder { fd: std.os.Fd, path: str }
+linear struct Folder { fd: std.os.Fd, path: str, id: Option<std.sys.FileId> }
 
 fn disk(what: str, e: std.sys.IoError) -> Refusal { Refusal.new("io", "$what: ${e.kind.message()}") }
 
@@ -30,18 +30,114 @@ fn is_folder(path: str, id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs }
 }
 
 fn enter(dir: str, id: Option<std.sys.FileId>) -> Folder needs { std.sys.Fs } fails { Refusal } {
-    let fd = try { std.sys.Fs.open(dir, .Read)? } catch { e => fail disk("cannot open the folder", e) }
+    open_folder(dir, id, false)?
+}
+
+fn open_folder(dir: str, id: Option<std.sys.FileId>, strict: bool) -> Folder needs { std.sys.Fs } fails { Refusal } {
+    let how: std.sys.OpenHow = if strict { .ReadNonBlockNoFollow } else { .Read }
+    let fd = try { std.sys.Fs.open(dir, how)? } catch { e => fail disk("cannot open the folder", e) }
     let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => { std.sys.Fs.close_quiet(move fd); fail disk("cannot open the folder", e) } }
     if st.file_id() != id { std.sys.Fs.close_quiet(move fd); fail Refusal.new("changed", "the folder of the file was replaced. Try again") }
     let raw = fd.borrow().raw_fd()
     let pinned = if std.os.linux() { "/proc/self/fd/$raw" } else { "/.vol/${st.dev}/${st.inode}" }
-    if !is_folder(pinned, id) { pinned = dir.clone() }
-    Folder { fd: move fd, path: pinned }
+    if strict && (id.is_none() || !(st.kind is .Dir) || (std.sys.Fs.resolve(dir) ?? "") != dir || !is_folder(pinned, id)) {
+        std.sys.Fs.close_quiet(move fd)
+        fail Refusal.new("outside", "cannot pin the folder without following links")
+    }
+    if !strict && !is_folder(pinned, id) { pinned = dir.clone() }
+    Folder { fd: move fd, path: pinned, id }
 }
 
 fn leave(move f: Folder) needs { std.sys.Fs } {
-    let Folder { fd, path: _ } = move f
+    let Folder { fd, path: _, id: _ } = move f
     std.sys.Fs.close_quiet(move fd)
+}
+
+/// Descend one pinned folder at a time. Never use mkdir -p on a path supplied by a caller.
+/// A dry run may stop at the first missing folder after destination() has checked all names.
+fn create_folder(d: Destination, e: Edit, dry: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { Refusal } {
+    let dir = d.root.real.clone()
+    let id = d.root.id
+    for part in d.parents {
+        let parent = open_folder(dir, id, true)?
+        defer leave(move parent)
+        let path = child_path(parent.path, part)
+        let child = entry(path)?
+        if child.is_none() {
+            if !e.mkdir { fail Refusal.new("no_such_file", "missing parent folder. Use --mkdir") }
+            if dry { return .None }
+            try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
+                err => if !(err.kind is .Exists) { fail disk("cannot create the folder", err) },
+            }
+            child = entry(path)?
+        }
+        let st = child ?? fail Refusal.new("changed", "the new folder disappeared")
+        if !(st.kind is .Dir) { fail Refusal.new("not_regular", "a parent is a link or not a folder") }
+        id = st.file_id()
+        dir = child_path(dir, part)
+    }
+    if id.is_none() { fail Refusal.new("outside", "cannot identify the folder") }
+    id
+}
+
+fn single_file(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .File && st.nlink == 1 && st.file_id().is_some() && same_content(st, expected)
+}
+
+/// The lock is mandatory for creation, including an explicit overwrite.
+fn lock_create(f: Folder) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let start = std.sys.Clock.now()
+    loop {
+        try { std.sys.Fs.lock(f.fd, .ExclusiveNonBlocking)?; return } catch {
+            e => if !(e.kind is .WouldBlock) { fail disk("cannot lock the folder", e) },
+        }
+        if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { fail Refusal.new("io", "another edit holds the folder for over 10 seconds") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Stage with O_EXCL. link(2) publishes the complete inode only if the final name is still free.
+/// Never fall back to a plain rename, even when the file system lacks exchange or link support.
+fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: Vec<u8>) needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(d.name)
+    let temp = ".bedit-$pid-$nonce.tmp"
+    let path = child_path(f.path, temp)
+    let target = child_path(f.path, d.name)
+    let mode = if old is .Some(file) { file.stat.mode } else { 0u16 }
+    let fresh = try {
+        if old.is_some() {
+            let probe = std.sys.Fs.open(target, .WriteOnlyNoFollow)?
+            std.sys.Fs.close_quiet(move probe)
+        }
+        write_temp(f, temp, bytes, mode)?
+    } catch {
+        std.sys.IoError { path: _, kind } => fail Refusal.new("io", "cannot write: ${kind.message()}"),
+        std.os.Errno { code } => fail Refusal.new("io", "cannot keep the file mode: error $code"),
+    }
+    if !single_file(path, fresh) {
+        if stands(path, fresh) { let _ = remove_quiet(path) }
+        fail Refusal.new("changed", "the temporary file changed")
+    }
+    if (std.sys.Fs.resolve(d.dir) ?? "") != d.dir || !is_folder(d.dir, f.id) {
+        let _ = remove_quiet(path)
+        fail Refusal.new("changed", "the folder changed before publication")
+    }
+    if old is .Some(file) {
+        let s = Staged { dir: d.dir.clone(), folder: file.folder, name: d.name.clone(), shown: d.rel.clone(), temp: temp.clone(), old: file.stat, new: fresh }
+        let change = Change { file: file.clone(), bytes: bytes.clone() }
+        try { swap_in(f, mut s, change, true)? } catch { e => {
+            if !restore_in(f, s) { fail Refusal.new("io", "could not restore ${d.rel}. Check ${d.dir}/$temp") }
+            fail e
+        } }
+    } else {
+        try { std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(target))? } catch { e => {
+            let _ = remove_quiet(path)
+            if e.kind is .Exists { fail exists_error() }
+            fail disk("cannot publish the file", e)
+        } }
+    }
+    if !remove_quiet(path) { fail Refusal.new("io", "file written but cannot remove ${d.dir}/$temp") }
 }
 
 /// Same file with the same content, as far as size and time tell. A rename moves `changed`, so it stays out.
@@ -64,13 +160,17 @@ fn write_new(f: Folder, temp: str, c: Change) -> std.sys.Stat needs { std.sys.Fs
     // Asking to write the original finds a missing permission that a rename would step over.
     let probe = std.sys.Fs.open("${f.path}/${std.path.file_name(c.file.path) ?? ""}", .WriteOnlyNoFollow)?
     std.sys.Fs.close_quiet(move probe)
+    write_temp(f, temp, c.bytes, c.file.stat.mode)?
+}
+
+fn write_temp(f: Folder, temp: str, bytes: [u8], mode: u16) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     let path = "${f.path}/$temp"
     // O_CREAT | O_EXCL: never an existing file and never a link.
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
     defer std.sys.Fs.close_quiet(move fd)
     errdefer { std.sys.Fs.remove(path) ?? () }
-    std.sys.Fs.write_all(fd, c.bytes)?
-    if c.file.stat.mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), (c.file.stat.mode & 4095).to_u32())? }
+    std.sys.Fs.write_all(fd, bytes)?
+    if mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), (mode & 4095).to_u32())? }
     std.sys.Fs.stat_fd(fd)?
 }
 
@@ -96,19 +196,24 @@ fn unsupported(kind: std.sys.IoKind) -> bool {
 fn swap(mut s: Staged, c: Change) needs { std.sys.Fs } fails { Refusal } {
     let f = enter(s.dir, s.folder)?
     defer leave(move f)
+    swap_in(f, mut s, c, false)?
+}
+
+fn swap_in(f: Folder, mut s: Staged, c: Change, strict: bool) needs { std.sys.Fs } fails { Refusal } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     let changed = "the file changed after it was read. Read it again"
     if !is_original(target, s, c) { fail Refusal.new("changed", changed) }
+    if strict && !single_file(target, s.old) { fail Refusal.new("changed", changed) }
     let exchanged = try { std.sys.Fs.exchange(temp, target)?; true } catch {
         std.sys.IoError { path: _, kind } => {
-            if !unsupported(kind) { fail Refusal.new(if kind is .NotFound { "changed" } else { "io" }, "cannot replace the file: ${kind.message()}") }
+            if strict || !unsupported(kind) { fail Refusal.new(if kind is .NotFound { "changed" } else { "io" }, "cannot replace the file: ${kind.message()}") }
             false
         }
     }
     if exchanged {
         s.stage = .Exchanged
-        if !is_original(temp, s, c) { fail Refusal.new("changed", changed) }
+        if !is_original(temp, s, c) || (strict && !single_file(temp, s.old)) { fail Refusal.new("changed", changed) }
         return
     }
     // A file system without an exchange: a second name keeps the original, then a rename replaces the first.
@@ -131,6 +236,10 @@ fn remove_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remov
 fn restore(s: Staged) -> bool needs { std.sys.Fs } {
     let f = try { enter(s.dir, s.folder)? } catch { Refusal { .. } => return s.stage is .Written }
     defer leave(move f)
+    restore_in(f, s)
+}
+
+fn restore_in(f: Folder, s: Staged) -> bool needs { std.sys.Fs } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     match s.stage {

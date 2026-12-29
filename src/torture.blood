@@ -469,7 +469,7 @@ fn over_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.I
 
 fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("a", "1\n")?
-    for op in ["replace", "lines", "batch", "mcp", "torture-check"] {
+    for op in ["create", "replace", "lines", "batch", "mcp", "torture-check"] {
         let help = c.want(0, "Usage: bedit $op", [op.clone(), "--help"])?
         c.expect(help.err == "" && help.out.contains("--json"), "the help of $op")
         let _ = c.want(2, "unknown flag --bogus", [op.clone(), "a", "--bogus"])?
@@ -581,13 +581,110 @@ fn speed(mut c: Case) -> str needs { std.sys.Fs, std.sys.Process } fails { std.s
     "one file ${one[20] / 1000} us, five files ${five[20] / 1000} us (median of 41 cold runs)"
 }
 
-const CHECKS: [str; 30] = [
+fn create_cli(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let _ = c.want(2, "--content", ["create", "a"])?
+    let _ = c.want(2, "--stdin", ["create", "a", "--content", "", "--stdin"])?
+    let _ = c.want(2, "--mkdir", ["create", "sub/file", "--content", "abc"])?
+    let _ = c.want(0, "/dev/null", ["create", "sub/file", "--content", "abc", "--dry-run", "--mkdir"])?
+    c.expect(!std.sys.Fs.exists("${c.dir}/sub")?, "dry run made a directory")
+    let _ = c.want(0, "\"created\":true", ["create", "sub/deep/file", "--content", "", "--mkdir", "--json"])?
+    let _ = c.want(2, "already exists", ["create", "file", "--repo", "sub/deep", "--content", "wrong"])?
+    c.same("sub/deep/file", "")?
+    c.put("input", "é\r\nlast")?
+    let r = c.command(["/bin/sh", "-c", "\"$$0\" create sub/deep/file --overwrite --stdin < input", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(r.code == 0, r.err)
+    c.same("sub/deep/file", "é\r\nlast")?
+    std.sys.Fs.write_atomic("${c.dir}/input", b"\xff")?
+    let bad = c.command(["/bin/sh", "-c", "\"$$0\" create bad --stdin < input", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(bad.code == 2 && !std.sys.Fs.exists("${c.dir}/bad")?, "invalid UTF-8 accepted")
+    let fd = std.sys.Fs.open("${c.dir}/input", .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, MAX_FILE + 1)?
+    let large = c.command(["/bin/sh", "-c", "\"$$0\" create large --stdin < input", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(large.code == 2 && large.err.contains("32 MiB") && !std.sys.Fs.exists("${c.dir}/large")?, "oversized input accepted")
+    c.clean("sub/deep")?
+}
+
+fn create_fence(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("root/dir/file", "keep")?
+    c.put("out/file", "keep")?
+    std.sys.Fs.symlink("dir/file", "${c.dir}/root/link")?
+    std.sys.Fs.symlink("../out", "${c.dir}/root/away")?
+    std.sys.Fs.symlink("dir", "${c.dir}/root/inside")?
+    std.sys.Fs.symlink("missing", "${c.dir}/root/dangling")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str("${c.dir}/out/file"), std.path.OsPath.from_str("${c.dir}/root/hard"))?
+    for name in [".env", "private.key", "cert.pem", ".ssh/id_rsa", "sub/.git/config", "sub/credentials/f", "link", "dangling", "hard", "away/new", "inside/new", "../out/new", "${c.dir}/out/new"] {
+        let _ = c.want(3, "", ["create", name.clone(), "--repo", "root", "--mkdir", "--overwrite", "--content", "bad"])?
+    }
+    c.same("root/dir/file", "keep")?
+    c.same("out/file", "keep")?
+    for name in ["root/sub", "root/.ssh", "root/dir/new", "out/new", "root/missing"] {
+        c.expect(!std.sys.Fs.exists("${c.dir}/$name")?, "unexpected path $name")
+    }
+    c.clean("root")?
+}
+
+fn create_race(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = c.command(["/bin/sh", "-c", "i=0; while [ $$i -lt 20 ]; do (\"$$0\" create race/file --mkdir --content \"$$i\" >/dev/null 2>&1; echo \"$$i:$$?\") & i=$$((i+1)); done; wait", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    let winner = c.see("race/file")?
+    let wins: u64 = 0
+    for line in r.out.lines() {
+        if line.ends_with(":0") { wins += 1; c.expect(line == "$winner:0", "the winner lost its file") }
+        else { c.expect(line.ends_with(":2"), "unexpected result $line") }
+    }
+    c.expect(wins == 1 && r.out.lines().len() == 20, "$wins of 20 writers won")
+    c.expect(std.sys.Fs.lstat("${c.dir}/race/file")?.nlink == 1, "extra links")
+    c.clean("race")?
+}
+
+/// Exercise all four tools in a real detached worktree. Only the test fixture needs Git.
+fn worktree_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME=${c.dir}"]
+    let init = c.command(["git", "init", "-q", "main"], env)?
+    let first = c.command(["git", "-C", "main", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "start", "--allow-empty"], env)?
+    let add = c.command(["git", "-C", "main", "worktree", "add", "-q", "--detach", "../linked"], env)?
+    c.expect(init.code == 0 && first.code == 0 && add.code == 0, "worktree setup: ${init.err}${first.err}${add.err}")
+    if c.wrong != "" { return }
+    c.put("fake/.git", c.see("linked/.git")?)?
+    c.put("unrelated/file", "keep")?
+    c.put("main/file", "main")?
+    c.put("linked/other", "keep")?
+    std.sys.Fs.symlink("other", "${c.dir}/linked/link")?
+    let calls = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../linked","file":"a","content":"one"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../linked","file":"a","old":"one","new":"two"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_lines","arguments":{"root":"../linked","file":"a","start":1,"new":"three"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"root":"../linked","edits":[{"op":"replace","file":"a","old":"three","new":"four"}]}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../linked","file":"a","content":"bad"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../linked","file":".env","content":"bad"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../linked","file":"../main/b","content":"bad"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../fake","file":"b","content":"bad"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../unrelated","file":"file","old":"keep","new":"bad"}}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../linked","file":"link","old":"keep","new":"bad"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bedit_create","arguments":{"file":"local","content":"ok"}}}"#
+    c.put("calls", calls)?
+    let r = c.command(["/bin/sh", "-c", "\"$$0\" mcp --root main < calls", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    let answers = r.out.lines()
+    c.expect(r.code == 0 && answers.len() == 11, "worktree replies: ${r.err}")
+    for i in 0..answers.len() {
+        let failed = i >= 4 && i < 10
+        c.expect(answers[i].contains("\"isError\":$failed"), "worktree reply ${answers[i]}")
+    }
+    if c.wrong != "" { return }
+    c.same("linked/a", "four")?
+    c.same("linked/other", "keep")?
+    c.same("unrelated/file", "keep")?
+    c.same("main/local", "ok")?
+    for name in ["linked/.env", "main/b", "fake/b"] { c.expect(!std.sys.Fs.exists("${c.dir}/$name")?, "unexpected path $name") }
+}
+
+const CHECKS: [str; 34] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
     "sha256 guards a stale edit", "twenty writers lose nothing", "dry run leaves the disk alone", "links", "secrets", "file modes",
     "CRLF", "odd files", "MCP round trip", "usage errors", "JSON answers", "telemetry", "telemetry of MCP calls",
     "third edit fails validation or version check",
+    "create exact text and overwrite", "create fence", "twenty creators, one winner", "MCP linked worktree",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -598,7 +695,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         14 => rollback_plain(mut c)?, 15 => rollback_folder(mut c)?, 16 => stale(mut c)?, 17 => no_lost_edit(mut c)?, 18 => dry_run(mut c)?,
         19 => links(mut c)?, 20 => secrets(mut c)?, 21 => modes(mut c)?, 22 => line_ends(mut c)?, 23 => odd_files(mut c)?,
         24 => over_mcp(mut c)?, 25 => usage_errors(mut c)?, 26 => json_answers(mut c)?, 27 => telemetry(mut c)?, 28 => telemetry_mcp(mut c)?,
-        _ => third_edit(mut c)?,
+        29 => third_edit(mut c)?, 30 => create_cli(mut c)?, 31 => create_fence(mut c)?, 32 => create_race(mut c)?,
+        _ => worktree_mcp(mut c)?,
     }
 }
 
