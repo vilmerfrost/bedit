@@ -194,6 +194,32 @@ test "generic return types and nested JavaScript functions keep their scopes" {
     assert planned(js, "a.js", Edit { symbol: "wrap.run", ..e }) == js.replace("*/ call(1)", "*/ call(2)")
 }
 
+test "generic commas do not end arrow functions or typed members" {
+    let src = "class S { load = (id: string): Map<string, Set<number>> => { return call(1) }; handle: Record<string, any> = (x: string) => { return call(2) } }\nfunction View() { const act: Handler<Req, Res> = () => { return call(3) } }\n"
+    for (name, old) in [("S.load", "call(1)"), ("S.handle", "call(2)"), ("View.act", "call(3)")] {
+        let e = Edit { file: "a.ts", op: .Replace, symbol: name.clone(), old: old.clone(), text: "fixed()" }
+        assert planned(src, "a.ts", e) == src.replace(old, "fixed()")
+    }
+}
+
+test "symbol hints use the leaf name and count omitted declarations" {
+    let e = Edit { file: "a.ts", op: .Replace, symbol: "run", old: "x", text: "y" }
+    let near = planned("class A { rub() {} }", "a.ts", e)
+    assert near.contains("Close: A.rub (line 1)")
+    let src: str = ""
+    for i in 0..15 { src.push("function f$i() {}\n") }
+    let msg = planned(src, "a.ts", e)
+    assert msg.contains("It has: f0, f1") && msg.ends_with("f11, .. (+3 more)") && !msg.contains("f12")
+}
+
+test "a scoped miss finds LF and CRLF elsewhere" {
+    for end in ["\n", "\r\n"] {
+        let src = "int f() { return 0; }\nint g() {\n  return 1;\n  return 2;\n}\n".replace("\n", end)
+        let e = Edit { file: "a.c", op: .Replace, symbol: "f", old: "  return 1;\n  return 2;", text: "x" }
+        assert planned(src, "a.c", e).contains("elsewhere: line 3")
+    }
+}
+
 test "unclear source is refused" {
     let got = try { listing("a.c", "int f(void) {\n")? } catch { Refusal { code, .. } => code.clone() }
     assert got == "symbols_unclear"

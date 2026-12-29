@@ -102,10 +102,17 @@ fn put_line(mut out: std.bytes.Bytes, sign: u8, line: [u8]) {
 }
 
 /// Counts the change and, with `text`, appends it as a unified diff.
+/// Without edit spans, compare the whole input, as for create --overwrite.
 pub fn describe(path: str, a: [u8], b: [u8], spans: Vec<Span>, text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>) -> Tally {
-    let al = Lines.of(a)
+    describe_indexed(path, a, Lines.of(a), b, spans, text, mut out, mut at)
+}
+
+fn describe_indexed(path: str, a: [u8], al: Lines, b: [u8], spans: Vec<Span>, text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>) -> Tally {
     let bl = Lines.of(b)
     let all = blocks(a, al, b, bl, spans)
+    if spans.is_empty() {
+        compare_region(a, al, b, bl, Block { old_from: 0, old_to: al.count(), new_from: 0, new_to: bl.count() }, mut all)
+    }
     let t = Tally {}
     if text && all.len() > 0 { out.push_str("--- a/$path\n+++ b/$path\n") }
     let k: u64 = 0

@@ -82,6 +82,46 @@ test "nearest place" {
     assert nearest("", Lines.of(""), 0, 0, "x").is_none()
 }
 
+test "long mismatches are compared before UTF-8 previews" {
+    let prefix = std.text.repeat("界", 91)
+    let src = "$prefix-X\n"
+    let .Some(n) = nearest(src, Lines.of(src), 0, src.len(), "$prefix-Y\n") else { assert false; return }
+    assert !n.whitespace_only && n.differs.len() == 1
+    assert n.differs[0].file.ends_with("-X") && n.differs[0].old.ends_with("-Y")
+    assert n.differs[0].file.starts_with("…") && !n.differs[0].file.contains("�")
+    let .Some(ws) = nearest(src, Lines.of(src), 0, src.len(), "$prefix- X\n") else { assert false; return }
+    assert ws.whitespace_only && ws.differs.len() == 1
+}
+
+test "nearest explains trimmed blank lines and missing terminators" {
+    let src = "alpha\nbeta\n"
+    for old in ["\nalpha\nbeta\n", "alpha\nbeta\n\n"] {
+        let .Some(n) = nearest(src, Lines.of(src), 0, src.len(), old) else { assert false; return }
+        assert n.differs.is_empty() && n.note.contains("blank line")
+    }
+    let .Some(n) = nearest("alpha", Lines.of("alpha"), 0, 5, "alpha\n") else { assert false; return }
+    assert n.note.contains("line ending") && n.differs.is_empty()
+}
+
+test "nearest keeps the first equal score and resets pair counts" {
+    let src = "a b c\none\nabc\none\n"
+    let .Some(n) = nearest(src, Lines.of(src), 0, src.len(), "abc\n one\n") else { assert false; return }
+    assert n.start == 1 && n.alike == 100
+    let pairs = Pairs.new()
+    for _ in 0..3 {
+        assert score_line("aaaa", "aabb", mut pairs) == 33
+        assert score_line("bbbb", "aaaa", mut pairs) == 0
+        assert pairs.dirty.is_empty()
+    }
+}
+
+test "ambiguity previews four distinct matching lines" {
+    let src = "1 xx xx\n2 xx\n3 xx\n4 xx\n5 xx\n"
+    let msg = planned(src, "a", Edit { file: "a", op: .Replace, old: "xx", text: "y" })
+    assert msg.starts_with("ambiguous") && msg.lines().len() == 5
+    assert msg.contains("  1: \"1 xx xx\"") && msg.contains("  4: \"4 xx\"") && !msg.contains("5 xx")
+}
+
 /// Applies a unified diff, as a reader of the output would.
 fn patched(old: str, diff: str) -> str {
     let a = Lines.of(old)
@@ -157,6 +197,33 @@ test "a batch is read strictly" {
 
 fn parsed(args: Vec<str>) -> str { try { let a = parse(args)?; check_shape(a)?; "ok" } catch { r => r.message.clone() } }
 
+test "JSON never treats an explicit empty filter as omitted" {
+    assert batch_code(r#"[{"file":"a","op":"replace","old":"x","new":"y","line":0}]"#).contains("line counts from 1")
+    assert batch_code(r#"[{"file":"a","op":"delete","old":"x","line":0,"all":true}]"#).contains("line counts from 1")
+    assert batch_code(r#"[{"file":"a","op":"delete","old":"x","symbol":""}]"#).contains("symbol must not be empty")
+    assert batch_code(r#"[{"file":"a","op":"replace","old":"x","new":"y","sha256":""}]"#).contains("sha256 must not be empty")
+    assert batch_code(r#"[{"file":"a","op":"insert","end":0,"new":"","sha256":""}]"#).contains("sha256 must not be empty")
+    assert batch_code(r#"[{"file":"a","op":"insert","end":0,"new":""}]"#) == "1"
+}
+
+test "all write operations reject NUL" {
+    let bad = std.json.Value.parse(r#""a\u0000c""#)?.as_str() ?? ""
+    for op in [Op.Replace, Op.Lines, Op.Before, Op.After, Op.Create] {
+        assert code_of(Edit { file: "a", op, start: 1, end: 1, old: "a", text: bad.clone() }) == "not_text"
+    }
+}
+
+test "lines rejects delete before reading another input" {
+    provide { std.sys.Host } {
+        let options: Vec<Vec<str>> = [["--stdin"], ["--new-file", ".env"], ["--new", ""]]
+        for args in options {
+            let a = parse(plus(["lines", "a", "--start", "1", "--delete"], args))?
+            let message = try { let _ = edits_from(a)?; "" } catch { r => r.errors[0].message.clone() }
+            assert message.contains("--delete or new text")
+        }
+    }
+}
+
 test "flags" {
     assert parsed(["replace", "f", "--old=a=b", "--new=--old"]) == "ok"
     assert parsed(["replace", "f", "--nwe", "x"]).contains("unknown flag --nwe")
@@ -198,6 +265,15 @@ test "the worst error decides the exit status" {
     assert worst(["not_found", "sha256_mismatch"]) == 4
     assert worst(["io", "secret", "changed"]) == 3
     assert worst(["io"]) == 5
+}
+
+test "create recognizes only the system temporary aliases and write refusals" {
+    for name in ["/tmp/d", "/var/d", "/tmpdir/d", "/various/d"] {
+        let alias = !std.os.linux() && (name.starts_with("/tmp/") || name.starts_with("/var/"))
+        assert mac_alias(name) == if alias { "/private$name" } else { name.clone() }
+    }
+    assert write_error("write", .Denied).exit() == 2 && write_error("mkdir", .NotPermitted).code == "read_only"
+    assert write_error("write", .Invalid).exit() == 5
 }
 
 test "create has its own flags and keeps batch unchanged" {
@@ -329,6 +405,10 @@ test "MCP requires the linked checkout and Git registration to agree" {
         let _ = apply(linked, [Edit { file: "a", op: .Replace, old: "one", text: "two" }], false)?
         assert std.sys.Fs.read_text("$base/linked/a")? == "two"
         assert permits(Access.open(["$base/linked"], true)?, "$base/main")
+        std.sys.Fs.make_dir_all("$base/linked/sub/deep")?
+        assert select_root(locked, .Some("../linked/sub/deep"))?.base == "$base/linked/sub/deep"
+        std.sys.Fs.write_atomic("$base/linked/sub/.git", "gitdir: bogus\n")?
+        assert !permits(locked, "$base/linked/sub/deep")
         std.sys.Fs.write_atomic("$admin/commondir", "..\n")?
         assert !permits(locked, "$base/linked")
     }
@@ -358,6 +438,45 @@ test "a file that was replaced while open is not a hard link" {
     assert pinned_refusal(.HardLinked { links: 2 }).exit() == 3
 }
 
+fn failed_index(a: Access, edits: Vec<Edit>, calls: std.sync.Atomic<u64>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    provide { Faulty(.Fail, 1, calls) } {
+        try { let _ = apply(a, edits, false)?; 99u64 } catch { r => r.errors[0].edit }
+    }
+}
+
+test "a failed exchange reports the original index of a normalized batch path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        for name in ["a", "b"] { std.sys.Fs.write_atomic(tmp.join(name)?, "x y\n")? }
+        let edits = parse_batch(r#"[{"file":"a","op":"replace","old":"x","new":"1"},{"file":"a","op":"replace","old":"y","new":"2"},{"file":"./b","op":"replace","old":"x","new":"3"}]"#)?
+        assert failed_index(a, edits, std.sync.Atomic.new(0u64)) == 2
+        for name in ["a", "b"] { assert std.sys.Fs.read_text(tmp.join(name)?)? == "x y\n" }
+    }
+}
+
+test "bare worktrees require a real object directory and matching Git records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let admin = "$base/store/worktrees/a"
+        std.sys.Fs.make_dir_all(admin)?
+        std.sys.Fs.make_dir_all("$base/a")?
+        std.sys.Fs.write_atomic("$base/a/.git", "gitdir: $admin\n")?
+        std.sys.Fs.write_atomic("$admin/gitdir", "$base/a/.git\n")?
+        std.sys.Fs.write_atomic("$admin/commondir", "../..\n")?
+        assert common_dir("$base/a") == ""
+        std.sys.Fs.write_atomic("$base/store/HEAD", "ref: refs/heads/main\n")?
+        assert common_dir("$base/a") == ""
+        std.sys.Fs.make_dir_all("$base/store/objects")?
+        assert common_dir("$base/a") == "$base/store"
+        std.sys.Fs.write_atomic("$admin/gitdir", "$base/other/.git\n")?
+        assert common_dir("$base/a") == ""
+    }
+}
+
 test "a changed file is not overwritten" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
@@ -371,6 +490,44 @@ test "a changed file is not overwritten" {
         assert code == "changed"
         assert std.sys.Fs.read_text(tmp.join("a")?)? == "2\n"
         assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "MCP releases large frames and describes each edit field" {
+    let frame = std.bytes.Bytes.with_capacity(100_000)
+    frame.push_str("request")
+    reset_frame(mut frame)
+    assert frame.cap() <= 65_536 && frame.is_empty()
+    frame.push_str("next")
+    let small = frame.cap()
+    reset_frame(mut frame)
+    assert frame.cap() == small && frame.is_empty()
+    let tools = std.json.Value.parse(TOOLS)?.get("tools")?
+    assert tools.len() == 4
+    for i in 0..tools.len() {
+        let props = tools.at(i)?.get("inputSchema")?.get("properties")?
+        assert (props.get("root")?.get("description")?.as_str() ?? "").contains("worktree")
+        assert (props.get("dry_run")?.get("description")?.as_str() ?? "").contains("SHA-256")
+    }
+    assert TOOLS.contains("defaults to start") && TOOLS.contains("Use bedit_create separately")
+}
+
+test "dry run exposes the checked and proposed digests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let e = Edit { file: "a", op: .Create, text: "before" }
+        assert apply_create(a, e, true)?.results[0].current_sha256 == ""
+        let _ = apply_create(a, e, false)?
+        let over = apply_create(a, Edit { overwrite: true, text: "after", ..e }, true)?
+        let replace = Edit { file: "a", op: .Replace, old: "before", text: "after" }
+        let preview = apply(a, [replace.clone()], true)?
+        assert preview.diff == over.diff && preview.results[0].current_sha256 == digest("before")
+        assert over.results[0].sha256 == digest("after") && report(preview, true).contains(digest("before"))
+        assert report(over, false).contains("current sha256") && report(over, false).contains("result sha256")
+        let done = apply(a, [Edit { sha256: preview.results[0].current_sha256.clone(), ..replace }], false)?
+        assert done.results[0].sha256 == preview.results[0].sha256 && !report(done, true).contains("current_sha256")
     }
 }
 

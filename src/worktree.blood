@@ -31,7 +31,12 @@ fn common_dir(dir: str) -> str needs { std.sys.Fs } {
     let admin = git_path(dir, line[8..].clone())
     let registrations = std.path.parent(admin) ?? return ""
     let common = std.path.parent(registrations) ?? return ""
-    if (std.path.file_name(common) ?? "") != ".git" || registrations != child_path(common, "worktrees") { return "" }
+    if registrations != child_path(common, "worktrees") { return "" }
+    if (std.path.file_name(common) ?? "") != ".git" {
+        // Linked checkouts of a bare repository share its top directory.
+        let objects = std.sys.Fs.lstat("$common/objects") ?? return ""
+        if !(objects.kind is .Dir) || git_record("$common/HEAD") == "" { return "" }
+    }
     if git_path(admin, git_record("$admin/commondir")) != common { return "" }
     if git_path(admin, git_record("$admin/gitdir")) != marker { return "" }
     common
@@ -43,7 +48,7 @@ fn permits(a: Access, dir: str) -> bool needs { std.sys.Fs } {
         if r.id.is_none() || !is_folder(r.real, r.id) { continue }
         if r.real == dir || under(r.real, dir).is_some() { return true }
         let common = common_dir(r.real)
-        if common != "" && common_dir(dir) == common { return true }
+        if common != "" && common_dir(repository(dir)) == common { return true }
     }
     false
 }

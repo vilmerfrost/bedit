@@ -291,12 +291,15 @@ fn rollback_folder(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { st
     c.put("a", "1\n")?
     c.put("b", "1\n")?
     c.put("shut/c", "1\n")?
-    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"b","op":"replace","old":"1","new":"x"},{"file":"shut/c","op":"replace","old":"1","new":"x"}]"#)?
+    c.put("spec.json", r#"[{"file":"a","op":"replace","old":"1","new":"x"},{"file":"b","op":"replace","old":"1","new":"x"},{"file":"./shut/c","op":"replace","old":"1","new":"x"}]"#)?
     let _ = c.command(["/bin/chmod", "500", "shut"], [])?
     let root = c.command(["/usr/bin/id", "-u"], [])?.out.trim() == "0"
     let r = c.bedit(["batch", "spec.json"])?
+    let create = c.bedit(["create", "shut/file", "--content", "x", "--json"])?
+    let mkdir = c.bedit(["create", "shut/sub/file", "--mkdir", "--content", "x", "--json"])?
     let _ = c.command(["/bin/chmod", "700", "shut"], [])?
     if root { return }
+    c.expect(create.code == 2 && create.out.contains("read_only") && mkdir.code == 2 && mkdir.out.contains("read_only"), "permission replies: ${create.out} ${mkdir.out}")
     c.expect(r.code == 2 && r.err.contains("edit 2: shut/c:") && r.err.contains("no permission"), "${r.code} ${r.err}")
     c.same("a", "1\n")?
     c.same("b", "1\n")?
@@ -344,7 +347,9 @@ fn dry_run(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.Io
     c.put("a.c", TWO)?
     let before = (std.sys.Fs.lstat("${c.dir}/a.c")?, std.sys.Fs.lstat(c.dir)?)
     let r = c.want(0, "", ["replace", "a.c", "--symbol", "g", "--old", "return 1", "--new", "return 2", "--dry-run"])?
-    c.expect(r.out == "--- a/a.c\n+++ b/a.c\n@@ -2,5 +2,5 @@\n \treturn 1;\n }\n int g(void) {\n-\treturn 1;\n+\treturn 2;\n }\ndry run, nothing written: 1 file, 1 hunk, +1 -1\n", "the diff is ${r.out}")
+    let current = digest(TWO)
+    let result = digest("int f(void) {\n\treturn 1;\n}\nint g(void) {\n\treturn 2;\n}\n")
+    c.expect(r.out == "--- a/a.c\n+++ b/a.c\n@@ -2,5 +2,5 @@\n \treturn 1;\n }\n int g(void) {\n-\treturn 1;\n+\treturn 2;\n }\na.c: current sha256 ${current[0..12]}, result sha256 ${result[0..12]}\ndry run, nothing written: 1 file, 1 hunk, +1 -1\n", "the diff is ${r.out}")
     c.expect(before.0 == std.sys.Fs.lstat("${c.dir}/a.c")? && before.1 == std.sys.Fs.lstat(c.dir)?, "the disk was touched")
     c.same("a.c", TWO)?
     // The system's own patch program reads the diff the same way.
@@ -582,6 +587,11 @@ fn speed(mut c: Case) -> str needs { std.sys.Fs, std.sys.Process } fails { std.s
 }
 
 fn create_cli(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(c.dir)?
+    let alias = if !std.os.linux() && (real.starts_with("/private/var/") || real.starts_with("/private/tmp/")) { real[8..].clone() } else { real.clone() }
+    let _ = c.want(0, "created", ["create", "$alias/alias", "--content", "first"])?
+    let _ = c.want(0, "", ["replace", "$alias/alias", "--old", "first", "--new", "second"])?
+    c.same("alias", "second")?
     let _ = c.want(2, "--content", ["create", "a"])?
     let _ = c.want(2, "--stdin", ["create", "a", "--content", "", "--stdin"])?
     let _ = c.want(2, "--mkdir", ["create", "sub/file", "--content", "abc"])?
@@ -649,6 +659,7 @@ fn worktree_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
     c.put("unrelated/file", "keep")?
     c.put("main/file", "main")?
     c.put("linked/other", "keep")?
+    c.put("linked/sub/file", "start")?
     std.sys.Fs.symlink("other", "${c.dir}/linked/link")?
     let calls = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../linked","file":"a","content":"one"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../linked","file":"a","old":"one","new":"two"}}}
@@ -660,16 +671,18 @@ fn worktree_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
 {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bedit_create","arguments":{"root":"../fake","file":"b","content":"bad"}}}
 {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../unrelated","file":"file","old":"keep","new":"bad"}}}
 {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../linked","file":"link","old":"keep","new":"bad"}}}
-{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bedit_create","arguments":{"file":"local","content":"ok"}}}"#
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bedit_create","arguments":{"file":"local","content":"ok"}}}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../linked/sub","file":"file","old":"start","new":"done"}}}"#
     c.put("calls", calls)?
     let r = c.command(["/bin/sh", "-c", "\"$$0\" mcp --root main < calls", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
     let answers = r.out.lines()
-    c.expect(r.code == 0 && answers.len() == 11, "worktree replies: ${r.err}")
+    c.expect(r.code == 0 && answers.len() == 12, "worktree replies: ${r.err}")
     for i in 0..answers.len() {
         let failed = i >= 4 && i < 10
         c.expect(answers[i].contains("\"isError\":$failed"), "worktree reply ${answers[i]}")
     }
     if c.wrong != "" { return }
+    c.same("linked/sub/file", "done")?
     c.same("linked/a", "four")?
     c.same("linked/other", "keep")?
     c.same("unrelated/file", "keep")?
@@ -677,7 +690,130 @@ fn worktree_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
     for name in ["linked/.env", "main/b", "fake/b"] { c.expect(!std.sys.Fs.exists("${c.dir}/$name")?, "unexpected path $name") }
 }
 
-const CHECKS: [str; 34] = [
+fn mcp_calls(c: Case, root: str, calls: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("calls", calls)?
+    let r = c.command(["/bin/sh", "-c", "\"$$0\" mcp --root $root < calls", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    if r.code != 0 { return [] }
+    r.out.lines()
+}
+
+fn invalid_fields(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "match\n")?
+    let calls: str = ""
+    for field in [r#""line":0"#, r#""line":0,"all":true"#, r#""symbol":"""#, r#""sha256":"""#] {
+        let args = "\"file\":\"a\",\"old\":\"match\",\"new\":\"oops\",$field"
+        c.put("spec", "[{\"op\":\"replace\",$args}]")?
+        let _ = c.want(2, "usage", ["batch", "spec", "--json"])?
+        calls.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_replace\",\"arguments\":{$args}}}\n")
+    }
+    calls.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_lines","arguments":{"file":"a","start":1,"new":"oops","sha256":""}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"op":"delete","file":"a","old":"match","symbol":""}]}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"a","old":"match","new":"a\u0000c"}}}"#)
+    let rows = mcp_calls(c, ".", calls)?
+    c.expect(rows.len() == 7, "missing refusals")
+    for line in rows { c.expect(line.contains("\"isError\":true"), line) }
+    c.expect(rows.len() == 7 && rows[4].contains("sha256 must not be empty") && rows[6].contains("NUL byte"), "missing diagnostic")
+    c.same("a", "match\n")?
+}
+
+fn input_refusals(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "match\n")?
+    c.put("b", "keep\n")?
+    c.put("spec", r#"[{"file":"b","op":"delete","start":1},{"file":"a","op":"insert","end":0,"new":"a\u0000b"}]"#)?
+    let _ = c.want(2, "edit 1: a: text contains a NUL byte", ["batch", "spec"])?
+    std.sys.Fs.write_atomic("${c.dir}/nul", b"a\x00b")?
+    let _ = c.want(2, "NUL byte", ["lines", "a", "--start", "1", "--new-file", "nul"])?
+    let _ = c.want(2, "--delete or new text", ["lines", "a", "--start", "1", "--delete", "--new-file", ".env"])?
+    std.sys.Fs.write_atomic("${c.dir}/invalid", b"\xff")?
+    let r = c.command(["/bin/sh", "-c", "\"$$0\" lines a --start 1 --delete --stdin < invalid", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(r.code == 2 && r.err.contains("--delete or new text"), "read conflicting input")
+    c.same("a", "match\n")?
+    c.same("b", "keep\n")?
+}
+
+fn hint_details(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let prefix = std.text.repeat("a", 260)
+    c.put("a", "${prefix}X\n")?
+    let long = c.want(2, "X\"", ["replace", "a", "--old", "${prefix}Y", "--new", "x"])?
+    c.expect(long.err.contains("Y\"") && !long.err.contains("only white space"), "lost the end of a long line")
+    c.put("a", "alpha\nbeta\n")?
+    let _ = c.want(2, "blank line", ["replace", "a", "--old", "\nalpha\nbeta\n", "--new", "x"])?
+    c.put("a", "alpha")?
+    let _ = c.want(2, "line ending", ["replace", "a", "--old", "alpha\n", "--new", "x", "--json"])?
+    c.put("a", "first x\nnext x\nthird x\nfourth x\nfifth x\n")?
+    let amb = c.want(2, "  1: \"first x\"", ["replace", "a", "--old", "x", "--new", "y"])?
+    c.expect(amb.err.contains("  4: \"fourth x\"") && !amb.err.contains("fifth x"), "preview count")
+    c.put("a.c", "int f() { return 0; }\r\nint g() {\r\n  return 1;\r\n  return 2;\r\n}\r\n")?
+    let _ = c.want(2, "elsewhere: line 3", ["replace", "a.c", "--symbol", "f", "--old", "  return 1;\n  return 2;", "--new", "x"])?
+}
+
+fn generic_members(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let src = "class S { load = (id: string): Map<string, number> => { return call(1) }; handle: Record<string, any> = (x: string) => { return call(1) } }\nfunction View() { const act: Handler<Req, Res> = () => { return call(1) } }\n"
+    c.put("a.ts", src)?
+    for name in ["S.load", "S.handle", "View.act"] {
+        let _ = c.want(0, "", ["replace", "a.ts", "--symbol", name.clone(), "--old", "call(1)", "--new", "call(2)"])?
+    }
+    c.same("a.ts", src.replace("call(1)", "call(2)"))?
+    let many: str = "class A { rub() {} }\n"
+    for i in 0..15 { many.push("function f$i() {}\n") }
+    c.put("a.ts", many)?
+    let _ = c.want(2, "Close: A.rub", ["replace", "a.ts", "--symbol", "run", "--old", "a", "--new", "b"])?
+    let _ = c.want(2, "f9, .. (+5 more)", ["replace", "a.ts", "--symbol", "zzz", "--old", "a", "--new", "b"])?
+}
+
+fn large_edits(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let row = "abc def ghi jkl mno pqr stu vwx yz 0123456789\n"
+    let src = std.text.repeat(row, 50_000)
+    c.put("large", src)?
+    let old = "${std.text.repeat(row, 149)}abc def ghi jkl mno pqr stu vwx yz 012345678X\n"
+    let _ = c.want(2, "closest: lines 1-150", ["replace", "large", "--old", old, "--new", "oops"])?
+    let _ = c.want(0, "result sha256", ["replace", "large", "--old", "def", "--new", "xyz", "--all", "--dry-run"])?
+    c.same("large", src)?
+    let new = std.text.repeat("next\n", 50_000)
+    c.put("input", new)?
+    let r = c.command(["/bin/sh", "-c", "\"$$0\" create large --overwrite --stdin < input", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(r.code == 0 && r.out.contains("+50000 -50000"), "large overwrite: ${r.out}")
+    c.same("large", new)?
+}
+
+fn mcp_previews(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a", "before")?
+    let calls = "${std.text.repeat(" ", 100000)}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+    calls.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"a","old":"before","new":"after","dry_run":true}}}"#)
+    let rows = mcp_calls(c, ".", calls)?
+    c.expect(rows.len() == 2, "missing frame after large request")
+    if c.wrong != "" { return }
+    c.expect(rows[0].contains("Use bedit_create separately") && rows[0].contains("defaults to start"), "missing schema descriptions")
+    let before = digest("before")
+    let after = digest("after")
+    c.expect(rows[1].contains("current sha256 ${before[0..12]}, result sha256 ${after[0..12]}"), rows[1])
+    c.same("a", "before")?
+    let _ = c.want(0, "", ["replace", "a", "--old", "before", "--new", "after", "--check-sha256", before[0..12].clone()])?
+    c.same("a", "after")?
+}
+
+fn bare_worktrees(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME=${c.dir}"]
+    let init = c.command(["git", "init", "-q", "source"], env)?
+    let first = c.command(["git", "-C", "source", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "start", "--allow-empty"], env)?
+    let bare = c.command(["git", "clone", "-q", "--bare", "source", "store.git"], env)?
+    c.expect(init.code == 0 && first.code == 0 && bare.code == 0, "bare setup: ${init.err}${first.err}${bare.err}")
+    for name in ["one", "two"] {
+        let add = c.command(["git", "-C", "store.git", "worktree", "add", "-q", "--detach", "../$name"], env)?
+        c.expect(add.code == 0, add.err)
+    }
+    if c.wrong != "" { return }
+    c.put("two/sub/file", "first")?
+    c.put("fake/.git", c.see("two/.git")?)?
+    c.put("fake/sub/file", "first")?
+    let rows = mcp_calls(c, "one", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../two/sub","file":"file","old":"first","new":"second"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"root":"../fake/sub","file":"file","old":"first","new":"bad"}}}"#)?
+    c.expect(rows.len() == 2 && rows[0].contains("\"isError\":false") && rows[1].contains("outside the configured"), "bare worktree replies")
+    c.same("two/sub/file", "second")?
+    c.same("fake/sub/file", "first")?
+}
+
+const CHECKS: [str; 41] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
@@ -685,6 +821,8 @@ const CHECKS: [str; 34] = [
     "CRLF", "odd files", "MCP round trip", "usage errors", "JSON answers", "telemetry", "telemetry of MCP calls",
     "third edit fails validation or version check",
     "create exact text and overwrite", "create fence", "twenty creators, one winner", "MCP linked worktree",
+    "strict MCP and batch filters", "invalid input refuses before writes", "miss and ambiguity details", "typed arrow scopes",
+    "large replace and overwrite", "MCP previews after large requests", "bare Git worktrees",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -696,7 +834,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         19 => links(mut c)?, 20 => secrets(mut c)?, 21 => modes(mut c)?, 22 => line_ends(mut c)?, 23 => odd_files(mut c)?,
         24 => over_mcp(mut c)?, 25 => usage_errors(mut c)?, 26 => json_answers(mut c)?, 27 => telemetry(mut c)?, 28 => telemetry_mcp(mut c)?,
         29 => third_edit(mut c)?, 30 => create_cli(mut c)?, 31 => create_fence(mut c)?, 32 => create_race(mut c)?,
-        _ => worktree_mcp(mut c)?,
+        33 => worktree_mcp(mut c)?, 34 => invalid_fields(mut c)?, 35 => input_refusals(mut c)?, 36 => hint_details(mut c)?,
+        37 => generic_members(mut c)?, 38 => large_edits(mut c)?, 39 => mcp_previews(mut c)?, _ => bare_worktrees(mut c)?,
     }
 }
 

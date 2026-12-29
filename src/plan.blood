@@ -39,10 +39,10 @@ fn hex_prefix(s: str) -> bool {
 fn check_edit(e: Edit) fails { Refusal } {
     if e.file == "" { fail Refusal.new("usage", "no file is named") }
     if e.sha256 != "" && !hex_prefix(e.sha256) { fail Refusal.new("usage", "the sha256 needs 12 to 64 hex digits") }
+    if has_byte(e.text, 0) { fail Refusal.new("not_text", "text contains a NUL byte") }
     match e.op {
         .Create => {
             if e.text.len() > MAX_FILE { fail Refusal.new("too_large", "content is over 32 MiB") }
-            if has_byte(e.text, 0) { fail Refusal.new("not_text", "content contains a NUL byte") }
         },
         .Replace => {
             if e.old == "" { fail Refusal.new("usage", "the old text is empty. Insert with lines --insert-after N") }
@@ -100,7 +100,7 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
     let hi = src.len()
     let where: str = "the file"
     if e.symbol != "" {
-        let s = find_symbol(src, path, e.symbol, e.line)?
+        let s = find_symbol_indexed(src, lines, path, e.symbol, e.line)?
         let (a, b) = symbol_range(src, s)
         lo = a
         hi = b
@@ -118,7 +118,9 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
     if hits.len() == 0 {
         let r = Refusal.new("not_found", "the old text is not in $where")
         if e.symbol != "" {
-            r.lines = [lines.at(at) for at in matches(src, 0, src.len(), std.bytes.of_str(e.old), false)]
+            let elsewhere = matches(src, 0, src.len(), needle, false)
+            if elsewhere.is_empty() && !(std.bytes.cmp(needle, e.old) is .Equal) { elsewhere = matches(src, 0, src.len(), e.old, false) }
+            r.lines = [lines.at(at) for at in elsewhere]
             if r.lines.len() > 0 { r.message.push(", but it is elsewhere: ${line_list(r.lines)}") }
         }
         if r.lines.len() == 0 { r.near = nearest(src, lines, lo, hi, e.old) }
@@ -140,6 +142,17 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
         let ways: str = if r.lines[0] == r.lines[r.lines.len() - 1] { "Add more of the text around it, or use --all" }
             else if e.symbol == "" { "Add --line N, --symbol NAME, more context, or --all" } else { "Add --line N, more context, or --all" }
         r.message = "the old text is in $where ${hits.len()} times, on ${line_list(r.lines)}. $ways"
+        let last: u64 = 0
+        let count: u64 = 0
+        for at in hits {
+            let n = lines.at(at)
+            if n == last { continue }
+            let start = lines.begin(n)
+            r.message.push("\n  $n: ${std.json.encode(window(src[start..lines.end(n)], at - start))}")
+            last = n
+            count += 1
+            if count == 4 { break }
+        }
         fail r
     }
     // A replacement without LF needs no line lookup. For multiline text reuse both

@@ -1,8 +1,8 @@
 namespace bedit
 
-const VERSION: str = "1.0.1"
+const VERSION: str = "1.0.2"
 
-const HELP: str = r#"bedit 1.0.1: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
+const HELP: str = r#"bedit 1.0.2: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
   bedit create docs/notes.md --mkdir --content '# Notes'
   bedit replace src/app.ts --symbol save --old 'retry(1)' --new 'retry(3)'
   bedit lines notes.md --insert-after 12 --new 'one more line'
@@ -53,12 +53,12 @@ Usage: bedit replace FILE --old TEXT --new TEXT [OPTIONS]
   --symbol NAME        look only inside this function, class, struct or method.
                        Outer.inner names a member. Reads .blood .py .ts .tsx .js .go .rs .c .h .sh
   --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
-  --dry-run            print a unified diff and write nothing
+  --dry-run            show a unified diff and current/result SHA-256 prefixes without writing
   --root DIR           the folder to stay in. Relative paths then start there.
   --json               answer and errors as JSON on standard output
 
-Use --new=--dry-run for literal flag text. A miss shows the closest lines.
-New text uses the local line endings. LF in the search text also matches CRLF.
+Use --new=--dry-run for literal flag text. A miss shows the closest lines. Ambiguity previews up to four lines.
+New text must be NUL-free and uses the local line endings. LF in the search text also matches CRLF.
 "#
 
 const LINES_HELP: str = r#"Replace, insert or delete lines by number. Lines count from 1.
@@ -74,10 +74,10 @@ Usage: bedit lines FILE (--start N [--end M] | --insert-after N | --insert-befor
   --new TEXT           the text. A missing last line end is added. '' is one empty line.
   --new-file PATH      read the text from a file
   --stdin              read the text from standard input
-  --delete             delete the lines
+  --delete             delete the lines without --new, --new-file or --stdin
   --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
   --dry-run  --root DIR  --json    as in bedit replace --help
-Use --new=--dry-run for literal flag text. New text uses the local line endings.
+Use --new=--dry-run for literal flag text. New text must be NUL-free and uses the local line endings.
 "#
 
 const BATCH_HELP: str = r#"Many edits in many files, all or nothing.
@@ -91,7 +91,8 @@ SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
   insert   new, and start (before that line) or end (after that line)
   delete   start and end, or old with all, line or symbol
 Every edit refers to the files as they are now, so line numbers do not shift inside a batch.
-Edits are numbered from 0 in errors.
+Edits are numbered from 0 in errors. Lines count from 1. Omit unused line, symbol and sha256 fields.
+New text cannot contain NUL. Use bedit create separately.
 All edits are checked before the first write, and all failures are reported at once.
 When a write fails, every file goes back to what it was.
 "#
@@ -103,7 +104,8 @@ Usage: bedit mcp [--root DIR]... [--json]
   --root DIR  a folder the tools may edit. Repeat it for more. Relative paths start at the first.
               Without it: the repository around the working folder.
   Each tool accepts root for one call. With --root it must be inside an allowed folder or
-  a linked Git worktree of that checkout. Without --root it can select any unfenced folder.
+  a registered worktree or its subfolders, including worktrees of a bare Git repository.
+  Without --root it can select any unfenced folder. dry_run shows a diff and SHA-256 prefixes.
   File names under a per-call root cannot use links or .. components.
   --json      accepted. Every message is JSON.
 One JSON-RPC message per line. A tools/call request needs params.name (error -32602).
@@ -181,6 +183,7 @@ fn number(a: Args, name: str) -> Option<u64> fails { Refusal } {
 fn text_input(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
     let ways: u64 = 0
     for on in [a.values.contains("--new"), a.values.contains("--new-file"), a.flags.contains("--stdin")] { if on { ways += 1 } }
+    if ways > 0 && a.flags.contains("--delete") { fail usage("use --delete or new text, never both") }
     if ways > 1 { fail usage("use one of --new, --new-file and --stdin") }
     let path = a.values.get("--new-file") ?? ""
     if path != "" { return .Some(read_input(path)?) }

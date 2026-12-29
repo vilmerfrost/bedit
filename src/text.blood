@@ -65,36 +65,66 @@ fn matches(src: [u8], lo: u64, hi: u64, needle: [u8], apart: bool) -> Vec<u64> {
 /// A line without any white space.
 fn squash(line: [u8]) -> Vec<u8> { [b for b in line if b != ' ' && b != '\t' && b != '\r' && b != '\n'] }
 
+struct Pairs { seen: Vec<u16>, dirty: Vec<u16> }
+
+fn Pairs.new() -> Pairs { Pairs { seen: Vec.filled<u16>(1024, 0), dirty: [] } }
+
 /// How alike two lines are, 0 to 100, by the pairs of letters they share.
 fn likeness(a: [u8], b: [u8]) -> u64 {
+    let pairs = Pairs.new()
+    score_line(a, b, mut pairs)
+}
+
+fn score_line(a: [u8], b: [u8], mut pairs: Pairs) -> u64 {
     if std.bytes.cmp(a, b) is .Equal { return 100 }
     if a.len() < 2 || b.len() < 2 || a.len() > 4000 || b.len() > 4000 { return 0 }
     let (short, long) = (std.num.min(a.len(), b.len()), std.num.max(a.len(), b.len()))
     if short * 4 < long { return 0 }
-    let seen = Vec.filled<u32>(1024, 0)
-    for i in 1..a.len() { let k = (a[i - 1].to_u64() * 31 + a[i].to_u64()) % 1024; seen[k] += 1 }
+    for i in 1..a.len() {
+        let k = (a[i - 1].to_u64() * 31 + a[i].to_u64()) % 1024
+        if pairs.seen[k] == 0 { pairs.dirty.push(k.to_u16()) }
+        pairs.seen[k] += 1
+    }
     let same: u64 = 0
     for i in 1..b.len() {
         let k = (b[i - 1].to_u64() * 31 + b[i].to_u64()) % 1024
-        if seen[k] > 0 { seen[k] -= 1; same += 1 }
+        if pairs.seen[k] > 0 { pairs.seen[k] -= 1; same += 1 }
     }
+    for k in pairs.dirty { pairs.seen[k.to_u64()] = 0 }
+    pairs.dirty.clear()
     std.num.min(same * 200 / (a.len() + b.len() - 2), 99)
 }
 
 @derive(std.Json)
 pub struct Differs { line: u64, file: str, old: str }
 
-/// The place in the file that looks most like the text that was not found.
 @derive(std.Json)
-pub struct Near { start: u64, end: u64, alike: u64, whitespace_only: bool, differs: Vec<Differs> }
+pub struct Near { start: u64, end: u64, alike: u64, whitespace_only: bool, differs: Vec<Differs>, @std.Json(omit_empty) note: str = "" }
 
-fn shown(line: [u8]) -> str {
+fn shown(line: [u8]) -> str { window(line, 0) }
+
+fn window(line: [u8], focus: u64) -> str {
     let end = line.len()
-    while end > 0 && line[end - 1] == '\n' { end -= 1 }
-    let s = std.text.from_utf8_lossy(line[0..end])
-    if s.len() > 240 { "${s[0..s.floor_char_boundary(240)]}…" } else { s }
+    if end > 0 && line[end - 1] == '\n' { end -= 1 }
+    if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let from = if end > 240 && focus >= 237 { focus.saturating_sub(120) } else { 0u64 }
+    while from > 0 && from < end && (line[from] & 192) == 128 { from -= 1 }
+    let to = std.num.min(end, from + 240)
+    while to > from && to < end && (line[to] & 192) == 128 { to -= 1 }
+    let text = std.text.from_utf8_lossy(line[from..to])
+    "${if from > 0 { "…" } else { "" }}$text${if to < end { "…" } else { "" }}"
 }
 
+/// Overlapping candidates share at most 200 lines. Reuse their whitespace-free bytes.
+struct Row { n: u64 = 0, text: Vec<u8> = [] }
+
+fn row_score(src: [u8], lines: Lines, n: u64, want: [u8], mut rows: Vec<Row>, mut pairs: Pairs) -> u64 {
+    let at = n % rows.len()
+    if rows[at].n != n { rows[at] = Row { n, text: squash(src[lines.begin(n)..lines.end(n)]) } }
+    score_line(want, rows[at].text, mut pairs)
+}
+
+/// The place in the file that looks most like the text that was not found.
 fn nearest(src: [u8], lines: Lines, lo: u64, hi: u64, old: [u8]) -> Option<Near> {
     if hi <= lo { return .None }
     let ol = Lines.of(old)
@@ -111,16 +141,31 @@ fn nearest(src: [u8], lines: Lines, lo: u64, hi: u64, old: [u8]) -> Option<Near>
     let bottom = lines.at(hi - 1)
     let best: u64 = 0
     let best_at: u64 = 0
-    for n in top..=bottom {
-        let score = likeness(want[key], squash(src[lines.begin(n)..lines.end(n)]))
-        if score < 40 || n < top + key { continue }
+    let pairs = Pairs.new()
+    let rows = Vec.filled<Row>(want.len(), Row {})
+    // Seed the bound with a literal occurrence of the longest line. Still visit earlier
+    // starts in order so that equal scores always select the first one.
+    let anchor = old[ol.begin(first + key)..ol.end(first + key)]
+    let hit = std.bytes.find(src, lo, hi, anchor)
+    let seed = if hit < hi { lines.at(hit) } else { top }
+    for step in 0..=bottom - top + 1 {
+        let n = if step == 0 { seed } else { top + step - 1 }
+        if step > 0 && best == want.len() * 100 && n >= best_at + key { break }
+        if n < top + key || (step > 0 && n == seed) { continue }
         let start = n - key
-        let sum: u64 = 0
-        for i in 0..want.len() {
-            if start + i > bottom { break }
-            sum += if i == key { score } else { likeness(want[i], squash(src[lines.begin(start + i)..lines.end(start + i)])) }
+        let score = row_score(src, lines, n, want[key], mut rows, mut pairs)
+        if score < 40 { continue }
+        let count = std.num.min(want.len(), bottom - start + 1)
+        let sum = score
+        let remaining = count - 1
+        for i in 0..count {
+            if i == key { continue }
+            let bound = sum + remaining * 100
+            if bound < best || (bound == best && start >= best_at) { break }
+            sum += row_score(src, lines, start + i, want[i], mut rows, mut pairs)
+            remaining -= 1
         }
-        if sum > best { best = sum; best_at = start }
+        if sum > best || (sum == best && start < best_at) { best = sum; best_at = start }
     }
     if best_at == 0 || best / want.len() < 40 { return .None }
     let near = Near { start: best_at, end: std.num.min(best_at + want.len() - 1, bottom), alike: best / want.len(), whitespace_only: true, differs: [] }
@@ -128,12 +173,24 @@ fn nearest(src: [u8], lines: Lines, lo: u64, hi: u64, old: [u8]) -> Option<Near>
         let n = best_at + i
         let have: [u8] = if n <= bottom { src[lines.begin(n)..lines.end(n)] } else { src[0..0] }
         let ask = old[ol.begin(first + i)..ol.end(first + i)]
-        let (a, b) = (shown(to_lf(have)), shown(to_lf(ask)))
-        if a == b { continue }
+        let (a, b) = (to_lf(have), to_lf(ask))
+        if std.bytes.cmp(a, b) is .Equal { continue }
         if !(std.bytes.cmp(squash(have), want[i]) is .Equal) { near.whitespace_only = false }
+        let pos: u64 = 0
+        while pos < a.len() && pos < b.len() && a[pos] == b[pos] { pos += 1 }
+        if pos == a.len() && pos + 1 == b.len() && b[pos] == '\n' {
+            near.note = "line ending differs on line $n"
+            continue
+        }
         // The first and last line of the text may be parts of a line.
-        if (i == 0 && a.ends_with(b)) || (i + 1 == want.len() && a.starts_with(b)) { continue }
-        if near.differs.len() < 6 { near.differs.push(Differs { line: n, file: a, old: b }) }
+        if (i == 0 && std.bytes.ends_with(a, b)) || (i + 1 == want.len() && std.bytes.starts_with(a, b)) { continue }
+        if near.differs.len() < 6 { near.differs.push(Differs { line: n, file: window(a, pos), old: window(b, pos) }) }
+    }
+    if near.differs.is_empty() {
+        if first > 1 || last < ol.count() { near.note = "check leading or trailing blank lines in the old text" }
+        else if near.note == "" {
+            near.note = if last - first + 1 > want.len() { "only the first 200 lines were compared" } else { "check line endings and the match boundaries" }
+        }
     }
     .Some(near)
 }

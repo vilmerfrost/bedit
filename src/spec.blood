@@ -58,10 +58,19 @@ fn Fields.flag(f: Fields, key: str) -> bool fails { Refusal } {
 }
 fn Fields.need(f: Fields, key: str) -> str fails { Refusal } { f.text(key)? ?? fail usage("$key is missing in ${f.what}") }
 
+/// Only omitted options may take the empty sentinel used by Edit.
+fn Fields.optional_text(f: Fields, key: str) -> str fails { Refusal } {
+    let value = f.text(key)? ?? return ""
+    if value == "" { fail usage("$key must not be empty") }
+    value
+}
+
 fn replace_edit(f: Fields, text: str) -> Edit fails { Refusal } {
+    let line = f.number("line")?
+    if line == Option.Some(0) { fail usage("line counts from 1") }
     Edit {
         file: f.need("file")?, op: .Replace, old: f.need("old")?, text: text.clone(), all: f.flag("all")?,
-        line: f.number("line")? ?? 0, symbol: f.text("symbol")? ?? "", sha256: f.text("sha256")? ?? "",
+        line: line ?? 0, symbol: f.optional_text("symbol")?, sha256: f.optional_text("sha256")?,
     }
 }
 
@@ -87,7 +96,7 @@ fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
         c.before = start
         c.after = end
     } else { c.start = start; c.end = end }
-    try { line_edit(f.need("file")?, f.text("sha256")? ?? "", c)? } catch { r => fail Refusal { message: "$what: ${r.message}", ..r } }
+    try { line_edit(f.need("file")?, f.optional_text("sha256")?, c)? } catch { r => fail Refusal { message: "$what: ${r.message}", ..r } }
 }
 
 fn batch_edits(v: std.json.Value) -> Vec<Edit> fails { Rejected } {

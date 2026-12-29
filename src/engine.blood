@@ -3,7 +3,7 @@ namespace bedit
 // The one way from edits to files, shared by the command line and MCP: read all, check all, write all.
 
 @derive(std.Json)
-pub struct FileResult { file: str, edits: u64, added: u64, removed: u64, lines: Vec<u64>, sha256: str, @std.Json(omit_empty) created: Option<bool> = .None }
+pub struct FileResult { file: str, edits: u64, added: u64, removed: u64, lines: Vec<u64>, sha256: str, @std.Json(omit_empty) current_sha256: str = "", @std.Json(omit_empty) created: Option<bool> = .None }
 
 @derive(std.Json)
 pub struct Outcome {
@@ -18,13 +18,14 @@ struct Group { file: Loaded, edits: Vec<u64>, sha256: str = "" }
 
 fn digest(b: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(b)) }
 
-fn creation_result(rel: str, old: Option<Loaded>, bytes: Vec<u8>, dry: bool) -> Outcome {
+fn creation_result(rel: str, old: Option<Loaded>, bytes: [u8], dry: bool) -> Outcome {
     let diff = std.bytes.Bytes.new()
     let at: Vec<u64> = []
     let t = Tally {}
+    let current: str = ""
     if old is .Some(file) {
-        let spans: Vec<Span> = [Span { from: 0, to: file.bytes.len(), text: bytes.clone() }]
-        t = describe(rel, file.bytes, bytes, spans, dry, mut diff, mut at)
+        if dry { current = digest(file.bytes) }
+        t = describe(rel, file.bytes, bytes, [], dry, mut diff, mut at)
     } else {
         // Every line is new. Count without building an index of a potentially large input.
         let pos: u64 = 0
@@ -42,14 +43,14 @@ fn creation_result(rel: str, old: Option<Loaded>, bytes: Vec<u8>, dry: bool) -> 
         }
     }
     let text = std.text.from_utf8_lossy(diff)
-    let result = FileResult { file: rel.clone(), created: .Some(old.is_none()), edits: 1, added: t.added, removed: t.removed, lines: at, sha256: digest(bytes) }
+    let result = FileResult { file: rel.clone(), created: .Some(old.is_none()), edits: 1, added: t.added, removed: t.removed, lines: at, sha256: digest(bytes), current_sha256: current }
     Outcome { dry_run: dry, files: 1, hunks: t.hunks, added: t.added, removed: t.removed, results: [result], diff: text }
 }
 
 fn apply_create(a: Access, e: Edit, dry: bool) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
     check_edit(e)?
     let d = destination(a, e.file)?
-    let bytes = std.bytes.of_str(e.text)
+    let bytes: [u8] = e.text
     let id = create_folder(d, e, dry)?
     if id.is_none() { return creation_result(d.rel, .None, bytes, true) }
     let f = open_folder(d.dir, id, true)?
@@ -103,7 +104,7 @@ pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.
         for i in g.edits {
             let e = edits[i]
             try {
-                if e.op is .Replace { for s in plan_replace(src, g.file.path, lines, e)? { spans.push(Span { edit: i, ..s.clone() }) } }
+                if e.op is .Replace { for s in move plan_replace(src, g.file.path, lines, e)? { s.edit = i; spans.push(move s) } }
                 else { let s = plan_lines(src, lines, e)?; s.edit = i; spans.push(move s) }
             } catch { r => { r.edit = i; r.file = g.file.rel.clone(); errors.push(move r) } }
         }
@@ -111,13 +112,17 @@ pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.
         if errors.len() > 0 { continue }
         let bytes = rebuild(src, spans)
         let at: Vec<u64> = []
-        let t = describe(g.file.rel, src, bytes, spans, dry_run, mut diff, mut at)
+        let t = describe_indexed(g.file.rel, src, lines, bytes, spans, dry_run, mut diff, mut at)
         out.files += 1
         out.hunks += t.hunks
         out.added += t.added
         out.removed += t.removed
-        out.results.push(FileResult { file: g.file.rel.clone(), edits: g.edits.len(), added: t.added, removed: t.removed, lines: at, sha256: digest(bytes) })
-        if t.hunks > 0 { changes.push(Change { file: g.file.clone(), bytes }) }
+        let current = if !dry_run { "" } else if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
+        out.results.push(FileResult { file: g.file.rel.clone(), edits: g.edits.len(), added: t.added, removed: t.removed, lines: at, sha256: digest(bytes), current_sha256: current })
+        if !dry_run && t.hunks > 0 {
+            let Group { file, edits: indices, .. } = move g
+            changes.push(Change { file, bytes, first_edit: indices[0] })
+        }
     }
     if errors.len() > 0 {
         errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
@@ -127,7 +132,7 @@ pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.
     let at: u64 = 0
     try { commit(changes, mut at)? } catch { r => {
         r.file = changes[at].file.rel.clone()
-        for i in 0..edits.len() { if edits[i].file == r.file { r.edit = i; break } }
+        r.edit = changes[at].first_edit
         fail Rejected { errors: [move r], checked: edits.len() }
     } }
     out

@@ -4,7 +4,7 @@ namespace bedit
 // changes. Then each pair of names is exchanged in one step, which keeps the original under the other name
 // until the end: it proves that nobody changed the file meanwhile, and it is what a rollback puts back.
 
-pub struct Change { file: Loaded, bytes: Vec<u8> }
+pub struct Change { file: Loaded, bytes: Vec<u8>, first_edit: u64 = 0 }
 
 /// Nanoseconds to wait for another `bedit` in the same folder.
 const LOCK_WAIT: u64 = 10_000_000_000
@@ -23,6 +23,11 @@ struct Staged {
 linear struct Folder { fd: std.os.Fd, path: str, id: Option<std.sys.FileId> }
 
 fn disk(what: str, e: std.sys.IoError) -> Refusal { Refusal.new("io", "$what: ${e.kind.message()}") }
+
+fn write_error(what: str, kind: std.sys.IoKind) -> Refusal {
+    if kind is .Denied | .NotPermitted { return Refusal.new("read_only", "no permission to write the file or its folder") }
+    Refusal.new("io", "$what: ${kind.message()}")
+}
 
 fn is_folder(path: str, id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
@@ -67,7 +72,7 @@ fn create_folder(d: Destination, e: Edit, dry: bool) -> Option<std.sys.FileId> n
             if !e.mkdir { fail Refusal.new("no_such_file", "missing parent folder. Use --mkdir") }
             if dry { return .None }
             try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
-                err => if !(err.kind is .Exists) { fail disk("cannot create the folder", err) },
+                err => if !(err.kind is .Exists) { fail write_error("cannot create the folder", err.kind) },
             }
             child = entry(path)?
         }
@@ -99,7 +104,7 @@ fn lock_create(f: Folder) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } 
 
 /// Stage with O_EXCL. link(2) publishes the complete inode only if the final name is still free.
 /// Never fall back to a plain rename, even when the file system lacks exchange or link support.
-fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: Vec<u8>) needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
     let (pid, nonce) = std.sys.Fs.temp_seed(d.name)
     let temp = ".bedit-$pid-$nonce.tmp"
     let path = child_path(f.path, temp)
@@ -112,7 +117,7 @@ fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: Vec<u8>)
         }
         write_temp(f, temp, bytes, mode)?
     } catch {
-        std.sys.IoError { path: _, kind } => fail Refusal.new("io", "cannot write: ${kind.message()}"),
+        std.sys.IoError { path: _, kind } => fail write_error("cannot write", kind),
         std.os.Errno { code } => fail Refusal.new("io", "cannot keep the file mode: error $code"),
     }
     if !single_file(path, fresh) {
@@ -125,8 +130,7 @@ fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: Vec<u8>)
     }
     if old is .Some(file) {
         let s = Staged { dir: d.dir.clone(), folder: file.folder, name: d.name.clone(), shown: d.rel.clone(), temp: temp.clone(), old: file.stat, new: fresh }
-        let change = Change { file: file.clone(), bytes: bytes.clone() }
-        try { swap_in(f, mut s, change, true)? } catch { e => {
+        try { swap_in(f, mut s, file, true)? } catch { e => {
             if !restore_in(f, s) { fail Refusal.new("io", "could not restore ${d.rel}. Check ${d.dir}/$temp") }
             fail e
         } }
@@ -134,7 +138,7 @@ fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: Vec<u8>)
         try { std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(target))? } catch { e => {
             let _ = remove_quiet(path)
             if e.kind is .Exists { fail exists_error() }
-            fail disk("cannot publish the file", e)
+            fail write_error("cannot publish the file", e.kind)
         } }
     }
     if !remove_quiet(path) { fail Refusal.new("io", "file written but cannot remove ${d.dir}/$temp") }
@@ -150,10 +154,10 @@ fn stands(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
 
 /// Whether the file that was read is at `path`, by its bytes. Size, time and inode are not enough: Linux gives the
 /// inode of a deleted file to the next new one, and two writes within one clock tick have the same time.
-fn is_original(path: str, s: Staged, c: Change) -> bool needs { std.sys.Fs } {
+fn is_original(path: str, s: Staged, file: Loaded) -> bool needs { std.sys.Fs } {
     if !stands(path, s.old) { return false }
     let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch { std.sys.IoError { .. } => return false }
-    std.bytes.cmp(now, c.file.bytes) is .Equal
+    std.bytes.cmp(now, file.bytes) is .Equal
 }
 
 fn write_new(f: Folder, temp: str, c: Change) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
@@ -181,7 +185,7 @@ fn stage(c: Change) -> Staged needs { std.sys.Fs, std.os.Libc } fails { Refusal 
     let (pid, nonce) = std.sys.Fs.temp_seed(name)
     let temp = ".bedit-$pid-$nonce.tmp"
     let new = try { write_new(f, temp, c)? } catch {
-        std.sys.IoError { path: _, kind } => fail if kind is .Denied | .NotPermitted { Refusal.new("read_only", "no permission to write the file or its folder") } else { Refusal.new("io", "cannot write: ${kind.message()}") },
+        std.sys.IoError { path: _, kind } => fail write_error("cannot write", kind),
         std.os.Errno { code } => fail Refusal.new("io", "cannot keep the file mode: error $code"),
     }
     Staged { dir: c.file.dir.clone(), folder: c.file.folder, name, shown: c.file.rel.clone(), temp, old: c.file.stat, new }
@@ -196,14 +200,14 @@ fn unsupported(kind: std.sys.IoKind) -> bool {
 fn swap(mut s: Staged, c: Change) needs { std.sys.Fs } fails { Refusal } {
     let f = enter(s.dir, s.folder)?
     defer leave(move f)
-    swap_in(f, mut s, c, false)?
+    swap_in(f, mut s, c.file, false)?
 }
 
-fn swap_in(f: Folder, mut s: Staged, c: Change, strict: bool) needs { std.sys.Fs } fails { Refusal } {
+fn swap_in(f: Folder, mut s: Staged, file: Loaded, strict: bool) needs { std.sys.Fs } fails { Refusal } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     let changed = "the file changed after it was read. Read it again"
-    if !is_original(target, s, c) { fail Refusal.new("changed", changed) }
+    if !is_original(target, s, file) { fail Refusal.new("changed", changed) }
     if strict && !single_file(target, s.old) { fail Refusal.new("changed", changed) }
     let exchanged = try { std.sys.Fs.exchange(temp, target)?; true } catch {
         std.sys.IoError { path: _, kind } => {
@@ -213,7 +217,7 @@ fn swap_in(f: Folder, mut s: Staged, c: Change, strict: bool) needs { std.sys.Fs
     }
     if exchanged {
         s.stage = .Exchanged
-        if !is_original(temp, s, c) || (strict && !single_file(temp, s.old)) { fail Refusal.new("changed", changed) }
+        if !is_original(temp, s, file) || (strict && !single_file(temp, s.old)) { fail Refusal.new("changed", changed) }
         return
     }
     // A file system without an exchange: a second name keeps the original, then a rename replaces the first.
@@ -221,13 +225,13 @@ fn swap_in(f: Folder, mut s: Staged, c: Change, strict: bool) needs { std.sys.Fs
     try {
         std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(kept))?
         s.stage = .Linked
-        if !is_original(kept, s, c) { std.sys.Fs.remove(kept)?; s.stage = .Written; fail Refusal.new("changed", changed) }
+        if !is_original(kept, s, file) { std.sys.Fs.remove(kept)?; s.stage = .Written; fail Refusal.new("changed", changed) }
         std.sys.Fs.rename(temp, target)?
     } catch {
         std.sys.IoError { path: _, kind } => fail Refusal.new("io", "cannot replace the file: ${kind.message()}"),
         _ => ?,
     }
-    if !is_original(kept, s, c) { fail Refusal.new("changed", changed) }
+    if !is_original(kept, s, file) { fail Refusal.new("changed", changed) }
 }
 
 fn remove_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { path: _, kind } => kind is .NotFound } }

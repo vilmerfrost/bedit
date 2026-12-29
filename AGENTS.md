@@ -1,4 +1,4 @@
-# AGENTS.md: `bedit` v1.0.1
+# AGENTS.md: `bedit` v1.0.2
 
 ## Rule #1: run `blood guide` first
 
@@ -8,9 +8,9 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Use it
 
 - `bedit create FILE --content TEXT` or `--stdin`. Add `--mkdir` for missing parents and `--overwrite` only to replace a file.
-- All four MCP tools take an optional per-call `root`. A server with `--root` allows its trees and their registered linked worktrees.
+- All four MCP tools take an optional per-call `root`. A server with `--root` allows its trees and their registered linked worktrees, including subfolders and checkouts of a bare repository.
 - `bedit replace FILE --symbol NAME --old TEXT --new TEXT` for a change in one function. Give little context.
-- `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large.
+- `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large. Pass the current SHA-256 prefix back as `sha256` on apply.
 - Exit 2 with `closest:` shows the real lines. Copy them. Exit 4 means: read the file again. Exit 3 is final.
 
 ## Layout
@@ -40,6 +40,9 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - Use `--new=--flag` for literal option text. A separate `--flag` must never be consumed as a missing value.
 - Functions stay at 450 lines or less, with the smallest `needs` that works.
 - **Only `commit.blood` writes to disk**, and only what `apply` has checked in full. MCP and the command line share `apply`.
+- Reject NUL in all new text. Omit unused JSON filters. An explicit zero `line` or empty `symbol` or `sha256` is invalid.
+- Reuse the original line index for planning, symbols and diffs. Compare full lines before clipping hints. Release MCP frame buffers over 64 KiB.
+- Keep the first batch index for each changed file through commit, including normalized paths.
 - **Create stays standalone.** Fence every prefix, refuse links, pin each parent and lock the final folder. Publish an exclusive temporary file with a no-clobber link. Only an explicit overwrite may exchange an existing file.
 - **Per-call roots expire after one call.** Check both Git pointers and the common directory before accepting a linked worktree. Keep file paths below the selected root without links.
 - **Exchange only under the folder lock.** Without it, an exchange back can take away what a third writer has just written.
@@ -57,8 +60,8 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                            # 0 findings, 39/39
-blood build --release -o ./bedit && ./bedit torture-check --all    # 35/35, Git needed for the worktree fixture
+blood check && blood lint && blood test                            # 0 findings, 54/54
+blood build --release -o ./bedit && ./bedit torture-check --all    # 42/42, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 ```
 

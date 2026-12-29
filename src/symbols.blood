@@ -60,7 +60,8 @@ fn read_code(src: [u8], lang: Lang) -> Code {
         first = false
     }
     for at in open { if toks[at].kind == '{' { give_up(mut m, "an opening brace is never closed") } }
-    Code { lang, broken: m.broken.clone(), text: m.out.clone(), toks }
+    let Mask { broken, out, .. } = move m
+    Code { lang, broken, text: out, toks }
 }
 
 fn kind_at(c: Code, i: u64) -> u8 { if i < c.toks.len() { c.toks[i].kind } else { 0 } }
@@ -336,6 +337,7 @@ fn makes_function(c: Code, i: u64, wrapped: bool) -> bool {
         while after < c.toks.len() {
             if is_arrow(c, after) { return true }
             let k = c.toks[after].kind
+            if k == '<' { after = std.num.max(past_angles(c, after), after + 1); continue }
             if k == ';' || k == ',' || k == ')' || k == '}' { return false }
             after = past(c, after)
         }
@@ -354,6 +356,7 @@ fn value_sign(c: Code, i: u64) -> u64 {
         j += 1
         while j < c.toks.len() && !(c.toks[j].kind == '=' && !is_arrow(c, j + 1)) {
             let k = c.toks[j].kind
+            if k == '<' { j = std.num.max(past_angles(c, j), j + 1); continue }
             if k == ';' || k == ',' || k == ')' || k == '}' || (c.toks[j].first && !joins_next(c, j - 1) && !joins_last(c, j)) { return NONE }
             j = past(c, j)
         }
@@ -505,6 +508,10 @@ pub fn symbols(src: [u8], lang: Lang) -> Vec<Symbol> fails { Refusal } {
 
 /// The one declaration that `name` means. `line` (0: none) picks among several.
 pub fn find_symbol(src: [u8], path: str, name: str, line: u64) -> Symbol fails { Refusal } {
+    find_symbol_indexed(src, Lines.of(src), path, name, line)?
+}
+
+fn find_symbol_indexed(src: [u8], lines: Lines, path: str, name: str, line: u64) -> Symbol fails { Refusal } {
     let .Some(lang) = language(path) else {
         fail Refusal.new("no_symbols", "--symbol does not know this file type. It reads .blood .py .ts .tsx .js .go .rs .c .h .sh")
     }
@@ -517,7 +524,6 @@ pub fn find_symbol(src: [u8], path: str, name: str, line: u64) -> Symbol fails {
     let whole = false
     for s in hits { if s.body { whole = true } }
     if whole { hits.retain { s => s.body } }
-    let lines = Lines.of(src)
     if hits.len() > 1 && line > 0 && line <= lines.count() {
         let at = lines.begin(line)
         let end = lines.end(line)
@@ -537,9 +543,22 @@ pub fn find_symbol(src: [u8], path: str, name: str, line: u64) -> Symbol fails {
     let last = want.split(".")
     let short = last[last.len() - 1].clone()
     let near: Vec<str> = []
-    for s in all { if !s.hidden && near.len() < 6 && likeness(short, s.name[(std.bytes.rfind_byte(s.name, '.') ?? 0)..]) >= 50 { near.push("${s.name} (line ${lines.at(s.from)})") } }
+    let sample: Vec<str> = []
+    let visible: u64 = 0
+    let pairs = Pairs.new()
+    for s in all {
+        if s.hidden { continue }
+        visible += 1
+        if sample.len() < 12 { sample.push(s.name.clone()) }
+        let start = if std.bytes.rfind_byte(s.name, '.') is .Some(dot) { dot + 1 } else { 0u64 }
+        if score_line(short, s.name[start..], mut pairs) >= 50 { near.push("${s.name} (line ${lines.at(s.from)})") }
+        if near.len() == 6 { break }
+    }
     if near.len() > 0 { e.message.push(". Close: ${std.text.join(near, ", ")}") }
-    else if all.len() > 0 && all.len() <= 12 { e.message.push(". It has: ${std.text.join([s.name.clone() for s in all if !s.hidden], ", ")}") }
+    else if visible > 0 {
+        e.message.push(". It has: ${std.text.join(sample, ", ")}")
+        if visible > sample.len() { e.message.push(", .. (+${visible - sample.len()} more)") }
+    }
     fail e
 }
 

@@ -5,10 +5,10 @@ namespace bedit
 const MAX_FRAME: u64 = 33_554_432
 
 const TOOLS: str = r##"{"tools":[
-{"name":"bedit_create","description":"Create UTF-8 text atomically. No links. Overwrite is opt-in.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"file":{"type":"string"},"content":{"type":"string"},"mkdir":{"type":"boolean"},"overwrite":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["file","content"]}},
-{"name":"bedit_replace","description":"Replace exact text in one file, atomically. The old text must occur once, unless all is true or line picks one. symbol limits the search to one function, class, struct or method, so little context is needed. A miss answers with the closest lines and how they differ.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"file":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"},"line":{"type":"integer","description":"Take the match on this line"},"symbol":{"type":"string","description":"name or Outer.inner"},"sha256":{"type":"string","description":"Refuse when the file is not this version (12 to 64 hex digits)"},"dry_run":{"type":"boolean","description":"Answer with a unified diff and write nothing"}},"required":["file","old","new"]}},
-{"name":"bedit_lines","description":"Replace lines start to end (counted from 1, end included), insert after or before a line, or delete lines, atomically.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"file":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"insert_after":{"type":"integer","description":"0 is the top of the file"},"insert_before":{"type":"integer"},"delete":{"type":"boolean","description":"Delete lines start to end"},"new":{"type":"string"},"sha256":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["file"]}},
-{"name":"bedit_batch","description":"Many edits in one or more files, all or nothing. Every edit is checked before the first write, all failures are reported at once, and a failed write rolls every file back. Line numbers and old text refer to the files as they are before the batch.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string"},"op":{"enum":["replace","lines","insert","delete"],"description":"replace: old, new. lines: start, end, new. insert: new, and start (before that line) or end (after it). delete: start, end or old."},"old":{"type":"string"},"new":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"line":{"type":"integer"},"symbol":{"type":"string"},"all":{"type":"boolean"},"sha256":{"type":"string"}},"required":["file","op"]}},"dry_run":{"type":"boolean"}},"required":["edits"]}}
+{"name":"bedit_create","description":"Create UTF-8 text atomically. No links. Overwrite is opt-in.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string","description":"Per-call folder, including registered worktree subfolders"},"file":{"type":"string","description":"File relative to the selected root"},"content":{"type":"string","description":"Exact UTF-8 text without NUL bytes"},"mkdir":{"type":"boolean","description":"Create missing parent folders"},"overwrite":{"type":"boolean","description":"Allow replacing an existing regular file"},"dry_run":{"type":"boolean","description":"Show diff and SHA-256 prefixes without writing"}},"required":["file","content"]}},
+{"name":"bedit_replace","description":"Replace exact text in one file, atomically. The old text must occur once, unless all is true or line picks one. symbol limits the search to one function, class, struct or method, so little context is needed. A miss answers with the closest lines and how they differ.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string","description":"Per-call folder, including registered worktree subfolders"},"file":{"type":"string","description":"File relative to the selected root"},"old":{"type":"string","description":"Exact text to find"},"new":{"type":"string","description":"Replacement or insertion text without NUL bytes"},"all":{"type":"boolean","description":"Replace every match, incompatible with line"},"line":{"type":"integer","description":"Pick one match by 1-based line number","minimum":1},"symbol":{"type":"string","description":"Nonempty declaration name or Outer.inner","minLength":1},"sha256":{"type":"string","description":"Require current SHA-256 prefix, 12 to 64 hex digits","minLength":12},"dry_run":{"type":"boolean","description":"Show diff and SHA-256 prefixes without writing"}},"required":["file","old","new"]}},
+{"name":"bedit_lines","description":"Replace lines start to end (counted from 1, end included), insert after or before a line, or delete lines, atomically.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string","description":"Per-call folder, including registered worktree subfolders"},"file":{"type":"string","description":"File relative to the selected root"},"start":{"type":"integer","description":"First line, counted from 1","minimum":1},"end":{"type":"integer","description":"Last line included, defaults to start"},"insert_after":{"type":"integer","description":"0 is the top of the file"},"insert_before":{"type":"integer","description":"Insert before this 1-based line","minimum":1},"delete":{"type":"boolean","description":"Delete lines start to end"},"new":{"type":"string","description":"Replacement or insertion text without NUL bytes"},"sha256":{"type":"string","description":"Require current SHA-256 prefix, 12 to 64 hex digits","minLength":12},"dry_run":{"type":"boolean","description":"Show diff and SHA-256 prefixes without writing"}},"required":["file"]}},
+{"name":"bedit_batch","description":"Many edits in one or more files, all or nothing. Every edit is checked before the first write, all failures are reported at once, and a failed write rolls every file back. Line numbers and old text refer to the files as they are before the batch.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"root":{"type":"string","description":"Per-call folder, including registered worktree subfolders"},"edits":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"properties":{"file":{"type":"string","description":"File relative to the selected root"},"op":{"enum":["replace","lines","insert","delete"],"description":"replace: old, new. lines: start, end, new. insert: new, and start (before that line) or end (after it). delete: start, end or old."},"old":{"type":"string","description":"Exact text to find"},"new":{"type":"string","description":"Replacement or insertion text without NUL bytes"},"start":{"type":"integer","description":"First line, counted from 1","minimum":1},"end":{"type":"integer","description":"Inclusive end or insert after, 0 for top"},"line":{"type":"integer","description":"Pick one match by 1-based line number","minimum":1},"symbol":{"type":"string","description":"Nonempty declaration name or Outer.inner","minLength":1},"all":{"type":"boolean","description":"Replace every match, incompatible with line"},"sha256":{"type":"string","description":"Require current SHA-256 prefix, 12 to 64 hex digits","minLength":12}},"required":["file","op"]},"description":"Existing files only. Use bedit_create separately."},"dry_run":{"type":"boolean","description":"Show diff and SHA-256 prefixes without writing"}},"required":["edits"]}}
 ]}"##
 
 fn rpc_error(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}" }
@@ -39,7 +39,7 @@ fn call_tool(a: Access, name: str, args: std.json.Value) -> Outcome needs { std.
         } else if name == "bedit_replace" {
             replace_edit(f, f.need("new")?)?
         } else {
-            line_edit(f.need("file")?, f.text("sha256")? ?? "", LineChoice {
+            line_edit(f.need("file")?, f.optional_text("sha256")?, LineChoice {
                 start: f.number("start")?, end: f.number("end")?, after: f.number("insert_after")?, before: f.number("insert_before")?,
                 delete: f.flag("delete")?, text: f.text("new")?,
             })?
@@ -94,6 +94,11 @@ fn blank_frame(frame: [u8]) -> bool {
     true
 }
 
+/// Reuse small request buffers without retaining a large frame for the life of the server.
+fn reset_frame(mut frame: std.bytes.Bytes) {
+    if frame.cap() > 65_536 { frame = std.bytes.Bytes.new() } else { frame.clear() }
+}
+
 /// Serves until the input ends. Every tool call is one telemetry record, written when its answer is out.
 pub fn serve(a: Access) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError } {
     let frame = std.bytes.Bytes.new()
@@ -109,7 +114,7 @@ pub fn serve(a: Access) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.
         let at: u64 = 0
         while at < chunk.len() {
             let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
-            if frame.len() + (end - at) > MAX_FRAME { too_long = true; frame.clear() }
+            if frame.len() + (end - at) > MAX_FRAME { too_long = true; reset_frame(mut frame) }
             if !too_long { frame.push_bytes(chunk.view_range(at, end)) }
             at = end + 1
             if end == chunk.len() { break }
@@ -120,7 +125,7 @@ pub fn serve(a: Access) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.
                 span.cmd = answer.label.clone()
                 btelemetry.finish_with_bytes(span, answer.text.len() + 1, if answer.failed { 1 } else { 0 })
             }
-            frame.clear()
+            reset_frame(mut frame)
             too_long = false
         }
         if n == 0 { return }

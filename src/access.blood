@@ -71,14 +71,17 @@ struct Destination { root: Root, rel: str, dir: str, name: str, parents: Vec<str
 
 fn child_path(dir: str, name: str) -> str { if dir == "/" { "/$name" } else { "$dir/$name" } }
 
+/// The two system aliases are the only links allowed in a create path.
+fn mac_alias(plain: str) -> str {
+    if !std.os.linux() && (plain == "/tmp" || plain.starts_with("/tmp/") || plain == "/var" || plain.starts_with("/var/")) {
+        return "/private$plain"
+    }
+    plain.clone()
+}
+
 fn check_root_path(path: str, real: str) fails { Refusal } {
     no_secret(path)?
-    let plain = std.path.normalize(path)
-    // macOS exposes temporary folders under both spellings.
-    if !std.os.linux() && (plain == "/tmp" || plain.starts_with("/tmp/") || plain == "/var" || plain.starts_with("/var/")) {
-        plain = "/private$plain"
-    }
-    if plain != real { fail Refusal.new("outside", "root must not follow links") }
+    if mac_alias(std.path.normalize(path)) != real { fail Refusal.new("outside", "root must not follow links") }
     let prefix: str = "/"
     for part in real.split("/") {
         if part == "" { continue }
@@ -94,10 +97,11 @@ fn destination(a: Access, file: str) -> Destination fails { Refusal } {
     no_secret(full)?
     if file == "" || file.ends_with("/") || file.ends_with("/.") || file == "." { fail usage("expected a file name") }
     if full.split("/").contains("..") { fail Refusal.new("outside", "refusing .. in a path") }
+    let canonical = mac_alias(full)
     for r in a.roots {
-        let start = under(r.real, full) ?? under(r.given, full) ?? continue
+        let start = under(r.real, canonical) ?? continue
         check_root_path(r.spelling, r.real)?
-        let rel = std.path.normalize(full[start..].clone())
+        let rel = std.path.normalize(canonical[start..].clone())
         if rel == "." || rel.starts_with("/") { fail Refusal.new("outside", "expected a file below the root") }
         let parents = rel.split("/")
         let name = parents.pop() ?? fail usage("create needs a file name")
@@ -192,7 +196,8 @@ fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
     if has_byte(f.bytes, 0) { fail Refusal.new("not_text", "the file is binary") }
     let dir = std.path.parent(f.path) ?? "/"
     let st = std.sys.Fs.lstat(dir) ?? fail Refusal.new("changed", "the folder of the file is gone")
-    Loaded { root, rel: f.rel.clone(), path: f.path.clone(), dir, folder: st.file_id(), stat: f.stat, bytes: f.bytes.clone() }
+    let bsafe.pinned.SafeFile { rel, path, stat, bytes, .. } = move f
+    Loaded { root, rel, path, dir, folder: st.file_id(), stat, bytes }
 }
 
 /// Reads text for an edit, such as `--new-file` or a batch. It may lie outside the roots, but it is no secret.

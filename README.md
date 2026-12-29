@@ -1,4 +1,4 @@
-# bedit
+# bedit 1.0.2
 
 Create files and edit exact text, line ranges or many files at once. One binary, as a command line
 tool and as an MCP server. Pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
@@ -38,7 +38,8 @@ If `tools/call` lacks a nonempty string in `params.name`, the server returns err
 
 All four tools accept an optional `root` string for one call. Relative roots start at the server's first root.
 With no startup `--root`, any existing unfenced directory is available. With `--root`, choose that directory,
-a folder inside it, or a linked Git worktree of the same checkout. The worktree and Git's registration must
+a folder inside it, a registered linked Git worktree, or a subfolder of that worktree. Two checkouts of a bare
+repository can select each other. The worktree and Git's registration must
 point to each other. A copied `.git` file is insufficient. A selected root disallows symlinks and `..` in file paths.
 For a batch, put `root` beside `edits`. Omitting `root` keeps the server's original scope.
 
@@ -61,14 +62,18 @@ This MCP call selects a worktree for one operation.
 ```
 
 Only `file` and `content` are required. The booleans `mkdir`, `overwrite` and `dry_run` default to false.
-The MCP limit of 32 MiB applies to the whole encoded request line.
+The MCP limit of 32 MiB applies to the whole encoded request line. The server releases request buffers over
+64 KiB after the call.
 
 ## replace
 
 `bedit replace FILE --old TEXT --new TEXT`
 
-The old text has to occur once. Otherwise `bedit` names every line it is on and writes nothing. Pick one with
+The old text has to occur once. On ambiguity, `bedit` lists up to 12 line numbers, previews up to four distinct matching lines
+and writes nothing. Pick one with
 `--line N`, narrow the search with `--symbol NAME`, or take them all with `--all`.
+A miss shows differences around the first mismatched byte, even on long lines. A note explains missing line endings
+or extra blank lines when there is no visible difference.
 
 ```
 $ bedit replace a.c --old 'int g(void) {
@@ -84,7 +89,9 @@ bedit: a.c: the old text is not in the file
 regular expressions, templates and here-documents do not count. Decorators, attributes and comments above a declaration
 are outside its range. When several symbols share a name, the error lists them. When the brackets of a file do not add up,
 `--symbol` refuses instead of guessing. In C, only the first branch of an `#if` is read, or the `#else` of an `#if 0`.
-TypeScript methods can return nested generic types such as `Map<string, Set<number>>`. A Rust file can start with `const`.
+TypeScript methods, arrow functions and typed properties accept generic types such as `Map<string, Set<number>>`.
+A missing symbol shows similar names or a sample of up to 12 visible declarations and the number omitted.
+A Rust file can start with `const`.
 
 ## lines
 
@@ -92,7 +99,7 @@ TypeScript methods can return nested generic types such as `Map<string, Set<numb
 `--new-file PATH`, `--stdin` or `--delete`.
 
 Lines count from 1 and `--end` is included. `--insert-after 0` is the top. A missing last line end is added, except
-at the end of a file that has none.
+at the end of a file that has none. Combining `--delete` with any new text option fails before reading input.
 
 ## batch
 
@@ -115,7 +122,11 @@ at the end of a file that has none.
 | `delete` | `start` and `end`, or `old` with `all`, `line` or `symbol` |
 
 Every edit refers to the files as they are before the batch, so line numbers do not shift. Two edits of the same text are an
-error. Unknown fields are an error. Edits are numbered from 0, and all failures are reported at once.
+error. Unknown fields are an error. Edits are numbered from 0. A write failure names the first edit for the
+affected file, even when its path was normalized. Validation failures are reported together.
+
+In batch and MCP, omit unused fields. If supplied, `line` starts at 1, `symbol` must be nonempty and `sha256`
+must contain 12 to 64 hex digits. Do not combine `all: true` with `line`. No operation accepts NUL in new text.
 
 ## Edit options
 
@@ -125,17 +136,21 @@ Only `mcp` accepts multiple `--root` options.
 
 | Option | Meaning |
 |---|---|
-| `--dry-run` | Prints a unified diff and the totals. Writes nothing. |
+| `--dry-run` | Shows a unified diff, current and proposed SHA-256 prefixes, and totals. Writes nothing. |
 | `--check-sha256 HASH` | For replace and lines, require a version by 12 to 64 hex digits. Use `sha256` for existing-file edits in a batch or MCP. |
 | `--root DIR` | The folder to stay in. Relative paths then start there. Default: the Git repository around the working folder. |
 | `--json` | Answers and errors as one JSON object on standard output. |
 | `--help` | Flags and examples of the command. |
 
+Use the **current** prefix from a dry run with `--check-sha256` or `sha256` to apply the edit to that version.
+JSON dry runs return the full current digest as `current_sha256` for existing files. The `sha256` field always
+describes the result. A new file has only a result digest.
+
 | Exit | Meaning |
 |---|---|
 | 0 | Done |
 | 1 | A torture check failed |
-| 2 | Bad flag, missing parent, file already exists, invalid text or size, failed match, missing file or line, read-only file |
+| 2 | Bad flag, missing parent, file already exists, invalid text or size, failed match, missing file or line, read-only file or folder |
 | 3 | A secret, `.git`, outside the allowed roots, a forbidden link or a non-regular file |
 | 4 | The file is not the version you read |
 | 5 | The disk failed. The message names any file that could not be put back and where its original is. |
@@ -152,7 +167,8 @@ For `create`, check the name and every parent before making folders. Open each f
 lock the final folder. Write an exclusive temporary file (`O_CREAT | O_EXCL`, mode `0600`) and link it to
 the new name. The link fails if another writer claimed the name first. Remove the temporary name.
 An explicit overwrite uses the checked exchange below and refuses a file system without exchange support.
-New folders use mode `0700` and may remain if a later step fails.
+New folders use mode `0700` and may remain if a later step fails. On macOS, both `/tmp` and `/var` work
+with or without the `/private` prefix.
 
 Existing-file edits use the following steps.
 
@@ -187,6 +203,9 @@ This keeps an agent from an accident. It is no sandbox: whoever runs `bedit` can
 
 ## Speed
 
+Planning, symbol lookup and diff generation share one index of the original lines. The closest-match search
+reuses letter-pair counts and up to 200 lines, and stops scoring a candidate when it cannot win.
+
 For `replace --all`, single-line replacements skip line-ending lookups. Multiline replacements reuse the line
 index and prepare the LF and CRLF forms once across matches. On a single 64 KiB line containing `old,` 16,384
 times without a final newline, the median time for `bedit replace row.txt --old old --new new --all --dry-run --json`
@@ -217,8 +236,8 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && blood test` (39 tests), then `./bedit torture-check --all` (35 checks).
-The suite needs Git for a temporary linked worktree. It checks concurrent creation and worktree access. The batch
+`blood check && blood lint && blood test` (54 tests), then `./bedit torture-check --all` (42 checks).
+The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
 
 MIT. See [LICENSE](LICENSE).
