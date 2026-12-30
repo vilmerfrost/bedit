@@ -482,6 +482,7 @@ fn declarations(c: Code, src: [u8]) -> Vec<Symbol> fails { Refusal } {
     if c.broken != "" { fail Refusal.new("symbols_unclear", "cannot tell where symbols end: ${c.broken}. Use --line or more context in place of --symbol") }
     let found: Vec<Symbol> = []
     match lang {
+        .Toml => {}, // Syntax checking only. TOML has no declaration resolver.
         .Python => python_all(c, mut found),
         .C => c_all(c, mut found),
         _ => for i in 0..c.toks.len() {

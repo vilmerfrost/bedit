@@ -213,7 +213,7 @@ Pass `dry_run`, `show_whitespace`, `check_syntax` and `outline` at the call leve
 | `--expected-sha256 HASH` | Require an existing file and its full 64-digit SHA-256. Use `expected_sha256` per target in JSON. Do not mix with the prefix guard. |
 | `--show-whitespace` | Show changed spaces as ·, tabs as → and CR as ␍. Display only. |
 | `--outline` | Include recognized original declarations touched by a change. |
-| `--check-syntax` | Before publication parse JSON, check TOML quotes and brackets, and check masked code for balanced quotes and brackets. This is a structural check only. |
+| `--check-syntax` | Parse JSON and check quote and bracket balance in TOML and recognized code. Extensions ignore case. Skip unrecognized formats such as Markdown and plain text. |
 | `--check-sha256 HASH` | For single-file edits of existing files, require a version by 12 to 64 hex digits. Use `sha256` for existing-file edits in a batch or MCP. |
 | `--root DIR` | The folder to stay in. Relative paths then start there. CLI paths start at the working directory inside the enclosing repository. MCP paths start at its root. |
 | `--json` | Answers and errors as one JSON object on standard output. |
@@ -222,6 +222,10 @@ Pass `dry_run`, `show_whitespace`, `check_syntax` and `outline` at the call leve
 Use the **current** prefix from a dry run with `--check-sha256` or `sha256` to apply the edit to that version.
 JSON dry runs return the full current digest as `current_sha256` for existing files. The `sha256` field always
 describes the result. A new file has an empty pre-image digest.
+
+The syntax check treats apostrophes inside words in JSX and TSX as text. Backslashes in single-quoted
+TOML literals stay literal. Only JSON gets a full parse. In mixed batches, a failed check on any supported
+file prevents every write, including edits to prose.
 
 ## Receipts and undo
 
@@ -340,7 +344,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (66 tests), then `./bedit torture-check --all` (51 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (70 tests), then `./bedit torture-check --all` (51 checks).
 Run `bsynth scan --repo . --json` and `blint check --repo . --pack blood`. Both must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

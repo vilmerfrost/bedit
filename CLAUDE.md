@@ -4,7 +4,7 @@
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines
    or less, writes in `commit.blood` only.
 3. **Doubt is a refusal.** A near match is a hint, never an edit.
-4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`66/66`), a release build, `./bedit torture-check --all` (`51/51`), then
+4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`70/70`), a release build, `./bedit torture-check --all` (`51/51`), then
    `bsynth scan --repo . --json` and `blint check --repo . --pack blood`. No findings. On macOS and on Linux.
 5. [README.md](README.md) and the help text change with the behavior, in the same commit.
 6. `create` and `bedit_create` reject links and fence every parent. Use exclusive staging and no-clobber publication by default.
@@ -23,4 +23,5 @@
 - `before-symbol` precedes attached docs. `append-to-symbol` inserts indented body lines. `after-symbol` adds a sibling. `replace-symbol` keeps leading documentation unless `--include-doc-comment` or `include_doc_comment: true` selects it.
 - Create writes exact bytes. Line slices preserve missing EOF newlines unless supplied. Appending there first adds a separator. MCP uses inline text. CLI also takes files or stdin where help lists them.
 - Use `expected_sha256` for full pre-image hashes and `expected_matches` for exact positive replacement counts. Pass `check_syntax`, `show_whitespace` and `outline` per call. CLI uses hyphens.
+- `check_syntax` parses JSON and checks balance in TOML and recognized code. Match extensions without regard to case. Skip unknown formats. Keep JSX contractions and TOML literal backslashes intact.
 - Save applied `--json` receipts privately for `bedit undo FILE`. MCP takes the `structuredContent` object as `receipt` in `bedit_undo`. Verify roots, modes, both hashes and every inverse before writing. Undo removes created files and leaves parent directories.

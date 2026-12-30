@@ -691,6 +691,44 @@ test "syntax checks use masked source and reject malformed final images" {
     check_syntax("a.blood", "fn f() { let x = \"[\" }")?
 }
 
+test "syntax accepts JSX apostrophes without ignoring unfinished strings" {
+    for name in ["view.tsx", "view.jsx"] {
+        check_syntax(name, "const view = <p>Don't panic</p>")?
+        assert (try { check_syntax(name, "const x = 'unfinished")?; false } catch { r => r.code == "syntax" })
+    }
+}
+
+test "syntax skips prose in mixed batches and still checks source files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-prose")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let edits: Vec<Edit> = [
+            Edit { file: "README.md", op: .Create, text: "Don't panic. Use [ for a list." },
+            Edit { file: "notes.txt", op: .Create, text: "It's an open question (" },
+            Edit { file: "view.ts", op: .Create, text: "call(" },
+        ]
+        let opt = Options { syntax: true }
+        assert (try { let _ = execute(a, edits, opt)?; false } catch { r => r.errors.len() == 1 && r.errors[0].file == "view.ts" })
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        edits[2].text = "call()"
+        assert execute(a, edits, opt)?.files == 3
+        assert std.sys.Fs.read_text(tmp.join("README.md")?)? == edits[0].text
+    }
+}
+
+test "syntax parses JSON extensions regardless of case" {
+    assert (try { check_syntax("UPPER.JSON", "{\"key\":1,}")?; false } catch { r => r.code == "syntax" })
+    check_syntax("ok.JsOn", "{\"key\":1}")?
+}
+
+test "syntax treats TOML literal backslashes as ordinary bytes" {
+    check_syntax("path.toml", r#"dir = 'C:\Users\'"#)?
+    check_syntax("path.ToMl", r#"dir = '''C:\Users\'''"#)?
+    assert (try { check_syntax("bad.TOML", r#"dir = 'C:\Users\' ["#)?; false } catch { r => r.code == "syntax" })
+    assert (try { check_syntax("bad.toml", r#"dir = 'unclosed"#)?; false } catch { r => r.code == "syntax" })
+}
+
 test "undo rejects previews, bad inverse data, mode drift and foreign roots" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bedit-reverse")?

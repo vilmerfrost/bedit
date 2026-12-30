@@ -14,14 +14,15 @@ fn source_language(path: str, src: [u8]) -> Option<Lang> {
     .None
 }
 
-/// Lightweight final-image check. TOML shares the hash-comment and triple
-/// quote rules here. Only JSON gets a full grammar parse.
+/// JSON gets a full parse. Check balance only for TOML and recognized
+/// source languages. Prose and other unknown formats pass through.
 fn check_syntax(path: str, src: [u8]) fails { Refusal } {
-    if path.ends_with(".json") {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".json") {
         let _ = std.json.Value.parse_bytes(src) ?? fail Refusal.new("syntax", "invalid JSON")
         return
     }
-    let lang = if path.ends_with(".toml") { Lang.Python } else { source_language(path, src) ?? Lang.Script }
+    let lang = if lower.ends_with(".toml") { Lang.Toml } else { source_language(path, src) ?? return }
     let code = read_code(src, lang)
     if code.broken != "" { fail Refusal.new("syntax", code.broken) }
     for t in code.toks {
@@ -29,7 +30,7 @@ fn check_syntax(path: str, src: [u8]) fails { Refusal } {
         if t.mate == NONE && (k == '(' || k == ')' || k == '[' || k == ']' || k == '{' || k == '}') {
             fail Refusal.new("syntax", "unmatched bracket at byte ${t.at}")
         }
-        if k == '\'' && !(lang is .Rust) { fail Refusal.new("syntax", "unclosed quote at byte ${t.at}") }
+        if k == '\'' && !(lang is .Rust) && !(lang is .Script && script_apostrophe(src, t.at)) { fail Refusal.new("syntax", "unclosed quote at byte ${t.at}") }
         if k == '"' && code.text[t.at] != TEXT { fail Refusal.new("syntax", "unclosed quote at byte ${t.at}") }
     }
 }

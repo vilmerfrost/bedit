@@ -175,7 +175,8 @@ New files are removed. A dry run, another undo or drift is refused.
 
 const COMMON_HELP: str = r#"  --show-whitespace    mark spaces, tabs and CR in changed lines of numbered diffs
   --outline            list changed symbols when recognized
-  --check-syntax       check the result for balanced quotes and brackets, parse JSON, check TOML balance
+  --check-syntax       parse JSON and check quote and bracket balance in TOML and recognized code
+                       Extensions ignore case. Skip prose and unknown file types.
   --json               return a receipt with full hashes and inverse edits. Keep it private.
   --root DIR           root for paths. MCP uses root per call, including registered worktrees.
 Line and symbol slices use local endings. At unterminated EOF supply a newline to add one.
