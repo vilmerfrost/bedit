@@ -349,7 +349,7 @@ fn dry_run(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.Io
     let r = c.want(0, "", ["replace", "a.c", "--symbol", "g", "--old", "return 1", "--new", "return 2", "--dry-run"])?
     let current = digest(TWO)
     let result = digest("int f(void) {\n\treturn 1;\n}\nint g(void) {\n\treturn 2;\n}\n")
-    c.expect(r.out == "--- a/a.c\n+++ b/a.c\n@@ -2,5 +2,5 @@\n \treturn 1;\n }\n int g(void) {\n-\treturn 1;\n+\treturn 2;\n }\na.c: current sha256 ${current[0..12]}, result sha256 ${result[0..12]}\ndry run, nothing written: 1 file, 1 hunk, +1 -1\n", "the diff is ${r.out}")
+    c.expect(r.out == "--- a/a.c\n+++ b/a.c\n@@ -2,5 +2,5 @@ hunk_id=1\n \treturn 1;\n }\n int g(void) {\n-\treturn 1;\n+\treturn 2;\n }\na.c: current sha256 ${current[0..12]}, result sha256 ${result[0..12]}\ndry run, nothing written: 1 file, 1 hunk, +1 -1\n", "the diff is ${r.out}")
     c.expect(before.0 == std.sys.Fs.lstat("${c.dir}/a.c")? && before.1 == std.sys.Fs.lstat(c.dir)?, "the disk was touched")
     c.same("a.c", TWO)?
     // The system's own patch program reads the diff the same way.
@@ -474,7 +474,7 @@ fn over_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.I
 
 fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("a", "1\n")?
-    for op in ["create", "replace", "lines", "batch", "mcp", "replace-symbol", "delete-symbol", "after-symbol", "rename", "torture-check"] {
+    for op in ["create", "replace", "lines", "batch", "mcp", "replace-symbol", "delete-symbol", "after-symbol", "before-symbol", "append-to-symbol", "undo", "symbol", "rename", "torture-check"] {
         let help = c.want(0, "Usage: bedit $op", [op.clone(), "--help"])?
         c.expect(help.err == "" && help.out.contains("--json"), "the help of $op")
         let _ = c.want(2, "unknown flag --bogus", [op.clone(), "a", "--bogus"])?
@@ -647,7 +647,7 @@ fn create_race(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sy
     c.clean("race")?
 }
 
-/// Exercise all four tools in a real detached worktree. Only the test fixture needs Git.
+/// Exercise create, replace, lines and batch in a real detached worktree. Only the test fixture needs Git.
 fn worktree_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let env: Vec<str> = ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME=${c.dir}"]
     let init = c.command(["git", "init", "-q", "main"], env)?
@@ -795,7 +795,7 @@ fn mcp_previews(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
     let rows = mcp_calls(c, ".", calls)?
     c.expect(rows.len() == 2, "missing frame after large request")
     if c.wrong != "" { return }
-    c.expect(rows[0].contains("Use bedit_create separately") && rows[0].contains("defaults to start"), "missing schema descriptions")
+    c.expect(rows[0].contains("expected_matches") && rows[0].contains("defaults to start"), "missing schema descriptions")
     let before = digest("before")
     let after = digest("after")
     c.expect(rows[1].contains("current sha256 ${before[0..12]}, result sha256 ${after[0..12]}"), rows[1])
@@ -917,7 +917,7 @@ fn identical_metadata(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Lib
     }
 }
 
-const CHECKS: [str; 45] = [
+const CHECKS: [str; 50] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
@@ -928,6 +928,7 @@ const CHECKS: [str; 45] = [
     "strict MCP and batch filters", "invalid input refuses before writes", "miss and ambiguity details", "typed arrow scopes",
     "large replace and overwrite", "MCP previews after large requests", "bare Git worktrees",
     "whole symbols over CLI and MCP", "multi-file rename", "one descriptor per folder", "same metadata, different bytes",
+    "minimal diffs and visible whitespace", "guarded batches and undo", "doc-aware insertions", "titles, headers and shebangs", "MCP receipt parity",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -941,7 +942,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         29 => third_edit(mut c)?, 30 => create_cli(mut c)?, 31 => create_fence(mut c)?, 32 => create_race(mut c)?,
         33 => worktree_mcp(mut c)?, 34 => invalid_fields(mut c)?, 35 => input_refusals(mut c)?, 36 => hint_details(mut c)?,
         37 => generic_members(mut c)?, 38 => large_edits(mut c)?, 39 => mcp_previews(mut c)?, 40 => bare_worktrees(mut c)?,
-        41 => whole_symbols(mut c)?, 42 => rename_files(mut c)?, 43 => pinned_batch(mut c)?, _ => identical_metadata(mut c)?,
+        41 => whole_symbols(mut c)?, 42 => rename_files(mut c)?, 43 => pinned_batch(mut c)?, 44 => identical_metadata(mut c)?,
+        45 => minimal_diff(mut c)?, 46 => mixed_undo(mut c)?, 47 => doc_edits(mut c)?, 48 => title_edits(mut c)?, 49 => receipt_mcp(mut c)?, _ => {},
     }
 }
 

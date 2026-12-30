@@ -1,0 +1,95 @@
+namespace bedit
+
+fn minimal_diff(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let middle = std.text.join(["line $i\n" for i in 0..699], "")
+    c.put("a", "old\n$middle")?
+    c.put("next", "new\n${middle}1\n2\n3\n4\n5\n6\n")?
+    let r = c.want(0, "\"lines_added\":7", ["lines", "a", "--start", "1", "--end", "700", "--new-file", "next", "--json"])?
+    c.expect(r.out.contains("\"lines_removed\":1") && r.out.contains("\"hunk_id\":2") && r.out.contains("\"old_range\"") &&
+        r.out.contains("\"new_range\"") && r.out.len() < 2400, "expected two compact +7/-1 hunks")
+    c.same("a", c.see("next")?)?
+    c.put("ws", "  \r\nlast")?
+    let _ = c.want(0, "-··␍", ["lines", "ws", "--start", "1", "--new", "\t", "--show-whitespace"])?
+    c.same("ws", "\t\r\nlast")?
+}
+
+fn mixed_undo(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let old = "word word\r\nlast"
+    c.put("a", old)?
+    c.put("b.go", "func f() {}\n")?
+    let spec = r#"[{"file":"sub/new","op":"create","content":"new","mkdir":true},
+{"file":"a","op":"replace","old":"word","new":"ok","expected_matches":2,"expected_sha256":"HASH"},
+{"file":"a","op":"lines","start":2,"new":"tail"},
+{"file":"b.go","op":"replace-symbol","symbol":"f","new":"func g() {}"}]"#
+    c.put("spec", spec.replace("HASH", digest("other")))?
+    let _ = c.want(4, "Expected", ["batch", "spec"])?
+    c.expect(!std.sys.Fs.exists("${c.dir}/sub")?, "drift created a directory")
+    c.same("a", old)?
+    c.put("spec", spec.replace("HASH", digest(old)))?
+    let _ = c.want(2, "found 2", ["replace", "a", "--old", "word", "--new", "x", "--expected-matches", "3"])?
+    let r = c.want(0, "sha256_before", ["batch", "spec", "--json", "--check-syntax"])?
+    c.put("receipt", r.out)?
+    c.same("a", "ok ok\r\ntail")?
+    c.same("sub/new", "new")?
+    c.same("b.go", "func g() {}\n")?
+    c.put("b.go", "drift")?
+    let _ = c.want(4, "drift", ["undo", "receipt"])?
+    c.same("a", "ok ok\r\ntail")?
+    c.same("sub/new", "new")?
+    c.put("b.go", "func g() {}\n")?
+    let _ = c.want(0, "nothing written", ["undo", "receipt", "--dry-run"])?
+    c.same("sub/new", "new")?
+    let _ = c.want(0, "removed", ["undo", "receipt"])?
+    c.expect(!std.sys.Fs.exists("${c.dir}/sub/new")?, "undo left a created file")
+    c.same("a", old)?
+    c.same("b.go", "func f() {}\n")?
+    c.clean("sub")?
+}
+
+fn doc_edits(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("x.blood", "/// docs\nfn f() {\n}\n")?
+    let _ = c.want(0, "x.blood", ["before-symbol", "x.blood", "--symbol", "f", "--new", "fn a() {}"])?
+    let _ = c.want(0, "symbols: f", ["append-to-symbol", "x.blood", "--symbol", "f", "--new", "    a()", "--outline"])?
+    c.same("x.blood", "fn a() {}\n/// docs\nfn f() {\n    a()\n}\n")?
+    let _ = c.want(0, "x.blood", ["replace-symbol", "x.blood", "--symbol", "f", "--new", "fn f() {}"])?
+    c.same("x.blood", "fn a() {}\n/// docs\nfn f() {}\n")?
+    let _ = c.want(0, "x.blood", ["symbol", "x.blood", "--symbol", "f", "--include-doc-comment", "--new", "/// updated\nfn f() {}"])?
+    c.same("x.blood", "fn a() {}\n/// updated\nfn f() {}\n")?
+}
+
+fn title_edits(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let body = " { work() }\ntest \"one two\" { work() }\n"
+    c.put("x.blood", "fn f() needs { A }\n fails { Bad }$body")?
+    let _ = c.want(0, "x.blood", ["replace-symbol", "x.blood", "--symbol", "f:signature", "--new", "fn f() needs { B }"])?
+    let _ = c.want(0, "x.blood", ["replace", "x.blood", "--symbol", "test \"one two\"", "--old", "work", "--new", "check"])?
+    c.same("x.blood", "fn f() needs { B } { work() }\ntest \"one two\" { check() }\n")?
+    let js = "describe('suite', () => { it('first', () => { run() }); test('last', () => { run() }) })\n"
+    c.put("x.ts", js)?
+    let _ = c.want(0, "x.ts", ["replace", "x.ts", "--symbol", "suite.last", "--old", "run", "--new", "stop"])?
+    c.same("x.ts", js.replace("last', () => { run", "last', () => { stop"))?
+    let head = "#!/usr/bin/env python3\nclass A:\n    def run(self):\n        "
+    c.put("tool", "${head}work()")?
+    let _ = c.want(0, "tool", ["replace", "tool", "--symbol", "A.run", "--old", "work", "--new", "check"])?
+    c.same("tool", "${head}check()")?
+}
+
+fn receipt_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("f.go", "// doc\nfunc f() { x(); x() }\n")?
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"root":".","check_syntax":true,"edits":[{"op":"create","file":"a.json","content":"[]"},{"op":"replace","file":"f.go","old":"x","new":"y","expected_matches":2,"expected_sha256":"HASH"}]}}}"#
+    let valid = call.replace("HASH", digest(c.see("f.go")?))
+    let bad = mcp_calls(c, ".", valid.replace("[]", "["))?
+    c.expect(bad.len() == 1 && bad[0].contains("invalid JSON") && !std.sys.Fs.exists("${c.dir}/a.json")?, "bad JSON reached disk")
+    let rows = mcp_calls(c, ".", valid)?
+    c.expect(rows.len() == 1 && rows[0].contains("sha256_after") && rows[0].contains("hunk_id"), "missing MCP receipt")
+    if c.wrong != "" { return }
+    let result = (std.json.Value.parse(rows[0]) ?? .Null).get("result") ?? .Null
+    let receipt = (result.get("structuredContent") ?? .Null).encode()
+    c.same("f.go", "// doc\nfunc f() { y(); y() }\n")?
+    let undo_call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_undo\",\"arguments\":{\"root\":\".\",\"receipt\":$receipt}}}"
+    let answer = mcp_calls(c, ".", undo_call)?
+    c.expect(answer.len() == 1 && answer[0].contains("\"isError\":false") && !std.sys.Fs.exists("${c.dir}/a.json")?, "MCP undo failed")
+    c.same("f.go", "// doc\nfunc f() { x(); x() }\n")?
+    let symbol = mcp_calls(c, ".", r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_symbol","arguments":{"op":"replace-symbol","file":"f.go","symbol":"f","include_doc_comment":true,"new":"func g() {}"}}}"#)?
+    c.expect(symbol.len() == 1 && symbol[0].contains("\"isError\":false"), "MCP symbol failed")
+    c.same("f.go", "func g() {}\n")?
+}

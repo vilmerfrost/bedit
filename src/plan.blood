@@ -5,7 +5,7 @@ namespace bedit
 
 @derive(Copy, Eq, Show)
 pub enum Op {
-    /// One standalone file, with its exact line endings.
+    /// One whole file, with its exact line endings.
     Create,
     /// `old` becomes `text`.
     Replace,
@@ -17,7 +17,7 @@ pub enum Op {
     Before,
     /// `text` goes after line `end`; 0 is the top of the file.
     After,
-    ReplaceSymbol, DeleteSymbol, AfterSymbol,
+    ReplaceSymbol, DeleteSymbol, AfterSymbol, BeforeSymbol, AppendSymbol,
     Rename,
 }
 
@@ -25,6 +25,7 @@ pub struct Edit {
     file: str, op: Op, old: str = "", text: str = "",
     all: bool = false, line: u64 = 0, symbol: str = "",
     start: u64 = 0, end: u64 = 0, sha256: str = "",
+    expected_matches: Option<u64> = .None, include_doc_comment: bool = false,
     mkdir: bool = false, overwrite: bool = false,
 }
 
@@ -47,6 +48,8 @@ fn check_edit(e: Edit) fails { Refusal } {
             if e.text.len() > MAX_FILE { fail Refusal.new("too_large", "content is over 32 MiB") }
         },
         .Replace => {
+            if e.expected_matches.is_some() && e.line > 0 && e.symbol == "" { fail usage("expected_matches cannot select just one line. Use a symbol or omit line") }
+            if e.expected_matches == Option.Some(0) { fail usage("expected_matches must be positive") }
             if e.old == "" { fail Refusal.new("usage", "the old text is empty. Insert with lines --insert-after N") }
             if e.old == e.text { fail Refusal.new("no_change", "the old and the new text are the same") }
             if e.all && e.line > 0 { fail Refusal.new("usage", "use --all or --line, never both") }
@@ -57,7 +60,7 @@ fn check_edit(e: Edit) fails { Refusal } {
         },
         .Before => if e.start == 0 { fail Refusal.new("usage", "lines count from 1. The top of the file is --insert-before 1") },
         .After => {},
-        .ReplaceSymbol | .DeleteSymbol | .AfterSymbol => {
+        .ReplaceSymbol | .DeleteSymbol | .AfterSymbol | .BeforeSymbol | .AppendSymbol => {
             if e.symbol == "" { fail usage("a symbol name is required") }
             if !(e.op is .DeleteSymbol) && e.text == "" { fail usage("expected new code. Use delete-symbol to remove a declaration") }
         },
@@ -110,6 +113,38 @@ fn plan_symbol(src: [u8], path: str, lines: Lines, e: Edit) -> Span fails { Refu
     let (from, to) = symbol_range(src, s)
     let first = lines.at(s.from)
     let last = lines.at(s.to - 1)
+    if s.kind == "signature" && !(e.op is .ReplaceSymbol) { fail usage("use replace-symbol for a signature") }
+    if from == lines.begin(first) && (e.include_doc_comment || e.op is .BeforeSymbol) {
+        from = doc_start(src, lines, first, source_language(path, src) ?? Lang.Blood, e.op is .BeforeSymbol)
+    }
+    if e.op is .BeforeSymbol {
+        if from == lines.begin(lines.at(from)) {
+            return plan_lines(src, lines, Edit { file: "", op: .Before, start: lines.at(from), text: e.text.clone() })?
+        }
+        let suffix = if e.text.ends_with("\n") { "" } else { "\n" }
+        let text = fit_ends("${e.text}$suffix", crlf_at(src, lines, first))
+        return Span { from, to: from, text }
+    }
+    if e.op is .AppendSymbol {
+        if source_language(path, src) is .Some(.Python) {
+            return plan_lines(src, lines, Edit { file: "", op: .After, end: last, text: e.text.clone() })?
+        }
+        let close = s.to
+        while close > s.from && (src[close - 1] == ';' || src[close - 1] == ')' || blank_byte(src[close - 1])) { close -= 1 }
+        if !s.body || close == s.from || src[close - 1] != '}' { fail usage("append-to-symbol needs a block body. Use after-symbol for a sibling") }
+        close -= 1
+        let n = lines.at(close)
+        let base = lines.begin(n)
+        let start = close
+        while start > base && blank_byte(src[start - 1]) { start -= 1 }
+        if start == base { return plan_lines(src, lines, Edit { file: "", op: .Before, start: n, text: e.text.clone() })? }
+        let indent = lines.begin(first)
+        let edge = indent
+        while edge < s.from && blank_byte(src[edge]) { edge += 1 }
+        let suffix = if e.text.ends_with("\n") { "" } else { "\n" }
+        let text = fit_ends("\n${e.text}$suffix${std.text.from_utf8_lossy(src[indent..edge])}", crlf_at(src, lines, n))
+        return Span { from: start, to: close, text }
+    }
     if e.op is .DeleteSymbol {
         // On a shared line take a following separator, never the next declaration.
         let end = to
@@ -147,9 +182,9 @@ fn identifier(name: str) -> bool {
 /// One recognized definition per old name across the selected files. Calls and
 /// prototypes may occur many times. This is lexical, with no scope inference.
 fn plan_rename(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map<str, str>) -> Vec<Span> fails { Refusal } {
-    let lang = language(path) ?? fail Refusal.new("no_symbols", "rename needs a supported source file")
+    let lang = source_language(path, src) ?? fail Refusal.new("no_symbols", "rename needs a supported source file")
     let c = read_code(src, lang)
-    let decls = declarations(c)?
+    let decls = declarations(c, src)?
     let spans: Vec<Span> = []
     for i in 0..c.toks.len() {
         let t = c.toks[i]
@@ -162,7 +197,7 @@ fn plan_rename(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map
     }
     if spans.is_empty() { fail Refusal.new("not_found", "no identifier ${e.old} in code") }
     for s in decls {
-        if s.hidden || !s.body || (s.name != e.old && !s.name.ends_with(".${e.old}")) { continue }
+        if s.hidden || s.kind == "test" || s.kind == "describe" || s.kind == "it" || !s.body || (s.name != e.old && !s.name.ends_with(".${e.old}")) { continue }
         let site = "${e.file}:${lines.at(s.from)}"
         if definitions.lookup(e.old) is .Some(previous) {
             fail Refusal.new("symbol_ambiguous", "multiple definitions of ${e.old} at $previous and $site")
@@ -175,7 +210,7 @@ fn plan_rename(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map
 fn plan_edit(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map<str, str>) -> Vec<Span> fails { Refusal } {
     match e.op {
         .Replace => plan_replace(src, path, lines, e)?,
-        .ReplaceSymbol | .DeleteSymbol | .AfterSymbol => [plan_symbol(src, path, lines, e)?],
+        .ReplaceSymbol | .DeleteSymbol | .AfterSymbol | .BeforeSymbol | .AppendSymbol => [plan_symbol(src, path, lines, e)?],
         .Rename => plan_rename(src, path, lines, e, mut definitions)?,
         _ => [plan_lines(src, lines, e)?],
     }
@@ -193,13 +228,17 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
         where = "${s.kind} ${s.name} (lines ${lines.at(a)}-${lines.at(std.num.max(b, a + 1) - 1)})"
     }
     let needle = std.bytes.of_str(e.old)
-    let hits = matches(src, lo, hi, needle, e.all)
+    let many = e.all || e.expected_matches.is_some()
+    let hits = matches(src, lo, hi, needle, many)
     if hits.len() == 0 && has_byte(needle, '\n') {
         // The same lines with the other line ends are the same text.
         let other = to_crlf(needle)
         if std.bytes.cmp(other, needle) is .Equal { other = to_lf(needle) }
-        hits = matches(src, lo, hi, other, e.all)
+        hits = matches(src, lo, hi, other, many)
         needle = other
+    }
+    if e.expected_matches is .Some(n) {
+        if hits.len() != n { fail Refusal.new("match_count", "expected $n matches in $where, found ${hits.len()}") }
     }
     if hits.len() == 0 {
         let r = Refusal.new("not_found", "the old text is not in $where")
@@ -212,7 +251,7 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
         if r.lines.len() == 0 { r.near = nearest(src, lines, lo, hi, e.old) }
         fail r
     }
-    if !e.all && e.line > 0 && (e.symbol == "" || hits.len() > 1) {
+    if !many && e.line > 0 && (e.symbol == "" || hits.len() > 1) {
         let found = [lines.at(at) for at in hits]
         let n = needle.len()
         hits.retain { at => lines.at(at) <= e.line && lines.at(at + n - 1) >= e.line }
@@ -222,7 +261,7 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
             fail r
         }
     }
-    if !e.all && hits.len() > 1 {
+    if !many && hits.len() > 1 {
         let r = Refusal.new("ambiguous", "")
         r.lines = [lines.at(at) for at in hits]
         let ways: str = if r.lines[0] == r.lines[r.lines.len() - 1] { "Add more of the text around it, or use --all" }
@@ -263,6 +302,10 @@ fn line_list(at: Vec<u64>) -> str {
     "${if shown.len() == 1 { "line" } else { "lines" }} ${std.text.join(shown, ", ")}$more"
 }
 
+fn span_lines(s: Span, lines: Lines) -> str {
+    "lines ${lines.at(s.from)}-${lines.at(std.num.max(s.from, s.to.saturating_sub(1)))}"
+}
+
 /// Orders the spans and refuses two edits of the same bytes.
 fn settle(mut spans: Vec<Span>, lines: Lines) fails { Refusal } {
     spans.sort_by { (a: Span, b: Span) -> Ordering =>
@@ -273,7 +316,7 @@ fn settle(mut spans: Vec<Span>, lines: Lines) fails { Refusal } {
         let a = spans[i - 1]
         let b = spans[i]
         if b.from < a.to {
-            let r = Refusal.new("overlap", "edits ${a.edit} and ${b.edit} change the same text on line ${lines.at(b.from)}. Join them into one edit")
+            let r = Refusal.new("overlap", "edits ${a.edit} and ${b.edit} change the same text (${span_lines(a, lines)} and ${span_lines(b, lines)}). Join them into one edit")
             r.edit = std.num.max(a.edit, b.edit)
             fail r
         }
@@ -286,4 +329,24 @@ fn rebuild(src: [u8], spans: Vec<Span>) -> Vec<u8> {
     for s in spans { out.push_bytes(src[at..s.from]); out.push_bytes(s.text); at = s.to }
     out.push_bytes(src[at..src.len()])
     out.into_vec()
+}
+
+/// Only contiguous, standalone comment lines attach. Do not cross a blank
+/// line, a shebang or code on the same line as a block comment.
+fn doc_start(src: [u8], lines: Lines, first: u64, lang: Lang, before: bool) -> u64 {
+    let n = first
+    while n > 1 {
+        let prev = std.text.from_utf8_lossy(line_of(src, lines, n - 2)).trim()
+        if (!(lang is .Python | .Shell) && prev.starts_with("//")) || (lang is .Python | .Shell && prev.starts_with("#") && !prev.starts_with("#!") && !prev.starts_with("#[")) ||
+            (before && (prev.starts_with("@") || prev.starts_with("#["))) { n -= 1; continue }
+        if !prev.ends_with("*/") || lang is .Blood | .Python | .Shell { break }
+        let k = n - 1
+        while k > 1 && !std.text.from_utf8_lossy(line_of(src, lines, k - 1)).contains("/*") {
+            k -= 1
+            if std.text.from_utf8_lossy(line_of(src, lines, k - 1)).contains("*/") { return lines.begin(n) }
+        }
+        if !std.text.from_utf8_lossy(line_of(src, lines, k - 1)).trim().starts_with("/**") { break }
+        n = k
+    }
+    lines.begin(n)
 }

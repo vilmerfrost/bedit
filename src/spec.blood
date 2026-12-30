@@ -65,12 +65,24 @@ fn Fields.optional_text(f: Fields, key: str) -> str fails { Refusal } {
     value
 }
 
+fn Fields.guard(f: Fields) -> str fails { Refusal } {
+    let legacy = f.optional_text("sha256")?
+    let expected = f.optional_text("expected_sha256")?
+    if expected == "" { return legacy }
+    if legacy != "" || expected.len() != 64 { fail usage("expected_sha256 needs 64 hex digits and cannot be combined with sha256") }
+    expected
+}
+
+fn create_edit(f: Fields) -> Edit fails { Refusal } {
+    Edit { file: f.need("file")?, op: .Create, text: f.need("content")?, mkdir: f.flag("mkdir")?, overwrite: f.flag("overwrite")?, sha256: f.guard()? }
+}
+
 fn replace_edit(f: Fields, text: str) -> Edit fails { Refusal } {
     let line = f.number("line")?
     if line == Option.Some(0) { fail usage("line counts from 1") }
     Edit {
-        file: f.need("file")?, op: .Replace, old: f.need("old")?, text: text.clone(), all: f.flag("all")?,
-        line: line ?? 0, symbol: f.optional_text("symbol")?, sha256: f.optional_text("sha256")?,
+        file: f.need("file")?, op: .Replace, old: f.need("old")?, text: text.clone(), all: f.flag("all")?, expected_matches: f.number("expected_matches")?,
+        line: line ?? 0, symbol: f.optional_text("symbol")?, sha256: f.guard()?,
     }
 }
 
@@ -78,6 +90,8 @@ fn symbol_op(name: str) -> Option<Op> {
     match name {
         "replace-symbol" => .Some(.ReplaceSymbol),
         "delete-symbol" => .Some(.DeleteSymbol),
+        "before-symbol" => .Some(.BeforeSymbol),
+        "append-to-symbol" => .Some(.AppendSymbol),
         "after-symbol" => .Some(.AfterSymbol),
         _ => .None,
     }
@@ -88,26 +102,29 @@ fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
     let op = if v.get_view("op") is .Some(x) { x.as_str() ?? "" } else { "" }
     let by_text = op == "delete" && v.get_view("old").is_some()
     let allowed = match op {
-        "replace-symbol" | "after-symbol" => "file op symbol line new sha256",
+        "create" => "file op content mkdir overwrite sha256",
+        "replace-symbol" => "file op symbol line new sha256 include_doc_comment",
+        "after-symbol" | "before-symbol" | "append-to-symbol" => "file op symbol line new sha256",
         "delete-symbol" => "file op symbol line sha256",
         "rename" => "file op old new sha256",
-        "replace" => "file op old new all line symbol sha256",
+        "replace" => "file op old new all line symbol sha256 expected_matches",
         "lines" => "file op start end new sha256",
         "insert" => "file op start end new sha256",
-        "delete" => if by_text { "file op old all line symbol sha256" } else { "file op start end sha256" },
-        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\", \"delete\", \"replace-symbol\", \"delete-symbol\", \"after-symbol\" or \"rename\""),
+        "delete" => if by_text { "file op old all line symbol sha256 expected_matches" } else { "file op start end sha256" },
+        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\", \"delete\", \"replace-symbol\", \"delete-symbol\", \"after-symbol\", \"before-symbol\", \"append-to-symbol\", \"create\" or \"rename\""),
     }
-    let f = Fields.of(v, "$what ($op)", allowed)?
+    let f = Fields.of(v, "$what ($op)", "$allowed expected_sha256")?
+    if op == "create" { return create_edit(f)? }
     if symbol_op(op) is .Some(kind) {
         let line = f.number("line")?
         if line == Option.Some(0) { fail usage("line counts from 1") }
         let symbol = f.need("symbol")?
         if symbol == "" { fail usage("symbol must not be empty") }
-        return Edit { file: f.need("file")?, op: kind, symbol, line: line ?? 0,
-            text: if kind is .DeleteSymbol { "" } else { f.need("new")? }, sha256: f.optional_text("sha256")? }
+        return Edit { file: f.need("file")?, op: kind, symbol, include_doc_comment: f.flag("include_doc_comment")?, line: line ?? 0,
+            text: if kind is .DeleteSymbol { "" } else { f.need("new")? }, sha256: f.guard()? }
     }
     if op == "rename" {
-        return Edit { file: f.need("file")?, op: .Rename, old: f.need("old")?, text: f.need("new")?, sha256: f.optional_text("sha256")? }
+        return Edit { file: f.need("file")?, op: .Rename, old: f.need("old")?, text: f.need("new")?, sha256: f.guard()? }
     }
     if op == "replace" { return replace_edit(f, f.need("new")?)? }
     if by_text { return replace_edit(f, "")? }
@@ -119,7 +136,7 @@ fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
         c.before = start
         c.after = end
     } else { c.start = start; c.end = end }
-    try { line_edit(f.need("file")?, f.optional_text("sha256")?, c)? } catch { r => fail Refusal { message: "$what: ${r.message}", ..r } }
+    try { line_edit(f.need("file")?, f.guard()?, c)? } catch { r => fail Refusal { message: "$what: ${r.message}", ..r } }
 }
 
 fn batch_edits(v: std.json.Value) -> Vec<Edit> fails { Rejected } {

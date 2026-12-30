@@ -1,8 +1,8 @@
 namespace bedit
 
-const VERSION: str = "1.1.0"
+const VERSION: str = "1.2.0"
 
-const HELP: str = r#"bedit 1.1.0: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
+const HELP: str = r#"bedit 1.2.0: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
   bedit create docs/notes.md --mkdir --content '# Notes'
   bedit replace src/app.ts --symbol save --old 'retry(1)' --new 'retry(3)'
   bedit lines notes.md --insert-after 12 --new 'one more line'
@@ -12,18 +12,24 @@ Commands
   create         write a new UTF-8 file without replacing an existing name
   replace        exact text in one file, or in one function or class
   replace-symbol replace a declaration, including its body
+  before-symbol  insert above a declaration and its attached documentation
+  append-to-symbol  insert inside a block, before the closing brace or after a Python suite
+  symbol         alias for replace-symbol, or use --op with a symbol operation
+  undo           reverse an applied --json receipt after checking every result hash
   delete-symbol  remove a declaration
   after-symbol   add code after a declaration
   rename         change an identifier in one or more files
   lines          replace, insert or delete lines by number
   batch          many edits in many files, all or nothing
-  mcp            four tools on standard input and output, including bedit_batch
+  mcp            six tools on standard input and output, including bedit_batch
   torture-check  test this binary on this machine
 bedit COMMAND --help explains the flags. bedit --version prints the version.
 Use --name=value for a value starting with -- or equal to -h.
 
 CLI paths stay in the current repository or --root DIR (--repo DIR for create).
 MCP tools accept a per-call root. See bedit mcp --help for worktree access.
+For edits use --check-syntax, --show-whitespace, --outline, --dry-run or --json.
+Use --expected-sha256 HASH for a full pre-image guard. Use bedit undo receipt.json to reverse.
 Secrets (.env, *.pem, *.key, ..), .git and links out of the root are off limits.
 
 Exit 0 done, 1 a torture check failed, 2 the request does not fit the file, 3 off limits,
@@ -50,9 +56,11 @@ const REPLACE_HELP: str = r#"Replace exact text in one file.
   bedit replace src/app.ts --old foo --new bar --all --dry-run
 
 Usage: bedit replace FILE --old TEXT --new TEXT [OPTIONS]
-  --old TEXT           the text to replace. It must occur once.
+  --old TEXT           exact text, one match by default
   --new TEXT           what takes its place. '' deletes.
   --all                replace every occurrence
+  --expected-matches N require N non-overlapping matches and replace them (N > 0).
+                       With --line also name a symbol. The line picks the declaration.
   --line N             take the occurrence on line N, or the symbol at line N
   --symbol NAME        look only inside this function, class, struct or method.
                        Outer.inner names a member, including a generic TypeScript arrow function.
@@ -68,6 +76,9 @@ New text must be NUL-free and uses the local line endings. LF in the search text
 
 const SYMBOL_HELP: str = r#"Edit one declaration. Give the complete new code, including indentation.
 Usage: bedit replace-symbol FILE --symbol NAME (--new TEXT | --new-file PATH | --stdin)
+Usage: bedit symbol FILE [--op replace-symbol|before-symbol|after-symbol|append-to-symbol|delete-symbol] --symbol NAME
+Usage: bedit before-symbol FILE --symbol NAME (--new TEXT | --new-file PATH | --stdin)
+Usage: bedit append-to-symbol FILE --symbol NAME (--new TEXT | --new-file PATH | --stdin)
 Usage: bedit delete-symbol FILE --symbol NAME
 Usage: bedit after-symbol FILE --symbol NAME (--new TEXT | --new-file PATH | --stdin)
   bedit replace-symbol app.go --symbol run --new 'func run() {}'
@@ -76,6 +87,11 @@ Usage: bedit after-symbol FILE --symbol NAME (--new TEXT | --new-file PATH | --s
   --line N             pick among declarations, or qualify NAME as Outer.inner
   --check-sha256 HASH  require a current SHA-256 prefix of 12 to 64 hex digits
   --root DIR  --dry-run  --json    as in bedit replace --help
+  --include-doc-comment  replace-symbol only. Default false keeps leading documentation.
+before-symbol inserts above contiguous comments and decorators. append-to-symbol takes indented
+body lines inside a brace block or at the end of a Python suite. after-symbol adds a sibling.
+Use Class.method in Python (also shebang scripts), a literal Blood test or Jest/Vitest title,
+or NAME:signature for a Blood function header including needs and fails. Keep indentation.
 Reads Blood, Rust, Python, TypeScript/JavaScript, Go, C and shell. Separate decorators stay outside.
 "#
 
@@ -99,12 +115,13 @@ Usage: bedit lines FILE (--start N [--end M] | --insert-after N | --insert-befor
   --start N --end M    the lines to replace or delete, M included. M is N by default.
   --insert-after N     put the text after line N. 0 is the top.
   --insert-before N    put the text before line N
-  --new TEXT           the text. A missing last line end is added. '' is one empty line.
+  --new TEXT           the text. Keeps a missing EOF newline unless supplied.
   --new-file PATH      read the text from a file
   --stdin              read the text from standard input
   --delete             delete the lines without --new, --new-file or --stdin
   --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
   --dry-run  --root DIR  --json    as in bedit replace --help
+An insert after an unterminated line adds a separator. Other slices get a missing newline.
 Use --new=--dry-run for literal flag text. New text must be NUL-free and uses the local line endings.
 "#
 
@@ -114,21 +131,23 @@ const BATCH_HELP: str = r#"Many edits in many files, all or nothing.
 
 Usage: bedit batch SPEC.json|- [--dry-run] [--root DIR] [--json]
 SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
-  replace  old, new, and all, line or symbol
+  create   content, optional mkdir and overwrite. Only edit of its file.
+  replace  old, new, and optional all, expected_matches, line or symbol
   lines    start, end, new
   insert   new, and start (before that line) or end (after that line)
   delete   start and end, or old with all, line or symbol
-  replace-symbol, after-symbol  symbol, new and optional line
+  replace-symbol, before-symbol, append-to-symbol, after-symbol  symbol, new and optional line
+  replace-symbol may include include_doc_comment (default false). See bedit symbol --help.
   delete-symbol                symbol and optional line
   rename                       old and new identifiers, one edit per file
 Every edit refers to the files as they are now, so line numbers do not shift inside a batch.
 Edits are numbered from 0 in errors. Lines count from 1. Omit unused line, symbol and sha256 fields.
-New text cannot contain NUL. Use bedit create separately.
+New text cannot contain NUL. expected_sha256 takes a full digest instead of sha256.
 All edits are checked before the first write, and all failures are reported at once.
 When a write fails, every file goes back to what it was.
 "#
 
-const MCP_HELP: str = r#"Serve bedit_create, bedit_replace, bedit_lines and bedit_batch over MCP on standard input and output.
+const MCP_HELP: str = r#"Serve bedit_create, bedit_replace, bedit_lines, bedit_symbol, bedit_undo and bedit_batch over MCP on standard input and output.
   bedit mcp --root /path/to/repo
 
 Usage: bedit mcp [--root DIR]... [--json]
@@ -139,8 +158,28 @@ Usage: bedit mcp [--root DIR]... [--json]
   Without --root it can select any unfenced folder. dry_run shows a diff and SHA-256 prefixes.
   File names under a per-call root cannot use links or .. components.
   --json      accepted. Every message is JSON.
-Use bedit_batch for replace-symbol, delete-symbol, after-symbol and rename. See bedit batch --help.
+Use bedit_symbol with op, bedit_batch for rename or mixed edits, bedit_undo with a receipt object.
+Pass check_syntax, show_whitespace and outline as booleans. Replies include structuredContent.
+MCP takes inline content/new. File and stdin input flags are CLI only. See bedit batch --help.
 One JSON-RPC message per line. A tools/call request needs params.name (error -32602).
+"#
+
+// A JSON receipt can include hexadecimal original bytes and several targets.
+const MAX_RECEIPT: u64 = 268_435_456
+
+const UNDO_HELP: str = r#"Usage: bedit undo RECEIPT.json|- [--root DIR] [--dry-run] [--json]
+Save the JSON from an applied edit or batch (receipt limit 256 MiB). Use only a trusted receipt. It includes removed bytes.
+Verify root, mode, sha256_after and restored sha256_before before changing any file.
+New files are removed. A dry run, another undo or drift is refused.
+"#
+
+const COMMON_HELP: str = r#"  --show-whitespace    mark spaces, tabs and CR in changed lines of numbered diffs
+  --outline            list changed symbols when recognized
+  --check-syntax       check the result for balanced quotes and brackets, parse JSON, check TOML balance
+  --json               return a receipt with full hashes and inverse edits. Keep it private.
+  --root DIR           root for paths. MCP uses root per call, including registered worktrees.
+Line and symbol slices use local endings. At unterminated EOF supply a newline to add one.
+Create writes exact content. Replace changes only matched bytes with local endings.
 "#
 
 const TORTURE_HELP: str = r#"Test this binary on this machine, in temporary folders.
@@ -155,13 +194,13 @@ struct Args { op: str, rest: Vec<str> = [], values: Map<str, str>, flags: Vec<st
 /// Flags with a value, then flags without one.
 fn flags_of(op: str) -> (str, str) {
     match op {
-        "create" => ("--content --root --repo", "--stdin --mkdir --overwrite --dry-run --json --help"),
-        "replace" => ("--old --new --line --symbol --check-sha256 --root", "--all --dry-run --json --help"),
-        "replace-symbol" | "after-symbol" => ("--symbol --line --new --new-file --check-sha256 --root", "--stdin --dry-run --json --help"),
+        "create" => ("--content --root --repo --check-sha256", "--stdin --mkdir --overwrite --dry-run --json --help"),
+        "replace" => ("--old --new --expected-matches --line --symbol --check-sha256 --root", "--all --dry-run --json --help"),
+        "replace-symbol" | "after-symbol" | "before-symbol" | "append-to-symbol" | "symbol" => ("--symbol --line --new --new-file --check-sha256 --root", "--stdin --dry-run --json --help"),
         "delete-symbol" => ("--symbol --line --check-sha256 --root", "--dry-run --json --help"),
         "rename" => ("--check-sha256 --root", "--dry-run --json --help"),
         "lines" => ("--start --end --new --new-file --insert-after --insert-before --check-sha256 --root", "--stdin --delete --dry-run --json --help"),
-        "batch" => ("--root", "--dry-run --json --help"),
+        "batch" | "undo" => ("--root", "--dry-run --json --help"),
         "mcp" => ("--root", "--json --help"),
         _ => ("", "--all --json --help"),
     }
@@ -172,6 +211,12 @@ fn has_word(words: str, w: str) -> bool { w.len() > 0 && words.split(" ").contai
 fn parse(args: Vec<str>) -> Args fails { Refusal } {
     let op = args[0].clone()
     let (valued, plain) = flags_of(op)
+    if op != "mcp" && op != "torture-check" {
+        plain.push(" --check-syntax --show-whitespace --outline")
+        if op != "batch" && op != "undo" { valued.push(" --expected-sha256") }
+        if op == "symbol" { valued.push(" --op") }
+        if op == "replace-symbol" || op == "symbol" { plain.push(" --include-doc-comment") }
+    }
     let a = Args { op, values: Map.new() }
     let i: u64 = 1
     let literal = false
@@ -206,6 +251,16 @@ fn parse(args: Vec<str>) -> Args fails { Refusal } {
         if name == "--root" && (a.op == "mcp" || a.roots.len() == 0) { a.roots.push(value); continue }
         if name == "--root" || a.values.contains(name) { fail usage("the flag $name is there twice") }
         a.values.insert(name, value)
+    }
+    if a.op == "symbol" {
+        a.op = a.values.get("--op") ?? "replace-symbol"
+        if symbol_op(a.op).is_none() { fail usage("invalid symbol --op") }
+        if a.op == "delete-symbol" && (a.flags.contains("--stdin") || a.values.contains("--new-file") || a.values.contains("--new")) { fail usage("delete-symbol takes no text") }
+        if a.op != "replace-symbol" && a.flags.contains("--include-doc-comment") { fail usage("--include-doc-comment needs replace-symbol") }
+    }
+    if a.values.lookup("--expected-sha256") is .Some(hash) {
+        if hash.len() != 64 || a.values.contains("--check-sha256") { fail usage("--expected-sha256 needs 64 hex digits and cannot be combined with --check-sha256") }
+        a.values.insert("--check-sha256", hash.clone())
     }
     a
 }
@@ -250,11 +305,11 @@ fn edits_from(a: Args) -> Vec<Edit> needs { std.sys.Fs, std.sys.Stdio } fails { 
         if a.op == "create" {
             if a.flags.contains("--stdin") == a.values.contains("--content") { fail usage("use exactly one of --content TEXT and --stdin") }
             let text = if a.flags.contains("--stdin") { stdin_text()? } else { a.values.get("--content") ?? "" }
-            Edit { file: a.rest[0].clone(), op: .Create, text, mkdir: a.flags.contains("--mkdir"), overwrite: a.flags.contains("--overwrite") }
+            Edit { file: a.rest[0].clone(), op: .Create, text, sha256, mkdir: a.flags.contains("--mkdir"), overwrite: a.flags.contains("--overwrite") }
         } else if symbol_op(a.op) is .Some(kind) {
             let symbol = a.values.get("--symbol") ?? fail usage("--symbol NAME is missing")
             let text = if kind is .DeleteSymbol { "" } else { text_input(a)? ?? fail usage("use --new, --new-file or --stdin") }
-            Edit { file: a.rest[0].clone(), op: kind, symbol, line: number(a, "--line")? ?? 0, text, sha256 }
+            Edit { file: a.rest[0].clone(), op: kind, symbol, include_doc_comment: a.flags.contains("--include-doc-comment"), line: number(a, "--line")? ?? 0, text, sha256 }
         } else if a.op == "lines" {
             if !a.values.contains("--start") && !a.values.contains("--insert-after") && !a.values.contains("--insert-before") {
                 fail usage("use --start, --insert-after or --insert-before")
@@ -271,7 +326,7 @@ fn edits_from(a: Args) -> Vec<Edit> needs { std.sys.Fs, std.sys.Stdio } fails { 
                 file: a.rest[0].clone(), op: .Replace,
                 old: a.values.get("--old") ?? fail usage("--old TEXT is missing"),
                 text: a.values.get("--new") ?? fail usage("--new TEXT is missing"),
-                all: a.flags.contains("--all"), line: number(a, "--line")? ?? 0,
+                all: a.flags.contains("--all"), expected_matches: number(a, "--expected-matches")?, line: number(a, "--line")? ?? 0,
                 symbol: a.values.get("--symbol") ?? "", sha256,
             }
         }
@@ -281,22 +336,23 @@ fn edits_from(a: Args) -> Vec<Edit> needs { std.sys.Fs, std.sys.Stdio } fails { 
 
 fn help_of(op: str) -> str {
     match op {
+        "undo" => UNDO_HELP,
         "create" => CREATE_HELP,
-        "replace-symbol" | "delete-symbol" | "after-symbol" => SYMBOL_HELP,
+        "replace-symbol" | "delete-symbol" | "after-symbol" | "before-symbol" | "append-to-symbol" | "symbol" => SYMBOL_HELP,
         "rename" => RENAME_HELP,
         "replace" => REPLACE_HELP, "lines" => LINES_HELP, "batch" => BATCH_HELP, "mcp" => MCP_HELP,
         "torture-check" => TORTURE_HELP, _ => HELP,
     }
 }
 
-fn is_command(op: str) -> bool { has_word("create replace replace-symbol delete-symbol after-symbol rename lines batch mcp torture-check", op) }
+fn is_command(op: str) -> bool { has_word("create replace replace-symbol delete-symbol after-symbol before-symbol append-to-symbol symbol undo rename lines batch mcp torture-check", op) }
 
 fn check_shape(a: Args) fails { Refusal } {
     if a.op == "rename" {
         if a.rest.len() < 3 { fail usage("bedit rename needs OLD NEW FILE [FILE ...]") }
         return
     }
-    let want = match a.op { "create" | "replace" | "replace-symbol" | "delete-symbol" | "after-symbol" | "lines" => "one FILE", "batch" => "one SPEC.json or -", _ => "" }
+    let want = match a.op { "create" | "replace" | "replace-symbol" | "delete-symbol" | "after-symbol" | "before-symbol" | "append-to-symbol" | "symbol" | "lines" => "one FILE", "batch" | "undo" => "one SPEC.json or -", _ => "" }
     if want == "" && a.rest.len() > 0 { fail usage("unexpected argument ${std.json.encode(shown(a.rest[0]))} for bedit ${a.op}") }
     if want != "" && a.rest.len() == 0 { fail usage("bedit ${a.op} needs $want") }
     if want != "" && a.rest.len() > 1 { fail usage("bedit ${a.op} takes $want, so ${std.json.encode(shown(a.rest[1]))} is too much") }
@@ -320,10 +376,24 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
             if !a.flags.contains("--help") { check_shape(a)? }
             a
         } catch { r => fail Rejected { errors: [r], checked: 0 } }
-        if a.flags.contains("--help") { std.sys.Stdio.write_out(help_of(op))?; return 0 }
+        if a.flags.contains("--help") { std.sys.Stdio.write_out(help_of(op))?
+            if op != "torture-check" && op != "mcp" {
+                std.sys.Stdio.write_out(COMMON_HELP)?
+                if op != "batch" && op != "undo" { std.sys.Stdio.write_out("  --expected-sha256 HASH  require the full pre-image digest (--check-sha256 accepts 12..64 hex digits)\n")? }
+            }
+            return 0 }
         let access = try { Access.open(a.roots, op == "mcp")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
         if op == "mcp" { serve(access)?; return 0 }
-        let done = apply(access, edits_from(a)?, a.flags.contains("--dry-run"))?
+        let opt = Options { dry: a.flags.contains("--dry-run"), visible: a.flags.contains("--show-whitespace"), syntax: a.flags.contains("--check-syntax"), outline: a.flags.contains("--outline") }
+        let done = if op == "undo" {
+            let text = try {
+                if a.rest[0] == "-" {
+                    let bytes = std.sys.Stdio.read_all_bytes(MAX_RECEIPT) ?? fail usage("cannot read receipt or receipt exceeds 256 MiB")
+                    bytes.to_str() ?? fail usage("receipt must be UTF-8")
+                } else { read_bounded_input(a.rest[0], MAX_RECEIPT)? }
+            } catch { r => fail Rejected { errors: [r], checked: 0 } }
+            reverse_receipt(access, text, opt)?
+        } else { execute(access, edits_from(a)?, opt)? }
         std.sys.Stdio.write_out(report(done, json))?
         0
     } catch {

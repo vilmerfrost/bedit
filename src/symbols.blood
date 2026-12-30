@@ -473,11 +473,11 @@ fn python_all(c: Code, mut out: Vec<Symbol>) {
 
 /// Every declaration, in the order of the source, with the full name `Outer.inner`.
 pub fn symbols(src: [u8], lang: Lang) -> Vec<Symbol> fails { Refusal } {
-    declarations(read_code(src, lang))?
+    declarations(read_code(src, lang), src)?
 }
 
 /// Renames inspect both the visible tokens and the declarations of the same masked source.
-fn declarations(c: Code) -> Vec<Symbol> fails { Refusal } {
+fn declarations(c: Code, src: [u8]) -> Vec<Symbol> fails { Refusal } {
     let lang = c.lang
     if c.broken != "" { fail Refusal.new("symbols_unclear", "cannot tell where symbols end: ${c.broken}. Use --line or more context in place of --symbol") }
     let found: Vec<Symbol> = []
@@ -485,6 +485,7 @@ fn declarations(c: Code) -> Vec<Symbol> fails { Refusal } {
         .Python => python_all(c, mut found),
         .C => c_all(c, mut found),
         _ => for i in 0..c.toks.len() {
+            if title_at(c, src, i, mut found) { continue }
             match lang {
                 .Blood => blood_at(c, i, mut found),
                 .Rust => rust_at(c, i, mut found),
@@ -523,14 +524,15 @@ pub fn find_symbol(src: [u8], path: str, name: str, line: u64) -> Symbol fails {
 }
 
 fn find_symbol_indexed(src: [u8], lines: Lines, path: str, name: str, line: u64) -> Symbol fails { Refusal } {
-    let .Some(lang) = language(path) else {
+    let .Some(lang) = source_language(path, src) else {
         fail Refusal.new("no_symbols", "--symbol does not know this file type. It reads .blood .py .ts .tsx .js .go .rs .c .h .sh")
     }
-    let want = name.replace("::", ".")
+    let signature = lang is .Blood && name.ends_with(":signature")
+    let want = if signature { name[0..name.len() - 10].clone() } else { name.replace("::", ".") }
     let tail = ".$want"
     let all = symbols(src, lang)?
     let hits: Vec<Symbol> = []
-    for s in all { if !s.hidden && (s.name == want || s.name.ends_with(tail)) { hits.push(s.clone()) } }
+    for s in all { if !s.hidden && (s.name == want || s.name.ends_with(tail) || s.name == name || (s.kind == "test" && name == "test \"${s.name}\"")) { hits.push(s.clone()) } }
     // A prototype steps back for the definition.
     let whole = false
     for s in hits { if s.body { whole = true } }
@@ -543,7 +545,7 @@ fn find_symbol_indexed(src: [u8], lines: Lines, path: str, name: str, line: u64)
         let inner = hits.len().saturating_sub(1)
         if inner > 0 && hits[0].to >= hits[inner].to { hits = [hits[inner].clone()] }
     }
-    if hits.len() == 1 { let .Some(s) = hits.get_cloned(0) else { fail Refusal.new("no_symbols", "no symbol") }; return s }
+    if hits.len() == 1 { let .Some(s) = hits.get_cloned(0) else { fail Refusal.new("no_symbols", "no symbol") }; if signature { return signature_of(src, s)? }; return s }
     if hits.len() > 1 {
         let places = [ "${s.kind} ${s.name} (lines ${lines.at(s.from)}-${lines.at(s.to - 1)})" for s in hits ]
         let e = Refusal.new("symbol_ambiguous", "${hits.len()} symbols are named $name: ${std.text.join(places, ", ")}. Name it in full, as Outer.inner, or add --line N")
@@ -582,4 +584,39 @@ pub fn symbol_range(src: [u8], s: Symbol) -> (u64, u64) {
     while to < src.len() && (src[to] == ' ' || src[to] == '\t' || src[to] == '\r' || src[to] == ';' || src[to] == ',') { to += 1 }
     if to >= src.len() { return (from, src.len()) }
     if src[to] == '\n' { (from, to + 1) } else { (from, s.to) }
+}
+
+/// Read literal test titles from source only where the mask identified a string.
+fn title_at(c: Code, src: [u8], i: u64, mut out: Vec<Symbol>) -> bool {
+    let literal = i + 1
+    let last = NONE
+    if c.lang is .Blood && says(c, i, "test") && is_first(c, i) && kind_at(c, literal) == '"' {
+        let (end, body) = block_from(c, literal + 1, "needs fails", BLOOD_ITEMS)
+        if body { last = end }
+    } else if c.lang is .Script && says_any(c, i, "describe it test") && (i == 0 || kind_at(c, i - 1) != '.') {
+        let open = i + 1
+        if kind_at(c, open) == '.' && says_any(c, open + 1, "only skip todo concurrent") { open += 2 }
+        literal = open + 1
+        if kind_at(c, open) == '(' && kind_at(c, literal) == '"' && kind_at(c, literal + 1) == ',' {
+            last = c.toks[open].mate
+        }
+    }
+    if last == NONE { return false }
+    let t = c.toks[literal]
+    if t.end <= t.at + 2 || src[t.at] != src[t.end - 1] { return false }
+    let name = std.text.from_utf8_lossy(src[t.at + 1..t.end - 1])
+    out.push(symbol(c, spell(c, i), name, i, last, true))
+    true
+}
+
+/// The actual closing brace is paired with the body opener, skipping
+/// aggregate types and every needs/fails/from clause in the header.
+fn signature_of(src: [u8], s: Symbol) -> Symbol fails { Refusal } {
+    if s.kind != "fn" || !s.body { fail usage(":signature needs a Blood function body") }
+    let code = read_code(src[s.from..s.to], .Blood)
+    let last = code.toks[code.toks.len() - 1]
+    if last.kind != '}' || last.mate == NONE { fail usage("cannot locate the function body") }
+    let end = s.from + code.toks[last.mate].at
+    while end > s.from && (blank_byte(src[end - 1]) || src[end - 1] == '\n') { end -= 1 }
+    Symbol { kind: "signature", to: end, ..s.clone() }
 }

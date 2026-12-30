@@ -203,10 +203,14 @@ fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
 
 /// Reads text for an edit, such as `--new-file` or a batch. It may lie outside the roots, but it is no secret.
 pub fn read_input(file: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    read_bounded_input(file, MAX_FILE)?
+}
+
+fn read_bounded_input(file: str, limit: u64) -> str needs { std.sys.Fs } fails { Refusal } {
     let full = file.clone()
     if !file.starts_with("/") { full = "${std.sys.Fs.resolve(".") ?? ""}/$file" }
     if bsafe.fence.check_path(fence(), full) is .Deny { reason } { fail Refusal { file: file.clone(), ..secret(reason) } }
-    let f = try { bsafe.pinned.read_file_safe(fence(), "/", std.path.normalize(full)[1..].clone(), MAX_FILE)? } catch {
+    let f = try { bsafe.pinned.read_file_safe(fence(), "/", std.path.normalize(full)[1..].clone(), limit)? } catch {
         p => fail Refusal { file: file.clone(), ..pinned_refusal(p) }
     }
     std.bytes.to_str(f.bytes) ?? fail Refusal.new("usage", "$file is not UTF-8 text")

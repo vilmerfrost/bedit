@@ -1,0 +1,35 @@
+namespace bedit
+
+fn source_language(path: str, src: [u8]) -> Option<Lang> {
+    if language(path) is .Some(lang) { return .Some(lang) }
+    if has(src, 0, "#!") {
+        let header = std.text.from_utf8_lossy(src[2..line_end(src, 2)]).replace("\t", " ")
+        for part in header.trim().split(" ") {
+            let name = std.path.file_name(part) ?? continue
+            if name == "env" || name == "-S" || name == "" { continue }
+            if name == "python" || name == "python3" || name.starts_with("python3.") { return .Some(.Python) }
+            break
+        }
+    }
+    .None
+}
+
+/// Lightweight final-image check. TOML shares the hash-comment and triple
+/// quote rules here. Only JSON gets a full grammar parse.
+fn check_syntax(path: str, src: [u8]) fails { Refusal } {
+    if path.ends_with(".json") {
+        let _ = std.json.Value.parse_bytes(src) ?? fail Refusal.new("syntax", "invalid JSON")
+        return
+    }
+    let lang = if path.ends_with(".toml") { Lang.Python } else { source_language(path, src) ?? Lang.Script }
+    let code = read_code(src, lang)
+    if code.broken != "" { fail Refusal.new("syntax", code.broken) }
+    for t in code.toks {
+        let k = t.kind
+        if t.mate == NONE && (k == '(' || k == ')' || k == '[' || k == ']' || k == '{' || k == '}') {
+            fail Refusal.new("syntax", "unmatched bracket at byte ${t.at}")
+        }
+        if k == '\'' && !(lang is .Rust) { fail Refusal.new("syntax", "unclosed quote at byte ${t.at}") }
+        if k == '"' && code.text[t.at] != TEXT { fail Refusal.new("syntax", "unclosed quote at byte ${t.at}") }
+    }
+}

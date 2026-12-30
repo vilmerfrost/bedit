@@ -1,74 +1,121 @@
 namespace bedit
 
-// The one way from edits to files, shared by the command line and MCP: read all, check all, write all.
+// CLI and MCP share this transaction. One pre-image per canonical path,
+// validation before mkdir or publication, then a single rollback domain.
 
 @derive(std.Json)
-pub struct FileResult { file: str, edits: u64, added: u64, removed: u64, lines: Vec<u64>, sha256: str, @std.Json(omit_empty) current_sha256: str = "", @std.Json(omit_empty) created: Option<bool> = .None }
+pub struct FileResult {
+    file: str, root: str, mode: u16, edits: u64,
+    added: u64, removed: u64, lines_added: u64, lines_removed: u64,
+    lines: Vec<u64>, hunks: Vec<Hunk>, sha256: str, sha256_before: str, sha256_after: str,
+    @std.Json(omit_empty) current_sha256: str = "",
+    @std.Json(omit_empty) created: Option<bool> = .None,
+    deleted: bool = false,
+    @std.Json(omit_empty) symbols: Vec<str> = [],
+    inverse: Vec<Inverse> = [],
+}
 
 @derive(std.Json)
 pub struct Outcome {
     ok: bool = true, dry_run: bool, files: u64 = 0, hunks: u64 = 0, added: u64 = 0, removed: u64 = 0,
+    lines_added: u64 = 0, lines_removed: u64 = 0, undo: bool = false,
     results: Vec<FileResult> = [],
     @std.Json(omit_empty) diff: str = "",
 }
 
-pub struct Rejected { errors: Vec<Refusal>, checked: u64 }
+@derive(Copy)
+struct Options { dry: bool = false, visible: bool = false, syntax: bool = false, outline: bool = false }
 
-struct Group { file: Loaded, edits: Vec<u64>, sha256: str = "" }
+pub struct Rejected { errors: Vec<Refusal>, checked: u64 }
+struct Group { file: Loaded, edits: Vec<u64>, sha256: str = "", fresh: bool = false, parents: Option<Destination> = .None }
+struct Transaction { out: Outcome, changes: Vec<Change> = [], diff: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 fn digest(b: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(b)) }
 
-fn creation_result(rel: str, old: Option<Loaded>, bytes: [u8], dry: bool) -> Outcome {
-    let diff = std.bytes.Bytes.new()
+fn group_for(a: Access, e: Edit) -> Group needs { std.sys.Fs } fails { Refusal } {
+    if !(e.op is .Create) { return Group { file: load(a, e.file)?, edits: [] } }
+    let d = destination(a, e.file)?
+    let made: Vec<Made> = []
+    let id = create_folder(d, e.mkdir, true, mut made)?
+    if id.is_some() {
+        let f = open_folder(d.dir, id, true)?
+        defer leave(move f)
+        if original(a, d, f, e.overwrite)? is .Some(old) { return Group { file: old.clone(), edits: [] } }
+    }
+    if e.sha256 != "" { fail Refusal.new("sha256_mismatch", "expected an existing file with SHA-256 ${e.sha256}, found no file") }
+    // A fresh path has no inode. Its placeholder stat is never used for exchange.
+    let stat = std.sys.Fs.lstat(d.root.real) ?? fail Refusal.new("changed", "root disappeared")
+    let file = Loaded { root: d.root.real.clone(), rel: d.rel.clone(), path: child_path(d.dir, d.name), dir: d.dir.clone(), folder: id, stat, bytes: [] }
+    Group { file, edits: [], fresh: true, parents: if id.is_none() { .Some(d) } else { .None } }
+}
+
+priv fn record(mut tx: Transaction, move g: Group, lines: Lines, move bytes: Vec<u8>,
+          opt: Options, create: bool, remove: bool) fails { Refusal } {
+    if bytes.len() > MAX_FILE { fail Refusal.new("too_large", "result is over 32 MiB") }
+    if opt.syntax && !remove { check_syntax(g.file.rel, bytes)? }
+    let src: [u8] = g.file.bytes
     let at: Vec<u64> = []
-    let t = Tally {}
-    let current: str = ""
-    if old is .Some(file) {
-        if dry { current = digest(file.bytes) }
-        t = describe(rel, file.bytes, bytes, [], dry, mut diff, mut at)
-    } else {
-        // Every line is new. Count without building an index of a potentially large input.
-        let pos: u64 = 0
-        while pos < bytes.len() { t.added += 1; pos = line_end(bytes, pos) + 1 }
-        if t.added > 0 { t.hunks = 1; at.push(1) }
-        if dry {
-            diff.push_str("--- /dev/null\n+++ b/$rel\n")
-            if t.added > 0 { diff.push_str("@@ -0,0 +1,${t.added} @@\n") }
-            pos = 0
-            while pos < bytes.len() {
-                let end = std.num.min(bytes.len(), line_end(bytes, pos) + 1)
-                put_line(mut diff, '+', bytes[pos..end])
-                pos = end
+    let detail = Detail { number: true, visible: opt.visible, created: g.fresh, removed: remove }
+    let t = describe_indexed(g.file.rel, src, lines, bytes, true, mut tx.diff, mut at, mut detail)
+    let before = if g.fresh { "" } else if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
+    let after = if remove { "" } else { digest(bytes) }
+    let names: Vec<str> = []
+    if opt.outline {
+        if source_language(g.file.path, src) is .Some(lang) {
+            let all = symbols(src, lang) ?? []
+            for s in all {
+                if s.hidden { continue }
+                for part in detail.inverse {
+                    if part.old_start < s.to && part.old_end >= s.from { names.push(s.name.clone()); break }
+                }
             }
         }
     }
-    let text = std.text.from_utf8_lossy(diff)
-    let result = FileResult { file: rel.clone(), created: .Some(old.is_none()), edits: 1, added: t.added, removed: t.removed, lines: at, sha256: digest(bytes), current_sha256: current }
-    Outcome { dry_run: dry, files: 1, hunks: t.hunks, added: t.added, removed: t.removed, results: [result], diff: text }
+    tx.out.files += 1
+    tx.out.hunks += t.hunks
+    tx.out.added += t.added
+    tx.out.removed += t.removed
+    tx.out.lines_added += t.added
+    tx.out.lines_removed += t.removed
+    tx.out.results.push(FileResult {
+        file: g.file.rel.clone(), root: g.file.root.clone(), mode: if g.fresh { 384u16 } else { g.file.stat.mode & 4095 },
+        edits: g.edits.len(), added: t.added, removed: t.removed, lines_added: t.added, lines_removed: t.removed,
+        lines: at, hunks: detail.hunks, inverse: detail.inverse, symbols: names,
+        sha256: after.clone(), current_sha256: if opt.dry { before.clone() } else { "" }, sha256_before: before, sha256_after: after,
+        created: if create { .Some(g.fresh) } else { .None }, deleted: remove,
+    })
+    if !opt.dry && (g.fresh || remove || t.hunks > 0) {
+        let Group { file, edits, fresh, parents, .. } = move g
+        tx.changes.push(Change { file, bytes, first_edit: edits[0], fresh, strict: create || remove, remove, parents })
+    }
 }
 
-fn apply_create(a: Access, e: Edit, dry: bool) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
-    check_edit(e)?
-    let d = destination(a, e.file)?
-    let bytes: [u8] = e.text
-    let id = create_folder(d, e, dry)?
-    if id.is_none() { return creation_result(d.rel, .None, bytes, true) }
-    let f = open_folder(d.dir, id, true)?
-    defer leave(move f)
-    if !dry { lock_create(mut f)? }
-    let old = original(a, d, f, e.overwrite)?
-    let out = creation_result(d.rel, old, bytes, dry)
-    if !dry && (old.is_none() || out.hunks > 0) { commit_create(f, d, old, bytes)? }
+fn finish(move tx: Transaction, move errors: Vec<Refusal>, checked: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    if errors.len() > 0 {
+        errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
+        fail Rejected { errors, checked }
+    }
+    let at: u64 = 0
+    if !tx.out.dry_run {
+        try { commit_all(mut tx.changes, mut at)? } catch { r => {
+            r.file = tx.changes[at].file.rel.clone()
+            r.edit = tx.changes[at].first_edit
+            fail Rejected { errors: [move r], checked }
+        } }
+    }
+    if !tx.out.dry_run && tx.diff.len() > 65_536 {
+        tx.out.diff = std.text.from_utf8_lossy(tx.diff.view_range(0, 65_536))
+        tx.out.diff.push("\n... diff clipped at 64 KiB. Hunk ranges and counts are complete.\n")
+    } else { tx.out.diff = std.text.from_utf8_lossy(tx.diff) }
+    let Transaction { out, .. } = move tx
     out
 }
 
 pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
-    if edits.len() == 1 && edits[0].op is .Create {
-        try { return apply_create(a, edits[0], dry_run)? } catch { r => {
-            r.file = edits[0].file.clone()
-            fail Rejected { errors: [r], checked: 1 }
-        } }
-    }
+    execute(a, edits, Options { dry: dry_run })?
+}
+
+fn execute(a: Access, edits: Vec<Edit>, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
     let errors: Vec<Refusal> = []
     let groups: Vec<Group> = []
     let by_name = Map.new<str, u64>()
@@ -76,68 +123,113 @@ pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.
     for i in 0..edits.len() {
         let e = edits[i]
         try {
-            if e.op is .Create { fail usage("create must run on its own") }
             check_edit(e)?
             let g = by_name.get(e.file) ?? edits.len()
             if g == edits.len() {
-                let file = load(a, e.file)?
-                g = by_path.get(file.path) ?? groups.len()
-                if g == groups.len() { by_path.insert(file.path.clone(), g); groups.push(Group { file, edits: [] }) }
+                let item = group_for(a, e)?
+                g = by_path.get(item.file.path) ?? groups.len()
+                if g == groups.len() { by_path.insert(item.file.path.clone(), g); groups.push(move item) }
                 by_name.insert(e.file.clone(), g)
+            }
+            if groups[g].edits.len() > 0 {
+                let first = groups[g].edits[0]
+                if e.op is .Create || edits[first].op is .Create {
+                    fail Refusal.new("overlap", "edits $first and $i depend on the same create (whole file). Supply the final content once")
+                }
             }
             if e.sha256 != "" {
                 if groups[g].sha256 == "" { groups[g].sha256 = digest(groups[g].file.bytes) }
                 if !groups[g].sha256.starts_with(std.text.ascii_lower_str(e.sha256)) {
-                    fail Refusal.new("sha256_mismatch", "the file is not the version you read. It is ${groups[g].sha256}")
+                    fail Refusal.new("sha256_mismatch", "the file is not the version you read. Expected ${e.sha256}, found ${groups[g].sha256}")
                 }
             }
             groups[g].edits.push(i)
         } catch { r => { r.edit = i; r.file = e.file.clone(); errors.push(move r) } }
     }
-    let out = Outcome { dry_run }
-    let diff = std.bytes.Bytes.new()
-    let changes: Vec<Change> = []
+    let tx = Transaction { out: Outcome { dry_run: opt.dry } }
     let definitions = Map.new<str, str>()
     for g in move groups {
+        if g.edits.is_empty() { continue }
         let src: [u8] = g.file.bytes
         let lines = Lines.of(src)
+        let prior_errors = errors.len()
         let spans: Vec<Span> = []
         let destinations = Set.new<str>()
+        let first = g.edits[0]
+        let create = edits[first].op is .Create
         for i in g.edits {
             let e = edits[i]
+            if create { break }
             try {
                 if e.op is .Rename && !destinations.insert(e.text.clone()) {
                     fail Refusal.new("rename_collision", "another rename in this file already targets ${e.text}")
                 }
                 for s in move plan_edit(src, g.file.path, lines, e, mut definitions)? { s.edit = i; spans.push(move s) }
-            } catch { r => { r.edit = i; r.file = g.file.rel.clone(); errors.push(move r) } }
+            } catch { r => {
+                if r.code == "not_found" && e.old != "" {
+                    for s in spans {
+                        if std.text.from_utf8_lossy(s.text).contains(e.old) {
+                            r.message.push(". Edit $i depends on edit ${s.edit} (${span_lines(s, lines)}). All edits use the original file")
+                            break
+                        }
+                    }
+                }
+                r.edit = i; r.file = g.file.rel.clone(); errors.push(move r)
+            } }
         }
         try { settle(mut spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r) } }
-        if errors.len() > 0 { continue }
-        let bytes = rebuild(src, spans)
-        let at: Vec<u64> = []
-        let t = describe_indexed(g.file.rel, src, lines, bytes, spans, dry_run, mut diff, mut at)
-        out.files += 1
-        out.hunks += t.hunks
-        out.added += t.added
-        out.removed += t.removed
-        let current = if !dry_run { "" } else if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
-        out.results.push(FileResult { file: g.file.rel.clone(), edits: g.edits.len(), added: t.added, removed: t.removed, lines: at, sha256: digest(bytes), current_sha256: current })
-        if !dry_run && t.hunks > 0 {
-            let Group { file, edits: indices, .. } = move g
-            changes.push(Change { file, bytes, first_edit: indices[0] })
-        }
+        if errors.len() > prior_errors { continue }
+        let bytes = if create { std.bytes.of_str(edits[first].text) } else { rebuild(src, spans) }
+        let path = g.file.rel.clone()
+        try { record(mut tx, move g, lines, move bytes, opt, create, false)? }
+        catch { r => { r.edit = first; r.file = path; errors.push(move r) } }
     }
-    if errors.len() > 0 {
-        errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
-        fail Rejected { errors, checked: edits.len() }
-    }
-    if dry_run { out.diff = std.text.from_utf8_lossy(diff); return out }
+    finish(move tx, move errors, edits.len())?
+}
+
+fn restore_bytes(r: FileResult, src: [u8]) -> Vec<u8> fails { Refusal } {
     let at: u64 = 0
-    try { commit(changes, mut at)? } catch { r => {
-        r.file = changes[at].file.rel.clone()
-        r.edit = changes[at].first_edit
-        fail Rejected { errors: [move r], checked: edits.len() }
-    } }
-    out
+    let out = std.bytes.Bytes.new()
+    for part in r.inverse {
+        if part.start < at || part.end < part.start || part.end > src.len() { fail usage("invalid inverse range") }
+        out.push_bytes(src[at..part.start])
+        out.push_bytes(std.enc.hex_decode_vec(part.hex) ?? fail usage("invalid inverse bytes"))
+        at = part.end
+    }
+    out.push_bytes(src[at..src.len()])
+    if has_byte(out, 0) || digest(out) != r.sha256_before { fail usage("invalid receipt: restored bytes disagree with sha256_before") }
+    out.into_vec()
+}
+
+/// The receipt cannot grant access. Resolve each path against the caller's
+/// current roots, then require an exact root, name and post-image digest.
+fn reverse_receipt(a: Access, text: str, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    let receipt = std.json.decode<Outcome>(text) ?? fail Rejected { errors: [usage("expected a bedit JSON receipt")], checked: 0 }
+    if !receipt.ok || receipt.dry_run || receipt.undo || receipt.files == 0 || receipt.files != receipt.results.len() {
+        fail Rejected { errors: [usage("undo needs a complete, applied edit receipt")], checked: 0 }
+    }
+    let tx = Transaction { out: Outcome { dry_run: opt.dry, undo: true } }
+    let errors: Vec<Refusal> = []
+    let seen = Set.new<str>()
+    for i in 0..receipt.files {
+        let r = receipt.results[i]
+        try {
+            let path = child_path(r.root, r.file)
+            let d = destination(a, path)?
+            if d.rel != r.file || d.root.real != r.root || !seen.insert(path.clone()) { fail usage("receipt root or path mismatch, or duplicate target") }
+            let file = load(a, path)?
+            if file.path != path { fail Refusal.new("outside", "undo refuses links") }
+            let actual = digest(file.bytes)
+            if actual != r.sha256_after || actual != r.sha256 || (file.stat.mode & 4095) != r.mode {
+                fail Refusal.new("sha256_mismatch", "file drift since edit: expected ${r.sha256_after} and mode ${r.mode}, found $actual and mode ${file.stat.mode & 4095}")
+            }
+            let remove = r.created ?? false
+            if r.deleted || remove != (r.sha256_before == "") || (remove && !r.inverse.is_empty()) { fail usage("inconsistent receipt") }
+            let bytes = if remove { [] } else { restore_bytes(r, file.bytes)? }
+            let lines = Lines.of(file.bytes)
+            let group = Group { file, edits: [i], sha256: actual }
+            record(mut tx, move group, lines, move bytes, opt, false, remove)?
+        } catch { e => { e.file = r.file.clone(); e.edit = i; errors.push(move e) } }
+    }
+    finish(move tx, move errors, receipt.files)?
 }

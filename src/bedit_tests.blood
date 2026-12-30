@@ -1,5 +1,15 @@
 namespace bedit
 
+priv fn apply_create(a: Access, e: Edit, dry: bool) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    try { apply(a, [e.clone()], dry)? } catch { r => fail r.errors[0].clone() }
+}
+
+/// Counts the change and, with `text`, appends it as a unified diff.
+priv fn describe(path: str, a: [u8], b: [u8], text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>) -> Tally {
+    let detail = Detail {}
+    describe_indexed(path, a, Lines.of(a), b, text, mut out, mut at, mut detail)
+}
+
 fn code_of(e: Edit) -> str { try { check_edit(e)?; "ok" } catch { r => r.code.clone() } }
 
 fn planned(src: str, path: str, e: Edit) -> str {
@@ -246,7 +256,7 @@ test "the diff says what the edit does" (seed: u64) {
         let new = std.text.from_utf8_lossy(rebuild(src, spans))
         let out = std.bytes.Bytes.new()
         let at: Vec<u64> = []
-        let t = describe("f", src, new, spans, true, mut out, mut at)
+        let t = describe("f", src, new, true, mut out, mut at)
         assert patched(src, out.to_str()?) == new
         assert t.hunks == at.len()
         assert t.added + t.removed > 0 || src == new
@@ -353,13 +363,13 @@ test "create recognizes only the system temporary aliases and write refusals" {
     assert write_error("write", .Invalid).exit() == 5
 }
 
-test "create has its own flags and keeps batch unchanged" {
+test "create has its own flags and requires content in batch" {
     assert parsed(["create", "f", "--content=--json", "--repo", ".", "--mkdir"]) == "ok"
     assert parsed(["create", "f", "--root", ".", "--repo", "."]).contains("twice")
     assert parsed(["create", "f", "--content", "--overwrite"]).contains("needs a value")
     assert parsed(["create", "f", "--overwrite", "--overwrite"]).contains("twice")
     assert parsed(["replace", "f", "--overwrite"]).contains("unknown flag")
-    assert batch_code(r#"[{"file":"a","op":"create","new":"b"}]"#).contains("needs \"op\"")
+    assert batch_code(r#"[{"file":"a","op":"create","new":"b"}]"#).contains("unknown field")
     assert telemetry_command(["create"]) == "create" && tool_label("bedit_create") == "mcp-create"
 }
 
@@ -580,13 +590,13 @@ test "MCP releases large frames and describes each edit field" {
     reset_frame(mut frame)
     assert frame.cap() == small && frame.is_empty()
     let tools = std.json.Value.parse(TOOLS)?.get("tools")?
-    assert tools.len() == 4
+    assert tools.len() == 6
     for i in 0..tools.len() {
         let props = tools.at(i)?.get("inputSchema")?.get("properties")?
         assert (props.get("root")?.get("description")?.as_str() ?? "").contains("worktree")
         assert (props.get("dry_run")?.get("description")?.as_str() ?? "").contains("SHA-256")
     }
-    assert TOOLS.contains("defaults to start") && TOOLS.contains("Use bedit_create separately")
+    assert TOOLS.contains("defaults to start") && TOOLS.contains("expected_matches")
 }
 
 test "dry run exposes the checked and proposed digests" {
@@ -647,4 +657,104 @@ test "telemetry labels are constants" {
     assert telemetry_command([]) == ""
     assert tool_label("bedit_batch") == "mcp-batch" && tool_label("private") == ""
     assert serves(["mcp", "--root", "a"]) && !serves(["mcp", "--help"]) && !serves(["mcp", "--bogus"]) && !serves(["replace"])
+}
+
+test "large exact diffs agree with a linear-row LCS oracle" {
+    let seed: u64 = 707
+    for (n, m) in [(701u64, 702u64), (1100u64, 257u64), (279u64, 1300u64), (501u64, 501u64)] {
+        let a = [roll(mut seed, 7) for _ in 0..n]
+        let b = [roll(mut seed, 7) for _ in 0..m]
+        let left = std.text.join(["$x\n" for x in a], "")
+        let right = std.text.join(["$x\n" for x in b], "")
+        let row = Vec.filled<u64>(m + 1, 0)
+        for x in a {
+            let previous: u64 = 0
+            for j in 0..m {
+                let old = row[j + 1]
+                row[j + 1] = if x == b[j] { previous + 1 } else { std.num.max(row[j], old) }
+                previous = old
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        let at: Vec<u64> = []
+        let t = describe("a", left, right, true, mut out, mut at)
+        assert t.removed == n - row[m] && t.added == m - row[m]
+        assert patched(left, out.to_str()?) == right
+    }
+}
+
+test "syntax checks use masked source and reject malformed final images" {
+    for (name, src) in [("a.json", "{\"n\":}"), ("a.toml", "key = [1,2"), ("a.go", "func a() { f(] }"), ("a.ts", "const s = 'x"), ("a.blood", "fn f() {")] {
+        assert (try { check_syntax(name, src)?; false } catch { r => r.code == "syntax" })
+    }
+    check_syntax("a.toml", "name = ']' # [\n")?
+    check_syntax("a.blood", "fn f() { let x = \"[\" }")?
+}
+
+test "undo rejects previews, bad inverse data, mode drift and foreign roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-reverse")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let path = tmp.join("a")?
+        std.sys.Fs.write_atomic(path, "old\r\nnext")?
+        let edits: Vec<Edit> = [Edit { file: "a", op: .Lines, start: 1, end: 2, text: "new" }]
+        let done = apply(a, edits, false)?
+        let bad = done.clone()
+        bad.results[0].inverse[0].hex = "01"
+        let mode = done.clone()
+        mode.results[0].mode = 0
+        let root = done.clone()
+        root.results[0].root = "/"
+        for receipt in [bad, mode, root, Outcome { dry_run: true, ..done.clone() }] {
+            assert (try { let _ = reverse_receipt(a, std.json.encode(receipt), Options {})?; false } catch { Rejected { .. } => true })
+            assert std.sys.Fs.read_text(path)? == "new"
+        }
+        let _ = reverse_receipt(a, std.json.encode(done), Options {})?
+        assert std.sys.Fs.read_text(path)? == "old\r\nnext"
+    }
+}
+
+test "mixed create rollback removes new parents and preserves unrelated files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-mixed")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a")?
+        std.sys.Fs.write_atomic(path, "old")?
+        let edits: Vec<Edit> = [Edit { file: "sub/deep/new", op: .Create, text: "added", mkdir: true },
+            Edit { file: "a", op: .Replace, old: "old", text: "new" }]
+        let calls = std.sync.Atomic.new(0u64)
+        assert attempt(tmp.path(), edits, .Fail, 0, calls) == 5
+        assert calls.load(.Relaxed) == 1
+        assert std.sys.Fs.read_text(path)? == "old" && std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "attached docs never absorb C directives or detached prose" {
+    let e = Edit { file: "a.c", op: .ReplaceSymbol, symbol: "f", include_doc_comment: true, text: "int f() {}" }
+    let head = "#include <stdint.h>\n"
+    assert planned("${head}/** title\n * detail\n */\nint f() { return 0; }\n", e.file, e) == "${head}int f() {}\n"
+    assert planned("${head}int f() { return 0; }\n", e.file, e) == "${head}int f() {}\n"
+    assert planned("// detached\n\nint f() { return 0; }", e.file, e) == "// detached\n\nint f() {}"
+    let before = Edit { op: .BeforeSymbol, text: "fn first() {}", include_doc_comment: false, ..e }
+    assert planned("/// doc\n@inline\nfn f() {}\n", "a.blood", before) == "fn first() {}\n/// doc\n@inline\nfn f() {}\n"
+}
+
+test "batch explains overlaps and dependencies and refuses malformed guards" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-conflict")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let path = tmp.join("a")?
+        std.sys.Fs.write_atomic(path, "one\ntwo\n")?
+        let first = Edit { file: "a", op: .Lines, start: 1, end: 2, text: "result" }
+        let second = Edit { file: "./a", op: .Replace, old: "two", text: "second" }
+        let conflict = try { let _ = apply(a, [first.clone(), second.clone()], false)?; "" } catch { r => report_errors(r, false) }
+        assert conflict.contains("edits 0 and 1") && conflict.contains("lines 1-2 and lines 2-2")
+        let dependent = try { let _ = apply(a, [first, Edit { old: "result", ..second }], false)?; "" } catch { r => report_errors(r, false) }
+        assert dependent.contains("Edit 1 depends on edit 0 (lines 1-2)")
+        assert std.sys.Fs.read_text(path)? == "one\ntwo\n"
+        assert batch_code(r#"[{"file":"a","op":"delete","start":1,"expected_sha256":"abcd"}]"#).contains("64 hex")
+        assert code_of(Edit { file: "a", op: .Replace, old: "one", text: "two", line: 1, expected_matches: .Some(2) }) == "usage"
+    }
 }

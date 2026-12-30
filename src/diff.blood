@@ -1,20 +1,68 @@
 namespace bedit
 
-// The change between two versions of a file, by lines. The edits already tell where the change is, so only
-// the lines they touch are compared.
+// Compare the entire changed region after trimming equal ends. Anchoring a
+// separate diff at each edit can overcount lines that move between edits.
 
 /// Lines `old_from..old_to` became lines `new_from..new_to`. Counted from 0, the end is exclusive.
 @derive(Copy)
 pub struct Block { old_from: u64, old_to: u64, new_from: u64, new_to: u64 }
 
 const CONTEXT: u64 = 3
-/// Above this many pairs of lines a region is shown as removed and added in full.
+/// Limit the dense LCS table. Larger regions use linear-space Myers bisection.
 const MAX_PAIRS: u64 = 250_000
 
 fn line_of(src: [u8], l: Lines, i: u64) -> [u8] from { src } { src[l.begin(i + 1)..l.end(i + 1)] }
 
 fn same_line(a: [u8], al: Lines, i: u64, b: [u8], bl: Lines, j: u64) -> bool {
     std.bytes.cmp(line_of(a, al, i), line_of(b, bl, j)) is .Equal
+}
+
+/// Furthest reachable old line on each diagonal k = old - new, walking
+/// alternately from the two ends. Their first crossing lies on a shortest path.
+fn midpoint(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block) -> (u64, u64) {
+    let n = (r.old_to - r.old_from).to_i64()
+    let m = (r.new_to - r.new_from).to_i64()
+    let limit = (n + m + 1) / 2
+    let offset = limit + 1
+    let delta = n - m
+    let front = Vec.filled<i64>((2 * offset + 1).to_u64(), -1)
+    let back = front.clone()
+    front[(offset + 1).to_u64()] = 0
+    back[(offset + 1).to_u64()] = 0
+    let d: i64 = 0
+    loop {
+        for reverse in [false, true] {
+            let k = -d
+            while k <= d {
+                let t = (offset + k).to_u64()
+                let lo = if reverse { back[t - 1] } else { front[t - 1] }
+                let hi = if reverse { back[t + 1] } else { front[t + 1] }
+                let i = if k == -d || (k != d && lo < hi) { hi } else { lo + 1 }
+                let j = i - k
+                while i < n && j < m {
+                    let x = if reverse { r.old_to - 1 - i.to_u64() } else { r.old_from + i.to_u64() }
+                    let y = if reverse { r.new_to - 1 - j.to_u64() } else { r.new_from + j.to_u64() }
+                    if !same_line(a, al, x, b, bl, y) { break }
+                    i += 1
+                    j += 1
+                }
+                if reverse { back[t] = i } else { front[t] = i }
+                let other = delta - k
+                let depth = if reverse { d } else { d - 1 }
+                if other >= -depth && other <= depth && (other + depth) % 2 == 0 {
+                    let z = (offset + other).to_u64()
+                    let reach = if reverse { front[z] } else { back[z] }
+                    if reach + i >= n {
+                        let x = if reverse { reach } else { i }
+                        let y = x - if reverse { other } else { k }
+                        return (r.old_from + x.to_u64(), r.new_from + y.to_u64())
+                    }
+                }
+                k += 2
+            }
+        }
+        d += 1
+    }
 }
 
 fn compare_region(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block, mut out: Vec<Block>) {
@@ -24,7 +72,17 @@ fn compare_region(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block, mut out: Vec
     if x.old_from == x.old_to && x.new_from == x.new_to { return }
     let n = x.old_to - x.old_from
     let m = x.new_to - x.new_from
-    if n == 0 || m == 0 || n * m > MAX_PAIRS { out.push(x); return }
+    if n == 0 || m == 0 { out.push(x); return }
+    if n * m > MAX_PAIRS {
+        let hashes = Set.new<u64>()
+        for i in x.old_from..x.old_to { let _ = hashes.insert(std.hash.xxh64(line_of(a, al, i), 0)) }
+        let shared = for j in x.new_from..x.new_to { if hashes.contains(std.hash.xxh64(line_of(b, bl, j), 0)) { break true } } else { false }
+        if !shared { out.push(x); return }
+        let (i, j) = midpoint(a, al, b, bl, x)
+        compare_region(a, al, b, bl, Block { old_to: i, new_to: j, ..x }, mut out)
+        compare_region(a, al, b, bl, Block { old_from: i, new_from: j, ..x }, mut out)
+        return
+    }
     // Hash only the trimmed region. A hit still requires byte equality.
     let left = [std.hash.xxh64(line_of(a, al, i), 0) for i in x.old_from..x.old_to]
     let right = [std.hash.xxh64(line_of(b, bl, j), 0) for j in x.new_from..x.new_to]
@@ -52,49 +110,6 @@ fn compare_region(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block, mut out: Vec
     }
 }
 
-/// `spans` are sorted and do not overlap.
-fn blocks(a: [u8], al: Lines, b: [u8], bl: Lines, spans: Vec<Span>) -> Vec<Block> {
-    let out: Vec<Block> = []
-    let k: u64 = 0
-    // Without a last line end, an insertion at the end of the file belongs to its last line.
-    let open_end = a.len() > 0 && a[a.len() - 1] != '\n'
-    // How far offsets in `b` run ahead of offsets in `a`; the sum may be negative.
-    let shift: i64 = 0
-    while k < spans.len() {
-        let from = spans[k].from
-        let to = from
-        let start = if from == a.len() && a.len() > 0 && a[a.len() - 1] == '\n' { al.count() } else if a.len() == 0 { 0 } else { al.at(from) - 1 }
-        let begin = if start == al.count() { a.len() } else { al.begin(start + 1) }
-        let new_begin = (begin.to_i64() + shift).to_u64()
-        // Take in every span that reaches these lines, until both versions stand at a line end.
-        let stop = begin
-        loop {
-            while k < spans.len() && (spans[k].from < stop || spans[k].from == from || spans[k].from == to || (open_end && stop == a.len())) {
-                to = std.num.max(to, spans[k].to)
-                shift += spans[k].text.len().to_i64() - (spans[k].to - spans[k].from).to_i64()
-                k += 1
-            }
-            let edge = std.num.max(stop, to)
-            let end = if edge == 0 || a[edge - 1] == '\n' { edge } else { std.num.min(line_end(a, edge) + 1, a.len()) }
-            if end > stop { stop = end; continue }
-            // Every span up to here is in, so both offsets are right. A line that lost its end joins the next.
-            let new_end = (stop.to_i64() + shift).to_u64()
-            if stop == a.len() || new_end == new_begin || b[new_end - 1] == '\n' { break }
-            stop = std.num.min(line_end(a, stop) + 1, a.len())
-        }
-        let new_stop = (stop.to_i64() + shift).to_u64()
-        let r = Block {
-            old_from: start, old_to: if stop == begin { start } else { al.at(stop - 1) },
-            new_from: lines_before(bl, new_begin), new_to: lines_before(bl, new_stop),
-        }
-        compare_region(a, al, b, bl, r, mut out)
-    }
-    out
-}
-
-/// How many lines start before `at`.
-fn lines_before(l: Lines, at: u64) -> u64 { if at == 0 { 0 } else { l.at(at - 1) } }
-
 @derive(Copy)
 pub struct Tally { hunks: u64 = 0, added: u64 = 0, removed: u64 = 0 }
 
@@ -104,20 +119,38 @@ fn put_line(mut out: std.bytes.Bytes, sign: u8, line: [u8]) {
     if line.len() == 0 || line[line.len() - 1] != '\n' { out.push_str("\n\\ No newline at end of file\n") }
 }
 
-/// Counts the change and, with `text`, appends it as a unified diff.
-/// Without edit spans, compare the whole input, as for create --overwrite.
-pub fn describe(path: str, a: [u8], b: [u8], spans: Vec<Span>, text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>) -> Tally {
-    describe_indexed(path, a, Lines.of(a), b, spans, text, mut out, mut at)
+@derive(std.Json)
+struct Hunk { hunk_id: u64, old_range: str, new_range: str }
+
+/// Positions in the post-image, plus only the bytes removed by this change.
+/// Hex preserves non-UTF-8 data and CRLF even in a JSON receipt.
+@derive(std.Json)
+struct Inverse { start: u64, end: u64, old_start: u64, old_end: u64, hex: str }
+
+struct Detail {
+    hunks: Vec<Hunk> = [], inverse: Vec<Inverse> = [],
+    visible: bool = false, number: bool = false, created: bool = false, removed: bool = false,
 }
 
-fn describe_indexed(path: str, a: [u8], al: Lines, b: [u8], spans: Vec<Span>, text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>) -> Tally {
-    let bl = Lines.of(b)
-    let all = blocks(a, al, b, bl, spans)
-    if spans.is_empty() {
-        compare_region(a, al, b, bl, Block { old_from: 0, old_to: al.count(), new_from: 0, new_to: bl.count() }, mut all)
+fn changed_line(mut out: std.bytes.Bytes, sign: u8, line: [u8], visible: bool) {
+    if !visible { put_line(mut out, sign, line); return }
+    let display = std.bytes.Bytes.new()
+    for b in line {
+        match b { ' ' => display.push_str("·"), '\t' => display.push_str("→"), '\r' => display.push_str("␍"), _ => display.push_byte(b) }
     }
+    put_line(mut out, sign, display)
+}
+
+fn describe_indexed(path: str, a: [u8], al: Lines, b: [u8], text: bool, mut out: std.bytes.Bytes, mut at: Vec<u64>, mut detail: Detail) -> Tally {
+    let bl = Lines.of(b)
+    let all: Vec<Block> = []
+    compare_region(a, al, b, bl, Block { old_from: 0, old_to: al.count(), new_from: 0, new_to: bl.count() }, mut all)
     let t = Tally {}
-    if text && all.len() > 0 { out.push_str("--- a/$path\n+++ b/$path\n") }
+    if text && (all.len() > 0 || detail.created || detail.removed) {
+        let left = if detail.created { "/dev/null" } else { "a/$path" }
+        let right = if detail.removed { "/dev/null" } else { "b/$path" }
+        out.push_str("--- $left\n+++ $right\n")
+    }
     let k: u64 = 0
     while k < all.len() {
         let end = k + 1
@@ -130,19 +163,25 @@ fn describe_indexed(path: str, a: [u8], al: Lines, b: [u8], spans: Vec<Span>, te
         let old_n = last.old_to + trail - (first.old_from - lead)
         let new_n = last.new_to + trail - (first.new_from - lead)
         at.push(first.new_from + 1)
+        let old_at = first.old_from - lead + if old_n > 0 { 1u64 } else { 0u64 }
+        let new_at = first.new_from - lead + if new_n > 0 { 1u64 } else { 0u64 }
+        detail.hunks.push(Hunk { hunk_id: t.hunks, old_range: "$old_at,$old_n", new_range: "$new_at,$new_n" })
         if text {
-            let old_at = first.old_from - lead + if old_n > 0 { 1u64 } else { 0u64 }
-            let new_at = first.new_from - lead + if new_n > 0 { 1u64 } else { 0u64 }
-            out.push_str("@@ -$old_at,$old_n +$new_at,$new_n @@\n")
+            let label = if detail.number { " hunk_id=${t.hunks}" } else { "" }
+            out.push_str("@@ -$old_at,$old_n +$new_at,$new_n @@$label\n")
             for i in first.old_from - lead..first.old_from { put_line(mut out, ' ', line_of(a, al, i)) }
         }
         for n in k..end {
             let x = all[n]
             t.removed += x.old_to - x.old_from
             t.added += x.new_to - x.new_from
+            if detail.number && !detail.created {
+                detail.inverse.push(Inverse { start: bl.begin(x.new_from + 1), end: bl.begin(x.new_to + 1),
+                    old_start: al.begin(x.old_from + 1), old_end: al.begin(x.old_to + 1), hex: std.enc.hex_str(a[al.begin(x.old_from + 1)..al.begin(x.old_to + 1)]) })
+            }
             if !text { continue }
-            for i in x.old_from..x.old_to { put_line(mut out, '-', line_of(a, al, i)) }
-            for i in x.new_from..x.new_to { put_line(mut out, '+', line_of(b, bl, i)) }
+            for i in x.old_from..x.old_to { changed_line(mut out, '-', line_of(a, al, i), detail.visible) }
+            for i in x.new_from..x.new_to { changed_line(mut out, '+', line_of(b, bl, i), detail.visible) }
             let stop = if n + 1 < end { all[n + 1].old_from } else { last.old_to + trail }
             for i in x.old_to..stop { put_line(mut out, ' ', line_of(a, al, i)) }
         }

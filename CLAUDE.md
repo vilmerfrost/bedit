@@ -1,11 +1,11 @@
-# CLAUDE.md: `bedit` v1.1.0
+# CLAUDE.md: `bedit` v1.2.0
 
 1. **Rule #1:** use Blood `0.0.28`. Run `blood guide`, `blood guide std`, `blood guide packages` and `blood show <symbol>` before you write Blood code.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines
    or less, writes in `commit.blood` only.
 3. **Doubt is a refusal.** A near match is a hint, never an edit.
-4. Gate: `blood check && blood lint && blood test` (`60/60`), a release build, `./bedit torture-check --all` (`46/46`), then
-   `bsynth scan --repo . --json`. No findings. On macOS and on Linux.
+4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`66/66`), a release build, `./bedit torture-check --all` (`51/51`), then
+   `bsynth scan --repo . --json` and `blint check --repo . --pack blood`. No findings. On macOS and on Linux.
 5. [README.md](README.md) and the help text change with the behavior, in the same commit.
 6. `create` and `bedit_create` reject links and fence every parent. Use exclusive staging and no-clobber publication by default.
 7. All MCP tools accept per-call `root`. With startup `--root`, allow only configured trees and verified linked worktrees,
@@ -13,5 +13,14 @@
 8. Keep CLI, batch and MCP validation aligned. Reject NUL in new text and invalid explicit filters. Use the current SHA-256
    from a dry run to check an existing file on apply. Preserve the result hash separately.
 
-9. Use `replace-symbol`, `delete-symbol`, `after-symbol` and `rename` directly or in `bedit_batch`. Preview lexical renames and review all target files for scope conflicts.
+9. `bedit_batch` and CLI `batch` mix creates with edits. A create owns one path. Use `rename` directly or in a batch. Preview lexical renames and review all target files for scope conflicts.
 10. Reuse locked folders until cleanup. Always verify displaced bytes after exchange. Line hashes only filter unequal lines.
+
+
+## Edit contract
+
+- Use `bedit symbol --op` or the named commands. MCP requires `op` in `bedit_symbol`. Both accept Python shebangs and `Class.method`, Blood test names and `NAME:signature`, and Jest/Vitest titles.
+- `before-symbol` precedes attached docs. `append-to-symbol` inserts indented body lines. `after-symbol` adds a sibling. `replace-symbol` keeps leading documentation unless `--include-doc-comment` or `include_doc_comment: true` selects it.
+- Create writes exact bytes. Line slices preserve missing EOF newlines unless supplied. Appending there first adds a separator. MCP uses inline text. CLI also takes files or stdin where help lists them.
+- Use `expected_sha256` for full pre-image hashes and `expected_matches` for exact positive replacement counts. Pass `check_syntax`, `show_whitespace` and `outline` per call. CLI uses hyphens.
+- Save applied `--json` receipts privately for `bedit undo FILE`. MCP takes the `structuredContent` object as `receipt` in `bedit_undo`. Verify roots, modes, both hashes and every inverse before writing. Undo removes created files and leaves parent directories.
