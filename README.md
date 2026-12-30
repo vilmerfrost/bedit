@@ -1,7 +1,7 @@
-# bedit 1.0.2
+# bedit 1.1.0
 
-Create files and edit exact text, line ranges or many files at once. One binary, as a command line
-tool and as an MCP server. Pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
+Create files, edit text, lines or declarations, and rename identifiers across files. One binary, as a command line
+tool and as an MCP server. Pure Blood `0.0.28`; no Python. macOS (arm64) and Linux (x86_64).
 
 ```sh
 bedit create docs/notes.md --mkdir --content '# Notes'
@@ -18,7 +18,7 @@ bedit batch edits.json --dry-run
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) `0.0.26` and `clang` (on Linux also `lld`).
+Needs [Blood](https://github.com/anomalyco/blood) `0.0.28` and `clang` (on Linux also `lld`).
 
 ```sh
 git clone https://github.com/vilmerfrost/bedit && cd bedit
@@ -95,6 +95,47 @@ whole body. A comparison such as `a < b` in the body keeps the next member outsi
 A missing symbol shows similar names or a sample of up to 12 visible declarations and the number omitted.
 A Rust file can start with `const`.
 
+## Whole declarations
+
+```sh
+bedit replace-symbol app.go --symbol run --new 'func run() { start() }'
+bedit after-symbol app.go --symbol run --new 'func stop() {}'
+bedit delete-symbol app.go --symbol stop
+```
+
+All three commands use the languages and symbol lookup rules above. Use `--line N` to choose among
+matches. Supply a complete declaration with its indentation. For replacement or insertion, choose
+one of `--new TEXT`, `--new-file PATH` and `--stdin`. An empty body is refused. Deleting a declaration
+on its own lines removes those lines. On shared lines the edit stays at the declaration boundary.
+A separate decorator or attribute above the declaration stays in place. Check the preview for
+decorators, punctuation between members and any required indentation.
+
+## Rename
+
+```sh
+bedit rename retry retryOnce src/api.ts src/app.ts --dry-run --json
+bedit rename retry retryOnce src/api.ts src/app.ts
+```
+
+Name every target explicitly. Each must be a supported source file with at least one match.
+Use ASCII identifiers that start with a letter or underscore and contain only letters, digits
+and underscores. The language tokenizer skips masked comments and strings and leaves longer names
+such as `retryCount` intact. A match can be a reference alone. Multiple recognized definitions
+of the old name across targets give `symbol_ambiguous`. An existing destination token gives
+`rename_collision`. Either failure stops the entire batch.
+
+This is a lexical edit. It can change unrelated names in different scopes and leave references in
+masked regions such as string interpolation unchanged. It does not resolve imports, check keywords
+or type-check the result. Review the diff. To guard multiple files, pass each current digest back
+as `sha256` in a batch. For example, the same edits over MCP use the existing tool.
+
+```json
+{"name":"bedit_batch","arguments":{"dry_run":true,"edits":[
+  {"file":"src/api.ts","op":"rename","old":"retry","new":"retryOnce"},
+  {"file":"src/app.ts","op":"rename","old":"retry","new":"retryOnce"}
+]}}
+```
+
 ## lines
 
 `bedit lines FILE`, with one of `--start N [--end M]`, `--insert-after N` or `--insert-before N`, and one of `--new TEXT`,
@@ -119,6 +160,9 @@ at the end of a file that has none. Combining `--delete` with any new text optio
 | `op` | Fields besides `file` and `sha256` |
 |---|---|
 | `replace` | `old`, `new`, and `all`, `line` or `symbol` |
+| `replace-symbol`, `after-symbol` | `symbol`, `new` and optional `line` |
+| `delete-symbol` | `symbol` and optional `line` |
+| `rename` | `old` and `new` identifiers, one edit per target file |
 | `lines` | `start`, `end`, `new` |
 | `insert` | `new`, and `start` (before that line) or `end` (after that line, 0 for the top) |
 | `delete` | `start` and `end`, or `old` with `all`, `line` or `symbol` |
@@ -139,7 +183,7 @@ Only `mcp` accepts multiple `--root` options.
 | Option | Meaning |
 |---|---|
 | `--dry-run` | Shows a unified diff, current and proposed SHA-256 prefixes, and totals. Writes nothing. |
-| `--check-sha256 HASH` | For replace and lines, require a version by 12 to 64 hex digits. Use `sha256` for existing-file edits in a batch or MCP. |
+| `--check-sha256 HASH` | For single-file edits of existing files, require a version by 12 to 64 hex digits. Use `sha256` for existing-file edits in a batch or MCP. |
 | `--root DIR` | The folder to stay in. Relative paths then start there. Default: the Git repository around the working folder. |
 | `--json` | Answers and errors as one JSON object on standard output. |
 | `--help` | Flags and examples of the command. |
@@ -152,7 +196,7 @@ describes the result. A new file has only a result digest.
 |---|---|
 | 0 | Done |
 | 1 | A torture check failed |
-| 2 | Bad flag, missing parent, file already exists, invalid text or size, failed match, missing file or line, read-only file or folder |
+| 2 | Bad flag, missing parent, file already exists, invalid text or size, failed match, ambiguous definition, rename collision, missing file or line, read-only file or folder |
 | 3 | A secret, `.git`, outside the allowed roots, a forbidden link or a non-regular file |
 | 4 | The file is not the version you read |
 | 5 | The disk failed. The message names any file that could not be put back and where its original is. |
@@ -176,10 +220,13 @@ Existing-file edits use the following steps.
 
 1. Read every file through [bsafe](https://github.com/vilmerfrost/bsafe), which proves that the open file is the one that was
    checked. Resolve all edits in memory.
-2. Write each new version to a new file (`.bedit-*.tmp`, `O_EXCL`) in the folder of its target, with the mode of the original.
-3. Lock the folders with `flock`, so that one `bedit` at a time commits there. Stop if a target is no longer, byte for byte, the file that was read.
-4. Exchange the two names in one step (`renameatx_np` or `renameat2`). The original now has the temporary name. If it is not
-   the file that was read, another program wrote in between: exchange back and stop.
+2. Open each folder once in file identity order. Keep the same handles through staging, exchange,
+   rollback and cleanup. Use exclusive `flock` where supported.
+3. Stage each new version in its target folder with `O_EXCL` and the original mode. Recheck folder identity
+   before exchange. Under an exclusive lock, matching device, inode, size, mtime and ctime allow the
+   pre-exchange read to be skipped. Without a lock, compare the original bytes before exchange too.
+4. Exchange the names with `renameatx_np` or `renameat2`. Always verify the displaced file byte for byte,
+   even when its metadata matched. A mismatch triggers rollback.
 5. When all are exchanged, delete the originals. When one fails, exchange the others back in reverse order.
 
 A file system without this exchange gets a hard link and a rename. That is as safe against a failed write, but leaves a
@@ -205,7 +252,8 @@ This keeps an agent from an accident. It is no sandbox: whoever runs `bedit` can
 
 ## Speed
 
-Planning, symbol lookup and diff generation share one index of the original lines. The closest-match search
+Batch paths share a compiled bsafe fence. The line diff compares 64-bit hashes in its inner loop,
+then checks the actual bytes on every hash match. Planning, symbol lookup and diff generation share one index of the original lines. The closest-match search
 reuses letter-pair counts and up to 200 lines, and stops scoring a candidate when it cannot win.
 
 For `replace --all`, single-line replacements skip line-ending lookups. Multiline replacements reuse the line
@@ -238,8 +286,8 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && blood test` (54 tests), then `./bedit torture-check --all` (42 checks).
+`blood check && blood lint && blood test` (60 tests), then `./bedit torture-check --all` (46 checks).
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
-checks include a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
+checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
 
 MIT. See [LICENSE](LICENSE).

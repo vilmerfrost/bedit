@@ -74,18 +74,41 @@ fn replace_edit(f: Fields, text: str) -> Edit fails { Refusal } {
     }
 }
 
+fn symbol_op(name: str) -> Option<Op> {
+    match name {
+        "replace-symbol" => .Some(.ReplaceSymbol),
+        "delete-symbol" => .Some(.DeleteSymbol),
+        "after-symbol" => .Some(.AfterSymbol),
+        _ => .None,
+    }
+}
+
 fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
     let what = "edit $i"
     let op = if v.get_view("op") is .Some(x) { x.as_str() ?? "" } else { "" }
     let by_text = op == "delete" && v.get_view("old").is_some()
     let allowed = match op {
+        "replace-symbol" | "after-symbol" => "file op symbol line new sha256",
+        "delete-symbol" => "file op symbol line sha256",
+        "rename" => "file op old new sha256",
         "replace" => "file op old new all line symbol sha256",
         "lines" => "file op start end new sha256",
         "insert" => "file op start end new sha256",
         "delete" => if by_text { "file op old all line symbol sha256" } else { "file op start end sha256" },
-        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\" or \"delete\""),
+        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\", \"delete\", \"replace-symbol\", \"delete-symbol\", \"after-symbol\" or \"rename\""),
     }
     let f = Fields.of(v, "$what ($op)", allowed)?
+    if symbol_op(op) is .Some(kind) {
+        let line = f.number("line")?
+        if line == Option.Some(0) { fail usage("line counts from 1") }
+        let symbol = f.need("symbol")?
+        if symbol == "" { fail usage("symbol must not be empty") }
+        return Edit { file: f.need("file")?, op: kind, symbol, line: line ?? 0,
+            text: if kind is .DeleteSymbol { "" } else { f.need("new")? }, sha256: f.optional_text("sha256")? }
+    }
+    if op == "rename" {
+        return Edit { file: f.need("file")?, op: .Rename, old: f.need("old")?, text: f.need("new")?, sha256: f.optional_text("sha256")? }
+    }
     if op == "replace" { return replace_edit(f, f.need("new")?)? }
     if by_text { return replace_edit(f, "")? }
     let start = f.number("start")?

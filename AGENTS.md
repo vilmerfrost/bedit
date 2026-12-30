@@ -1,8 +1,8 @@
-# AGENTS.md: `bedit` v1.0.2
+# AGENTS.md: `bedit` v1.1.0
 
 ## Rule #1: run `blood guide` first
 
-Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide packages` and `blood guide list`, and
+Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide packages` and `blood guide list`, and
 `blood show <symbol>` for every signature you use. Never guess Rust, Zig or Go syntax.
 
 ## Use it
@@ -10,6 +10,9 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - `bedit create FILE --content TEXT` or `--stdin`. Add `--mkdir` for missing parents and `--overwrite` only to replace a file.
 - All four MCP tools take an optional per-call `root`. A server with `--root` allows its trees and their registered linked worktrees, including subfolders and checkouts of a bare repository.
 - `bedit replace FILE --symbol NAME --old TEXT --new TEXT` for a change in one function. Give little context.
+- `replace-symbol`, `delete-symbol` and `after-symbol` take `FILE --symbol NAME` and optional `--line N`. Supply full indented code except on delete.
+- `bedit rename OLD NEW FILE ... --dry-run` previews lexical changes. Refuse collisions and multiple recognized definitions. Review scope and masked regions.
+- All four new operations use the same names in `bedit_batch`. Give each rename target its own edit.
 - `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large. Pass the current SHA-256 prefix back as `sha256` on apply.
 - Exit 2 with `closest:` shows the real lines. Copy them. Exit 4 means: read the file again. Exit 3 is final.
 
@@ -45,23 +48,23 @@ Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide 
 - Keep the first batch index for each changed file through commit, including normalized paths.
 - **Create stays standalone.** Fence every prefix, refuse links, pin each parent and lock the final folder. Publish an exclusive temporary file with a no-clobber link. Only an explicit overwrite may exchange an existing file.
 - **Per-call roots expire after one call.** Check both Git pointers and the common directory before accepting a linked worktree. Keep file paths below the selected root without links.
-- **Exchange only under the folder lock.** Without it, an exchange back can take away what a third writer has just written.
-- **Compare bytes, not only metadata.** Linux reuses inodes at once and its file times are coarse, so another file can look the same.
+- **Keep one handle per folder.** Lock in identity order and retain the handle through cleanup and rollback. Without lock support keep both byte checks.
+- **Always compare displaced bytes after exchange.** Only skip the earlier read under an exclusive lock with matching identity, size, mtime and known ctime. Linux can reuse inodes and timestamps.
 - Telemetry labels are constants (`telemetry_command`, `tool_label`), never a word from outside.
 - **Doubt is a refusal.** No fuzzy match is ever applied; it only becomes a hint. Unclear brackets fail `--symbol`.
 - Every new kind of refusal gets an exit status in `Refusal.exit` and a place in the table of README.md.
 - An error never quotes a fenced file.
 - A new language needs a case in `language` and in `skip_quiet`, a reader in `symbols.blood` and a test with brackets in strings.
 - Faults are injected with a layer over `std.sys.Fs` (`Faulty` in `torture.blood`), never with a switch in the product.
-- `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock`.
+- `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg update` and verify both lockfile pins.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
 - README.md and the help text change with the behavior, in the same commit.
 
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test                            # 0 findings, 54/54
-blood build --release -o ./bedit && ./bedit torture-check --all    # 42/42, Git needed for the worktree fixture
+blood check && blood lint && blood test                            # 0 findings, 60/60
+blood build --release -o ./bedit && ./bedit torture-check --all    # 46/46, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 ```
 

@@ -20,6 +20,7 @@ pub struct Access {
     base: str,
     locked: bool = false,
     selected: bool = false,
+    policy: bsafe.fence.CompiledFence = bsafe.fence.CompiledFence.new(fence()),
 }
 
 pub struct Loaded { root: str, rel: str, path: str, dir: str, folder: Option<std.sys.FileId>, bytes: Vec<u8>, stat: std.sys.Stat }
@@ -58,8 +59,8 @@ pub fn Access.open(dirs: Vec<str>, at_root: bool) -> Access needs { std.sys.Fs }
     Access { base: if at_root { top.clone() } else { here }, roots: [root_at(top, top)?] }
 }
 
-fn no_secret(path: str) fails { Refusal } {
-    if bsafe.fence.check_path(fence(), path) is .Deny { reason } { fail secret(reason) }
+fn no_secret(a: Access, path: str) fails { Refusal } {
+    if a.policy.check_path(path) is .Deny { reason } { fail secret(reason) }
 }
 
 fn secret(reason: str) -> Refusal {
@@ -79,14 +80,14 @@ fn mac_alias(plain: str) -> str {
     plain.clone()
 }
 
-fn check_root_path(path: str, real: str) fails { Refusal } {
-    no_secret(path)?
+fn check_root_path(a: Access, path: str, real: str) fails { Refusal } {
+    no_secret(a, path)?
     if mac_alias(std.path.normalize(path)) != real { fail Refusal.new("outside", "root must not follow links") }
     let prefix: str = "/"
     for part in real.split("/") {
         if part == "" { continue }
         prefix = child_path(prefix, part)
-        no_secret(prefix)?
+        no_secret(a, prefix)?
     }
 }
 
@@ -94,13 +95,13 @@ fn check_root_path(path: str, real: str) fails { Refusal } {
 /// Unlike place(), never resolve an alias to bring a path back inside a root.
 fn destination(a: Access, file: str) -> Destination fails { Refusal } {
     let full = if file.starts_with("/") { file.clone() } else { child_path(a.base, file) }
-    no_secret(full)?
+    no_secret(a, full)?
     if file == "" || file.ends_with("/") || file.ends_with("/.") || file == "." { fail usage("expected a file name") }
     if full.split("/").contains("..") { fail Refusal.new("outside", "refusing .. in a path") }
     let canonical = mac_alias(full)
     for r in a.roots {
         let start = under(r.real, canonical) ?? continue
-        check_root_path(r.spelling, r.real)?
+        check_root_path(a, r.spelling, r.real)?
         let rel = std.path.normalize(canonical[start..].clone())
         if rel == "." || rel.starts_with("/") { fail Refusal.new("outside", "expected a file below the root") }
         let parents = rel.split("/")
@@ -108,9 +109,9 @@ fn destination(a: Access, file: str) -> Destination fails { Refusal } {
         let dir = r.real.clone()
         for part in parents {
             dir = child_path(dir, part)
-            no_secret(dir)?
+            no_secret(a, dir)?
         }
-        no_secret(child_path(dir, name))?
+        no_secret(a, child_path(dir, name))?
         return Destination { root: r.clone(), rel, name, dir, parents }
     }
     fail Refusal.new("outside", "the file is outside the root")
@@ -141,7 +142,7 @@ fn original(a: Access, d: Destination, f: Folder, overwrite: bool) -> Option<Loa
 /// The root of `file` and the path below it.
 fn place(a: Access, file: str) -> (str, str) needs { std.sys.Fs } fails { Refusal } {
     let full = if file.starts_with("/") { file.clone() } else { "${if a.base == "/" { "" } else { a.base }}/$file" }
-    no_secret(full)?
+    no_secret(a, full)?
     for r in a.roots {
         if under(r.real, full) is .Some(n) { return (r.real.clone(), full[n..].clone()) }
         if under(r.given, full) is .Some(n) { return (r.real.clone(), full[n..].clone()) }
@@ -173,9 +174,9 @@ fn pinned_refusal(e: bsafe.pinned.PinnedError) -> Refusal {
 }
 
 /// Reads what is there now. Nothing is decided yet, so a file that is replaced meanwhile is simply read again.
-fn read_target(root: str, rel: str) -> bsafe.pinned.SafeFile needs { std.sys.Fs } fails { Refusal } {
+fn read_target(a: Access, root: str, rel: str) -> bsafe.pinned.SafeFile needs { std.sys.Fs } fails { Refusal } {
     for _ in 0..READ_TRIES {
-        try { return bsafe.pinned.read_file_safe(fence(), root, rel, MAX_FILE)? } catch { e => { let r = pinned_refusal(e); if r.code != "changed" { fail r } } }
+        try { return bsafe.pinned.read_file_safe(a.policy.policy(), root, rel, MAX_FILE)? } catch { e => { let r = pinned_refusal(e); if r.code != "changed" { fail r } } }
     }
     fail pinned_refusal(.Changed)
 }
@@ -189,9 +190,9 @@ fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
         }
         (d.root.real.clone(), d.rel.clone())
     } else { place(a, file)? }
-    let f = read_target(root, rel)?
+    let f = read_target(a, root, rel)?
     if a.selected && f.path != child_path(root, rel) { fail Refusal.new("outside", "the file moved outside the selected path") }
-    no_secret(f.path)?
+    no_secret(a, f.path)?
     if f.stat.mode != 0 && (f.stat.mode & 146) == 0 { fail Refusal.new("read_only", "the file is read-only") }
     if has_byte(f.bytes, 0) { fail Refusal.new("not_text", "the file is binary") }
     let dir = std.path.parent(f.path) ?? "/"
@@ -204,7 +205,7 @@ fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
 pub fn read_input(file: str) -> str needs { std.sys.Fs } fails { Refusal } {
     let full = file.clone()
     if !file.starts_with("/") { full = "${std.sys.Fs.resolve(".") ?? ""}/$file" }
-    try { no_secret(full)? } catch { r => fail Refusal { file: file.clone(), ..r } }
+    if bsafe.fence.check_path(fence(), full) is .Deny { reason } { fail Refusal { file: file.clone(), ..secret(reason) } }
     let f = try { bsafe.pinned.read_file_safe(fence(), "/", std.path.normalize(full)[1..].clone(), MAX_FILE)? } catch {
         p => fail Refusal { file: file.clone(), ..pinned_refusal(p) }
     }

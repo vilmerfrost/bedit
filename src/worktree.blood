@@ -58,9 +58,9 @@ fn select_root(a: Access, requested: Option<str>) -> Access needs { std.sys.Fs }
     let .Some(dir) = requested else { return a.clone() }
     if dir == "" { fail usage("root must name an existing folder") }
     let path = if dir.starts_with("/") { dir.clone() } else { child_path(a.base, dir) }
-    no_secret(path)?
+    no_secret(a, path)?
     let real = real_dir(path)?
-    check_root_path(path, real)?
+    check_root_path(a, path, real)?
     let root = root_at(path, real)?
     if root.id.is_none() || !permits(a, real) || !is_folder(real, root.id) {
         fail Refusal.new("outside", "root is outside the configured folders and their linked worktrees")

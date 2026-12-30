@@ -25,6 +25,9 @@ fn compare_region(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block, mut out: Vec
     let n = x.old_to - x.old_from
     let m = x.new_to - x.new_from
     if n == 0 || m == 0 || n * m > MAX_PAIRS { out.push(x); return }
+    // Hash only the trimmed region. A hit still requires byte equality.
+    let left = [std.hash.xxh64(line_of(a, al, i), 0) for i in x.old_from..x.old_to]
+    let right = [std.hash.xxh64(line_of(b, bl, j), 0) for j in x.new_from..x.new_to]
     // table[i][j]: how many lines are common behind i and j.
     let w = m + 1
     let table = Vec.filled<u32>((n + 1) * w, 0)
@@ -32,7 +35,7 @@ fn compare_region(a: [u8], al: Lines, b: [u8], bl: Lines, r: Block, mut out: Vec
         let i = n - back
         for step in 1..=m {
             let j = m - step
-            table[i * w + j] = if same_line(a, al, x.old_from + i, b, bl, x.new_from + j) { table[(i + 1) * w + j + 1] + 1 }
+            table[i * w + j] = if left[i] == right[j] && same_line(a, al, x.old_from + i, b, bl, x.new_from + j) { table[(i + 1) * w + j + 1] + 1 }
                 else { std.num.max(table[(i + 1) * w + j], table[i * w + j + 1]) }
         }
     }

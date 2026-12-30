@@ -17,6 +17,8 @@ pub enum Op {
     Before,
     /// `text` goes after line `end`; 0 is the top of the file.
     After,
+    ReplaceSymbol, DeleteSymbol, AfterSymbol,
+    Rename,
 }
 
 pub struct Edit {
@@ -55,6 +57,14 @@ fn check_edit(e: Edit) fails { Refusal } {
         },
         .Before => if e.start == 0 { fail Refusal.new("usage", "lines count from 1. The top of the file is --insert-before 1") },
         .After => {},
+        .ReplaceSymbol | .DeleteSymbol | .AfterSymbol => {
+            if e.symbol == "" { fail usage("a symbol name is required") }
+            if !(e.op is .DeleteSymbol) && e.text == "" { fail usage("expected new code. Use delete-symbol to remove a declaration") }
+        },
+        .Rename => {
+            if !identifier(e.old) || !identifier(e.text) { fail usage("rename needs two ASCII identifiers") }
+            if e.old == e.text { fail Refusal.new("no_change", "both identifiers are the same") }
+        },
     }
 }
 
@@ -93,6 +103,82 @@ fn plan_lines(src: [u8], lines: Lines, e: Edit) -> Span fails { Refusal } {
     }
     if !ends { if crlf { text.push('\r') }; text.push('\n') }
     Span { from: at, to: at, text }
+}
+
+fn plan_symbol(src: [u8], path: str, lines: Lines, e: Edit) -> Span fails { Refusal } {
+    let s = find_symbol_indexed(src, lines, path, e.symbol, e.line)?
+    let (from, to) = symbol_range(src, s)
+    let first = lines.at(s.from)
+    let last = lines.at(s.to - 1)
+    if e.op is .DeleteSymbol {
+        // On a shared line take a following separator, never the next declaration.
+        let end = to
+        if end == s.to && end < src.len() && (src[end] == ',' || src[end] == ';') { end += 1 }
+        return Span { from, to: end, text: [] }
+    }
+    if e.op is .AfterSymbol {
+        if to == lines.end(last) {
+            return plan_lines(src, lines, Edit { file: "", op: .After, end: last, text: e.text.clone() })?
+        }
+        let edge = if src[to] == ',' || src[to] == ';' { to + 1 } else { to }
+        let newline = if crlf_at(src, lines, last) { "\r\n" } else { "\n" }
+        let text = fit_ends("$newline${e.text}", crlf_at(src, lines, last))
+        if text[text.len() - 1] != '\n' { for b in std.bytes.of_str(newline) { text.push(b) } }
+        return Span { from: edge, to: edge, text }
+    }
+    // Leave trailing comments and separators outside the replacement. Consume one
+    // supplied line ending when the original line ending will still be there.
+    let text = fit_ends(e.text, crlf_at(src, lines, first))
+    if s.to < src.len() && text.len() > 0 && text[text.len() - 1] == '\n' {
+        let _ = text.pop() ?? 0
+        if text.len() > 0 && text[text.len() - 1] == '\r' { let _ = text.pop() ?? 0 }
+    }
+    let end = s.to
+    if end < src.len() && (src[end] == ',' || src[end] == ';') && text.len() > 0 && text[text.len() - 1] == src[end] { end += 1 }
+    Span { from, to: end, text }
+}
+
+fn identifier(name: str) -> bool {
+    if name == "" || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
+    for b in std.bytes.of_str(name) { if !word_byte(b) || b >= 128 { return false } }
+    true
+}
+
+/// One recognized definition per old name across the selected files. Calls and
+/// prototypes may occur many times. This is lexical, with no scope inference.
+fn plan_rename(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map<str, str>) -> Vec<Span> fails { Refusal } {
+    let lang = language(path) ?? fail Refusal.new("no_symbols", "rename needs a supported source file")
+    let c = read_code(src, lang)
+    let decls = declarations(c)?
+    let spans: Vec<Span> = []
+    for i in 0..c.toks.len() {
+        let t = c.toks[i]
+        if says(c, i, e.text) {
+            let r = Refusal.new("rename_collision", "${e.text} already occurs on line ${lines.at(t.at)}")
+            r.lines = [lines.at(t.at)]
+            fail r
+        }
+        if says(c, i, e.old) { spans.push(Span { from: t.at, to: t.end, text: std.bytes.of_str(e.text) }) }
+    }
+    if spans.is_empty() { fail Refusal.new("not_found", "no identifier ${e.old} in code") }
+    for s in decls {
+        if s.hidden || !s.body || (s.name != e.old && !s.name.ends_with(".${e.old}")) { continue }
+        let site = "${e.file}:${lines.at(s.from)}"
+        if definitions.lookup(e.old) is .Some(previous) {
+            fail Refusal.new("symbol_ambiguous", "multiple definitions of ${e.old} at $previous and $site")
+        }
+        definitions.insert(e.old.clone(), site)
+    }
+    spans
+}
+
+fn plan_edit(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map<str, str>) -> Vec<Span> fails { Refusal } {
+    match e.op {
+        .Replace => plan_replace(src, path, lines, e)?,
+        .ReplaceSymbol | .DeleteSymbol | .AfterSymbol => [plan_symbol(src, path, lines, e)?],
+        .Rename => plan_rename(src, path, lines, e, mut definitions)?,
+        _ => [plan_lines(src, lines, e)?],
+    }
 }
 
 fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {

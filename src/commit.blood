@@ -13,14 +13,14 @@ const LOCK_WAIT: u64 = 10_000_000_000
 enum Stage { Written, Exchanged, Linked }
 
 struct Staged {
-    dir: str, folder: Option<std.sys.FileId>, name: str, shown: str,
+    dir: str, name: str, shown: str,
     /// Holds the new version, then the original.
     temp: str,
     old: std.sys.Stat, new: std.sys.Stat, stage: Stage = .Written,
 }
 
 /// An open folder and a path that leads to it by identity. Swapping a folder for a link leads nobody astray.
-linear struct Folder { fd: std.os.Fd, path: str, id: Option<std.sys.FileId> }
+linear struct Folder { fd: std.os.Fd, path: str, id: Option<std.sys.FileId>, locked: bool = false }
 
 fn disk(what: str, e: std.sys.IoError) -> Refusal { Refusal.new("io", "$what: ${e.kind.message()}") }
 
@@ -54,7 +54,7 @@ fn open_folder(dir: str, id: Option<std.sys.FileId>, strict: bool) -> Folder nee
 }
 
 fn leave(move f: Folder) needs { std.sys.Fs } {
-    let Folder { fd, path: _, id: _ } = move f
+    let Folder { fd, .. } = move f
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -91,10 +91,10 @@ fn single_file(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
 }
 
 /// The lock is mandatory for creation, including an explicit overwrite.
-fn lock_create(f: Folder) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+fn lock_create(mut f: Folder) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let start = std.sys.Clock.now()
     loop {
-        try { std.sys.Fs.lock(f.fd, .ExclusiveNonBlocking)?; return } catch {
+        try { std.sys.Fs.lock(f.fd, .ExclusiveNonBlocking)?; f.locked = true; return } catch {
             e => if !(e.kind is .WouldBlock) { fail disk("cannot lock the folder", e) },
         }
         if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { fail Refusal.new("io", "another edit holds the folder for over 10 seconds") }
@@ -129,7 +129,7 @@ fn commit_create(f: Folder, d: Destination, old: Option<Loaded>, bytes: [u8]) ne
         fail Refusal.new("changed", "the folder changed before publication")
     }
     if old is .Some(file) {
-        let s = Staged { dir: d.dir.clone(), folder: file.folder, name: d.name.clone(), shown: d.rel.clone(), temp: temp.clone(), old: file.stat, new: fresh }
+        let s = Staged { dir: d.dir.clone(), name: d.name.clone(), shown: d.rel.clone(), temp: temp.clone(), old: file.stat, new: fresh }
         try { swap_in(f, mut s, file, true)? } catch { e => {
             if !restore_in(f, s) { fail Refusal.new("io", "could not restore ${d.rel}. Check ${d.dir}/$temp") }
             fail e
@@ -156,6 +156,10 @@ fn stands(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
 /// inode of a deleted file to the next new one, and two writes within one clock tick have the same time.
 fn is_original(path: str, s: Staged, file: Loaded) -> bool needs { std.sys.Fs } {
     if !stands(path, s.old) { return false }
+    original_bytes(path, file)
+}
+
+fn original_bytes(path: str, file: Loaded) -> bool needs { std.sys.Fs } {
     let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch { std.sys.IoError { .. } => return false }
     std.bytes.cmp(now, file.bytes) is .Equal
 }
@@ -178,9 +182,7 @@ fn write_temp(f: Folder, temp: str, bytes: [u8], mode: u16) -> std.sys.Stat need
     std.sys.Fs.stat_fd(fd)?
 }
 
-fn stage(c: Change) -> Staged needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
-    let f = enter(c.file.dir, c.file.folder)?
-    defer leave(move f)
+fn stage(f: Folder, c: Change) -> Staged needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
     let name = std.path.file_name(c.file.path) ?? ""
     let (pid, nonce) = std.sys.Fs.temp_seed(name)
     let temp = ".bedit-$pid-$nonce.tmp"
@@ -188,7 +190,7 @@ fn stage(c: Change) -> Staged needs { std.sys.Fs, std.os.Libc } fails { Refusal 
         std.sys.IoError { path: _, kind } => fail write_error("cannot write", kind),
         std.os.Errno { code } => fail Refusal.new("io", "cannot keep the file mode: error $code"),
     }
-    Staged { dir: c.file.dir.clone(), folder: c.file.folder, name, shown: c.file.rel.clone(), temp, old: c.file.stat, new }
+    Staged { dir: c.file.dir.clone(), name, shown: c.file.rel.clone(), temp, old: c.file.stat, new }
 }
 
 /// Whether this file system has no exchange, as opposed to an exchange that failed.
@@ -196,18 +198,20 @@ fn unsupported(kind: std.sys.IoKind) -> bool {
     match kind { .Invalid => true, .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS, _ => false }
 }
 
-/// Puts the new version in place and keeps the original at `temp`.
-fn swap(mut s: Staged, c: Change) needs { std.sys.Fs } fails { Refusal } {
-    let f = enter(s.dir, s.folder)?
-    defer leave(move f)
-    swap_in(f, mut s, c.file, false)?
+/// Only a confirmed exclusive lock permits eliding the first byte comparison. The exchange
+/// can still race another writer, even with identical metadata. Always verify the displaced bytes.
+fn unchanged(path: str, s: Staged, file: Loaded, locked: bool) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    if !(st.kind is .File) || !same_content(st, s.old) { return false }
+    if locked && st.file_id().is_some() && st.changed.ns != 0 && st.changed == s.old.changed { return true }
+    original_bytes(path, file)
 }
 
 fn swap_in(f: Folder, mut s: Staged, file: Loaded, strict: bool) needs { std.sys.Fs } fails { Refusal } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     let changed = "the file changed after it was read. Read it again"
-    if !is_original(target, s, file) { fail Refusal.new("changed", changed) }
+    if !unchanged(target, s, file, f.locked) { fail Refusal.new("changed", changed) }
     if strict && !single_file(target, s.old) { fail Refusal.new("changed", changed) }
     let exchanged = try { std.sys.Fs.exchange(temp, target)?; true } catch {
         std.sys.IoError { path: _, kind } => {
@@ -237,12 +241,6 @@ fn swap_in(f: Folder, mut s: Staged, file: Loaded, strict: bool) needs { std.sys
 fn remove_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { path: _, kind } => kind is .NotFound } }
 
 /// Puts one original back. False when it could not: then the original stays at its other name.
-fn restore(s: Staged) -> bool needs { std.sys.Fs } {
-    let f = try { enter(s.dir, s.folder)? } catch { Refusal { .. } => return s.stage is .Written }
-    defer leave(move f)
-    restore_in(f, s)
-}
-
 fn restore_in(f: Folder, s: Staged) -> bool needs { std.sys.Fs } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
@@ -263,66 +261,72 @@ fn restore_in(f: Folder, s: Staged) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Locks the folders of a commit. Only an exchange tells whether the target was still the original, and with a
-/// third writer an exchange back can take that one's work away. So one `bedit` at a time exchanges in a folder.
-fn lock_folders(staged: Vec<Staged>) -> Vec<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
-    let dirs: Vec<str> = []
-    let ids: Vec<Option<std.sys.FileId>> = []
-    // One order for everybody, so that no two processes wait for each other.
-    for s in staged { if !dirs.contains(s.dir) { dirs.push(s.dir.clone()) } }
-    dirs.sort()
-    let held = Vec.new_linear<std.os.Fd>()
+/// Keep each descriptor open until rollback or cleanup. Sort by identity so aliases
+/// cannot lock the same directory twice, or disagree about the lock order.
+fn lock_folders(changes: Vec<Change>, mut slots: Vec<u64>, mut at: u64) -> Vec<Folder>
+    needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let order = [i for i in 0..changes.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => changes[a].file.folder.cmp(changes[b].file.folder) }
+    let held = Vec.new_linear<Folder>()
+    errdefer release(move held)
     let start = std.sys.Clock.now()
-    let busy = false
-    for d in dirs {
-        if busy { break }
-        let fd = std.sys.Fs.open(d, .Read) ?? continue
-        let id = try { std.sys.Fs.stat_fd(fd)?.file_id() } catch { std.sys.IoError { .. } => .None }
-        // The same folder under two paths must not wait for itself.
-        let mine = !ids.contains(id)
-        while mine {
-            let kind = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch { std.sys.IoError { path: _, kind } => kind }
-            // Some network file systems have no locks. The check after the exchange is still there.
-            if !(kind is .WouldBlock) { break }
-            if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { busy = true; break }
-            std.sys.Clock.sleep(std.time.millis(1))
+    let last: Option<std.sys.FileId> = .None
+    for i in order {
+        at = i
+        let file = changes[i].file
+        if file.folder.is_none() { fail Refusal.new("changed", "cannot identify the folder") }
+        if file.folder != last {
+            let f = enter(file.dir, file.folder)?
+            held.push_linear(move f)
+            last = file.folder
+            let k = held.len() - 1
+            loop {
+                try { std.sys.Fs.lock(held[k].fd, .ExclusiveNonBlocking)?; held[k].locked = true; break } catch {
+                    // Preserve full verification on file systems without advisory locks.
+                    e => if !(e.kind is .WouldBlock) { break },
+                }
+                if std.sys.Clock.now().saturating_sub(start) > LOCK_WAIT { fail Refusal.new("io", "another edit holds the folder for over 10 seconds") }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
         }
-        ids.push(id)
-        held.push_linear(move fd)
+        slots[i] = held.len() - 1
     }
-    if busy { release(move held); fail Refusal.new("io", "another edit holds the folder for over 10 seconds") }
     held
 }
 
-fn release(move held: Vec<std.os.Fd>) needs { std.sys.Fs } { held.drain_with { move fd => std.sys.Fs.close_quiet(move fd) } }
+fn release(move held: Vec<Folder>) needs { std.sys.Fs } { held.drain_with { move f => leave(move f) } }
 
 /// Takes everything back, the last exchange first.
-fn undo(staged: Vec<Staged>, mut why: Refusal) needs { std.sys.Fs } {
+fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusal) needs { std.sys.Fs } {
     let stuck: Vec<str> = []
     for back in 1..=staged.len() {
-        let s = staged[staged.len() - back]
-        if !restore(s) { stuck.push("${s.shown} (original in ${s.dir}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }})") }
+        let i = staged.len() - back
+        let s = staged[i]
+        if !restore_in(held[slots[i]], s) { stuck.push("${s.shown} (original in ${s.dir}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }})") }
     }
     if stuck.len() > 0 { why.code = "io"; why.message.push(". Not restored: ${std.text.join(stuck, ", ")}") }
 }
 
 /// Writes every change, or fails with the disk as it was. `at` tells which change failed.
 pub fn commit(changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    let slots = Vec.filled<u64>(changes.len(), 0)
+    let held = lock_folders(changes, mut slots, mut at)?
+    defer release(move held)
     let staged: Vec<Staged> = []
-    try { for i in 0..changes.len() { at = i; staged.push(stage(changes[i])?) } } catch { e => { undo(staged, mut e); fail e } }
-    let held = try { lock_folders(staged)? } catch { e => { undo(staged, mut e); fail e } }
-    let failure: Option<Refusal> = .None
-    for i in 0..staged.len() {
-        at = i
-        try { swap(mut staged[i], changes[i])? } catch { e => { undo(staged, mut e); failure = .Some(e); break } }
-    }
-    if failure.is_none() {
-        for s in staged {
-            let f = enter(s.dir, s.folder) ?? continue
-            let _ = remove_quiet("${f.path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
-            leave(move f)
+    try {
+        for i in 0..changes.len() {
+            at = i
+            staged.push(stage(held[slots[i]], changes[i])?)
         }
+        for i in 0..changes.len() {
+            at = i
+            let k = slots[i]
+            if !is_folder(staged[i].dir, held[k].id) { fail Refusal.new("changed", "the folder changed before exchange") }
+            swap_in(held[k], mut staged[i], changes[i].file, false)?
+        }
+    } catch { e => { undo(held, slots, staged, mut e); fail e } }
+    for i in 0..staged.len() {
+        let s = staged[i]
+        let _ = remove_quiet("${held[slots[i]].path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
     }
-    release(move held)
-    if failure is .Some(e) { fail e.clone() }
 }

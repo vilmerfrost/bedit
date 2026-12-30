@@ -473,7 +473,12 @@ fn python_all(c: Code, mut out: Vec<Symbol>) {
 
 /// Every declaration, in the order of the source, with the full name `Outer.inner`.
 pub fn symbols(src: [u8], lang: Lang) -> Vec<Symbol> fails { Refusal } {
-    let c = read_code(src, lang)
+    declarations(read_code(src, lang))?
+}
+
+/// Renames inspect both the visible tokens and the declarations of the same masked source.
+fn declarations(c: Code) -> Vec<Symbol> fails { Refusal } {
+    let lang = c.lang
     if c.broken != "" { fail Refusal.new("symbols_unclear", "cannot tell where symbols end: ${c.broken}. Use --line or more context in place of --symbol") }
     let found: Vec<Symbol> = []
     match lang {

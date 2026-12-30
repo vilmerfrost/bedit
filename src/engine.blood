@@ -55,7 +55,7 @@ fn apply_create(a: Access, e: Edit, dry: bool) -> Outcome needs { std.sys.Fs, st
     if id.is_none() { return creation_result(d.rel, .None, bytes, true) }
     let f = open_folder(d.dir, id, true)?
     defer leave(move f)
-    if !dry { lock_create(f)? }
+    if !dry { lock_create(mut f)? }
     let old = original(a, d, f, e.overwrite)?
     let out = creation_result(d.rel, old, bytes, dry)
     if !dry && (old.is_none() || out.hunks > 0) { commit_create(f, d, old, bytes)? }
@@ -97,15 +97,19 @@ pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.
     let out = Outcome { dry_run }
     let diff = std.bytes.Bytes.new()
     let changes: Vec<Change> = []
+    let definitions = Map.new<str, str>()
     for g in move groups {
         let src: [u8] = g.file.bytes
         let lines = Lines.of(src)
         let spans: Vec<Span> = []
+        let destinations = Set.new<str>()
         for i in g.edits {
             let e = edits[i]
             try {
-                if e.op is .Replace { for s in move plan_replace(src, g.file.path, lines, e)? { s.edit = i; spans.push(move s) } }
-                else { let s = plan_lines(src, lines, e)?; s.edit = i; spans.push(move s) }
+                if e.op is .Rename && !destinations.insert(e.text.clone()) {
+                    fail Refusal.new("rename_collision", "another rename in this file already targets ${e.text}")
+                }
+                for s in move plan_edit(src, g.file.path, lines, e, mut definitions)? { s.edit = i; spans.push(move s) }
             } catch { r => { r.edit = i; r.file = g.file.rel.clone(); errors.push(move r) } }
         }
         try { settle(mut spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r) } }

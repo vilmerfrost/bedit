@@ -474,7 +474,7 @@ fn over_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.I
 
 fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("a", "1\n")?
-    for op in ["create", "replace", "lines", "batch", "mcp", "torture-check"] {
+    for op in ["create", "replace", "lines", "batch", "mcp", "replace-symbol", "delete-symbol", "after-symbol", "rename", "torture-check"] {
         let help = c.want(0, "Usage: bedit $op", [op.clone(), "--help"])?
         c.expect(help.err == "" && help.out.contains("--json"), "the help of $op")
         let _ = c.want(2, "unknown flag --bogus", [op.clone(), "a", "--bogus"])?
@@ -825,7 +825,99 @@ fn bare_worktrees(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std
     c.same("fake/sub/file", "first")?
 }
 
-const CHECKS: [str; 41] = [
+fn whole_symbols(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.go", "func a() {}\r\nfunc b() {}\r\n")?
+    let _ = c.want(0, "a.go", ["replace-symbol", "a.go", "--symbol", "a", "--new", "func a() { b() }"])?
+    let _ = c.want(0, "a.go", ["after-symbol", "a.go", "--symbol", "a", "--new", "func d() {}"])?
+    let _ = c.want(0, "a.go", ["delete-symbol", "a.go", "--symbol", "b"])?
+    c.same("a.go", "func a() { b() }\r\nfunc d() {}\r\n")?
+    c.put("b.go", "func call() { a() }\n")?
+    let rows = mcp_calls(c, ".", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"op":"replace-symbol","file":"a.go","symbol":"a","new":"func run() {}"},{"op":"delete-symbol","file":"a.go","symbol":"d"},{"op":"after-symbol","file":"a.go","symbol":"a","new":"func stop() {}"},{"op":"rename","file":"b.go","old":"a","new":"run"}]}}}"#)?
+    c.expect(rows.len() == 1 && rows[0].contains("\"isError\":false"), "MCP batch failed")
+    c.same("a.go", "func run() {}\r\nfunc stop() {}\r\n")?
+    c.same("b.go", "func call() { run() }\n")?
+    c.clean(".")?
+}
+
+fn rename_files(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("a.ts", "function old() {}\n")?
+    c.put("b.ts", "old(); older(); // old\n")?
+    let args: Vec<str> = ["rename", "old", "fresh", "a.ts", "b.ts"]
+    let preview = c.want(0, digest("function old() {}\n"), plus(args, ["--dry-run", "--json"]))?
+    c.expect(preview.out.contains(digest("fresh(); older(); // old\n")), "result SHA-256 missing")
+    c.same("a.ts", "function old() {}\n")?
+    c.same("b.ts", "old(); older(); // old\n")?
+    c.put("c.ts", "fresh(); old();\n")?
+    let _ = c.want(2, "rename_collision", plus(args, ["c.ts", "--json"]))?
+    c.put("c.ts", "function old() {}\n")?
+    let _ = c.want(2, "symbol_ambiguous", plus(args, ["c.ts", "--json"]))?
+    c.same("a.ts", "function old() {}\n")?
+    c.same("b.ts", "old(); older(); // old\n")?
+    let _ = c.want(0, "a.ts", args)?
+    c.same("a.ts", "function fresh() {}\n")?
+    c.same("b.ts", "fresh(); older(); // old\n")?
+    c.clean(".")?
+}
+
+/// Observe commit only, after the initial pinned reads. A refused flock must
+/// disable the shortcut even when all five metadata fields match.
+layer CommitProbe(opens: std.sync.Atomic<u64>, swaps: std.sync.Atomic<u64>, unlocked: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .Read { let _ = opens.fetch_add(1, .Relaxed) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if unlocked { fail std.sys.io_of(std.os.ENOTSUP, "") }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let _ = swaps.fetch_add(1, .Relaxed)
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+fn probe_commit(changes: Vec<Change>, opens: std.sync.Atomic<u64>, swaps: std.sync.Atomic<u64>, unlocked: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let at: u64 = 0
+    provide { CommitProbe(opens, swaps, unlocked) } {
+        try { commit(changes, mut at)?; "ok" } catch { r => r.code.clone() }
+    }
+}
+
+fn pinned_batch(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "root"); return }
+    let changes: Vec<Change> = []
+    for name in ["a", "sub/b", "c", "sub/d"] {
+        c.put(name, "old")?
+        let file = load(a, name) ?? { c.expect(false, "load $name"); return }
+        changes.push(Change { file, bytes: std.bytes.of_str("new") })
+    }
+    let opens = std.sync.Atomic.new(0u64)
+    let swaps = std.sync.Atomic.new(0u64)
+    c.expect(probe_commit(changes, opens, swaps, false) == "ok", "batch failed")
+    c.expect(opens.load(.Relaxed) == 2 && swaps.load(.Relaxed) == 4, "expected one folder open per directory and four exchanges")
+    for name in ["a", "sub/b", "c", "sub/d"] { c.same(name, "new")? }
+    c.clean(".")?
+    c.clean("sub")?
+}
+
+fn identical_metadata(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "root"); return }
+    for unlocked in [false, true] {
+        c.put("a", "won")?
+        let file = load(a, "a") ?? { c.expect(false, "load"); return }
+        // Model a stale read with the very same inode, size, mtime and ctime.
+        file.bytes = std.bytes.of_str("old")
+        let swaps = std.sync.Atomic.new(0u64)
+        let code = probe_commit([Change { file, bytes: std.bytes.of_str("new") }], std.sync.Atomic.new(0u64), swaps, unlocked)
+        c.expect(code == "changed", "missed stale bytes")
+        c.expect(swaps.load(.Relaxed) == (if unlocked { 0u64 } else { 2u64 }), "expected exchange and undo only under lock")
+        c.same("a", "won")?
+        c.clean(".")?
+    }
+}
+
+const CHECKS: [str; 45] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
@@ -835,6 +927,7 @@ const CHECKS: [str; 41] = [
     "create exact text and overwrite", "create fence", "twenty creators, one winner", "MCP linked worktree",
     "strict MCP and batch filters", "invalid input refuses before writes", "miss and ambiguity details", "typed arrow scopes",
     "large replace and overwrite", "MCP previews after large requests", "bare Git worktrees",
+    "whole symbols over CLI and MCP", "multi-file rename", "one descriptor per folder", "same metadata, different bytes",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -847,7 +940,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         24 => over_mcp(mut c)?, 25 => usage_errors(mut c)?, 26 => json_answers(mut c)?, 27 => telemetry(mut c)?, 28 => telemetry_mcp(mut c)?,
         29 => third_edit(mut c)?, 30 => create_cli(mut c)?, 31 => create_fence(mut c)?, 32 => create_race(mut c)?,
         33 => worktree_mcp(mut c)?, 34 => invalid_fields(mut c)?, 35 => input_refusals(mut c)?, 36 => hint_details(mut c)?,
-        37 => generic_members(mut c)?, 38 => large_edits(mut c)?, 39 => mcp_previews(mut c)?, _ => bare_worktrees(mut c)?,
+        37 => generic_members(mut c)?, 38 => large_edits(mut c)?, 39 => mcp_previews(mut c)?, 40 => bare_worktrees(mut c)?,
+        41 => whole_symbols(mut c)?, 42 => rename_files(mut c)?, 43 => pinned_batch(mut c)?, _ => identical_metadata(mut c)?,
     }
 }
 
