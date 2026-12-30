@@ -1,0 +1,415 @@
+namespace bedit
+
+// Where a name occurs in a file, and what a new name there would mean. A lexer cannot resolve names, so a place that
+// may mean something else gets a risk. The caller refuses, skips or takes those places. Pure.
+
+struct Use {
+    at: u64, end: u64,
+    /// Empty for a certain use, else a short code: `shadow`, `member`, `receiver`, `bare`, `key`, `keyword`, `jsx_text`, `string`,
+    /// `text` or `comment`. `other` is no use of the declaration at all.
+    risk: str = "",
+    /// `{ old }` stands for a field and a value: the field keeps its name.
+    short: bool = false,
+    /// The name begins a call, `old(` or `old<T>(`.
+    call: bool = false,
+    /// What stands before the dot of a member: a name, `.name` at the end of a longer path or `Name()`.
+    owner: str = "",
+}
+
+/// The bytes for a new name at this place.
+fn Use.renamed(u: Use, old: str, new: str) -> Span { Span { from: u.at, to: u.end, text: std.bytes.of_str(if u.short { "$old: $new" } else { new.clone() }) } }
+
+/// What is known about the declaration that a name belongs to.
+struct Target {
+    name: str,
+    /// Declared inside a class or on a type, so that uses are written `x.name`.
+    member: bool = false,
+    /// Offsets in this file where a declaration names it.
+    declared: Vec<u64> = [],
+    /// Names that may stand before the dot: the types that declare a member, else the module of the function.
+    owners: Vec<str> = [],
+    jsx: bool = false,
+}
+
+fn near_kind(c: Code, i: u64, back: u64) -> u8 { if i >= back { kind_at(c, i - back) } else { 0 } }
+fn near_says(c: Code, i: u64, back: u64, words: str) -> bool { i >= back && says_any(c, i - back, words) }
+
+/// The bracket that holds token `i`, or `NONE`.
+fn opener(c: Code, i: u64) -> u64 {
+    let k = i
+    while k > 0 {
+        k -= 1
+        let kind = c.toks[k].kind
+        if kind == ')' || kind == ']' || kind == '}' { if c.toks[k].mate != NONE { k = c.toks[k].mate }; continue }
+        if kind == '(' || kind == '[' || kind == '{' { return k }
+    }
+    NONE
+}
+
+/// The first token of the line that holds `i`, on the same level.
+fn line_start(c: Code, i: u64) -> u64 {
+    let k = i
+    while k > 0 && !c.toks[k].first {
+        let kind = c.toks[k - 1].kind
+        if kind == ';' || kind == '(' || kind == '[' || kind == '{' { break }
+        k = if (kind == ')' || kind == ']' || kind == '}') && c.toks[k - 1].mate != NONE { c.toks[k - 1].mate } else { k - 1 }
+    }
+    k
+}
+
+/// `x.name`, `x::name` and `x->name`, but not the ends of `..name` and `...name`.
+fn is_dotted(c: Code, i: u64) -> bool {
+    let p = near_kind(c, i, 1)
+    if p == '.' { return near_kind(c, i, 2) != '.' }
+    if p == ':' { return near_kind(c, i, 2) == ':' && c.lang is .Rust | .C }
+    p == '>' && near_kind(c, i, 2) == '-' && c.lang is .C && c.toks[i - 1].end == c.toks[i].at
+}
+
+/// The name before the dot.
+fn receiver(c: Code, i: u64) -> str {
+    let back: u64 = if near_kind(c, i, 1) == '.' { 2 } else { 3 }
+    if i >= back && is_name(c, i - back) { spell(c, i - back) } else { "" }
+}
+
+fn owner_of(c: Code, i: u64) -> str {
+    let back: u64 = if near_kind(c, i, 1) == '.' && near_kind(c, i, 2) != '?' { 2 } else { 3 }
+    if i < back { return "" }
+    let b = i - back
+    if is_name(c, b) { return "${if is_dotted(c, b) { "." } else { "" }}${spell(c, b)}" }
+    let mate = c.toks[b].mate
+    if c.toks[b].kind == ')' && mate != NONE && mate > 0 && is_name(c, mate - 1) && !holds_params(c, mate) { return "${spell(c, mate - 1)}()" }
+    ""
+}
+
+/// The last name of a path such as `a.b.Name` or `a::Name` at `i`, and the token behind it.
+fn path_end(c: Code, i: u64) -> (u64, u64) {
+    let k = i
+    loop {
+        if kind_at(c, k + 1) == '.' && is_name(c, k + 2) { k += 2 }
+        else if kind_at(c, k + 1) == ':' && kind_at(c, k + 2) == ':' && is_name(c, k + 3) { k += 3 }
+        else { return (k, k + 1) }
+    }
+}
+
+/// What the code at token `j` says about the variable that it names: `.Some(true)` for one of the types, `.Some(false)` for
+/// something else, `.None` when it names no variable with a type or a value.
+fn typed_at(c: Code, j: u64, owners: Vec<str>) -> Option<bool> {
+    let k = if kind_at(c, j + 1) == '?' { j + 2 } else { j + 1 }
+    let value = kind_at(c, k) == '=' && kind_at(c, k + 1) != '=' || (kind_at(c, k) == ':' && kind_at(c, k + 1) == '=')
+    if !value && kind_at(c, k) == ':' && kind_at(c, k + 1) != ':' {
+        k += 1
+        while kind_at(c, k) == '&' || kind_at(c, k) == '*' || kind_at(c, k) == '\'' || says_any(c, k, "mut dyn move view") { k += 1 }
+        if !is_name(c, k) { return .Some(false) }
+        return .Some(owners.contains(spell(c, path_end(c, k).0)))
+    }
+    if value {
+        k += if kind_at(c, k) == ':' { 2 } else { 1 }
+        while kind_at(c, k) == '&' || says_any(c, k, "new await") { k += 1 }
+        if !is_name(c, k) { return .Some(false) }
+        let (last, next) = path_end(c, k)
+        if kind_at(c, next) != '(' && kind_at(c, next) != '{' { return .Some(false) }
+        // `Name(..)`, `Name { .. }` and makers such as `Name.new(..)`.
+        if owners.contains(spell(c, last)) { return .Some(true) }
+        let before: u64 = if kind_at(c, last.saturating_sub(1)) == '.' { 2 } else { 3 }
+        return .Some(last >= k + before && says_any(c, last, "new of open from default") && owners.contains(spell(c, last - before)))
+    }
+    if c.lang is .Go && is_binding(c, j) {
+        while kind_at(c, k) == '*' { k += 1 }
+        if is_name(c, k) { return .Some(owners.contains(spell(c, path_end(c, k).0))) }
+    }
+    if is_binding(c, j) { .Some(false) } else { .None }
+}
+
+/// Whether the code shows that the value before the dot has one of the types that declare the member.
+fn has_owner(c: Code, u: Use, t: Target, decls: Vec<Symbol>) -> bool {
+    let name = u.owner.clone()
+    if name.ends_with("()") { return t.owners.contains(name[0..name.len() - 2].clone()) }
+    let long = name.starts_with(".")
+    if long { name = name[1..].clone() }
+    if name == "" { return false }
+    if t.owners.contains(name) { return true }
+    if !long && has_word("self cls this Self super", name) {
+        for d in decls {
+            if d.from > u.at || d.to < u.end { continue }
+            let parts = d.name.split(".")
+            for p in parts { if t.owners.contains(p) { return true } }
+            if d.kind != "class" { continue }
+            // `class Child(Parent)`, `class Child extends Parent`.
+            for i in 0..c.toks.len() {
+                if c.toks[i].at < d.from { continue }
+                if c.toks[i].at >= d.to || c.toks[i].kind == ':' || c.toks[i].kind == '{' { break }
+                if t.owners.contains(spell(c, i)) { return true }
+            }
+        }
+        return false
+    }
+    let i = c.toks.len()
+    while i > 0 && c.toks[i - 1].at >= u.at { i -= 1 }
+    if !long {
+        // The nearest variable of this name above the use.
+        while i > 0 { i -= 1; if says(c, i, name) && !is_dotted(c, i) { if typed_at(c, i, t.owners) is .Some(yes) { return yes } } }
+        return false
+    }
+    // A field: every place in this file that gives it a type or a value has to agree.
+    let seen = false
+    for j in 0..c.toks.len() { if says(c, j, name) { if typed_at(c, j, t.owners) is .Some(yes) { if !yes { return false }; seen = true } } }
+    seen
+}
+
+/// Whether the `(` at `k` opens the parameters of a function and not the arguments of a call.
+fn holds_params(c: Code, k: u64) -> bool {
+    if k == NONE || c.toks[k].kind != '(' || c.toks[k].mate == NONE { return false }
+    if c.lang is .Script && makes_function(c, k, false) { return true }
+    let after = c.toks[k].mate + 1
+    if c.lang is .Blood && near_kind(c, k, 1) == '{' && (is_arrow(c, after + 1) || (kind_at(c, after) == '-' && kind_at(c, after + 1) == '>')) { return true }
+    if k == 0 { return false }
+    let b = k - 1
+    if c.toks[b].kind == '>' {
+        let level: u64 = 0
+        loop {
+            if c.toks[b].kind == '>' && !is_arrow(c, b) { level += 1 }
+            if c.toks[b].kind == '<' { level -= 1; if level == 0 { break } }
+            if b == 0 { return false }
+            b -= 1
+        }
+        if b == 0 { return false }
+        b -= 1
+    } else if c.toks[b].kind == ']' && c.lang is .Go && c.toks[b].mate != NONE && c.toks[b].mate > 0 { b = c.toks[b].mate - 1 }
+    if says_any(c, b, "function fn func def") { return true }
+    if !is_name(c, b) { return false }
+    while c.lang is .Blood && b >= 2 && c.toks[b - 1].kind == '.' && is_name(c, b - 2) { b -= 2 }
+    if near_says(c, b, 1, "function fn func def") || (c.lang is .Script && near_kind(c, b, 1) == '*') { return true }
+    if c.lang is .Go && near_kind(c, b, 1) == ')' { let m = c.toks[b - 1].mate; return m != NONE && near_says(c, m, 1, "func") }
+    if c.lang is .Script { return script_body(c, k) != NONE && !says_any(c, b, "if for while switch catch with") }
+    c.lang is .C && kind_at(c, after) == '{' && !says_any(c, b, "if for while switch")
+}
+
+/// One of the names left of `=`, `:=` or `in`: `a, old = f()`.
+fn is_target(c: Code, i: u64) -> bool {
+    let a = i
+    while near_kind(c, a, 1) == ',' && a >= 2 && is_name(c, a - 2) { a -= 2 }
+    let b = i + 1
+    while kind_at(c, b) == ',' && is_name(c, b + 1) { b += 2 }
+    let sign = kind_at(c, b)
+    if near_says(c, a, 1, "for") && (says(c, b, "in") || says(c, b, "of")) { return true }
+    if sign == ':' && kind_at(c, b + 1) == '=' { return c.lang is .Go | .Python }
+    if c.lang is .Go && near_says(c, a, 1, "var") { return true }
+    c.lang is .Python && c.toks[a].first && opener(c, a) == NONE &&
+        ((sign == '=' && kind_at(c, b + 1) != '=') || (sign == ':' && a == i) ||
+            (a == i && kind_at(c, i + 2) == '=' && kind_at(c, i + 3) != '=' && (sign == '+' || sign == '-' || sign == '|' || sign == '*' || sign == '/' || sign == '&')))
+}
+
+/// Whether token `i` gives the name to something new: a variable, a parameter, a loop or an alias.
+fn is_binding(c: Code, i: u64) -> bool {
+    let p = near_kind(c, i, 1)
+    let n = kind_at(c, i + 1)
+    if near_says(c, i, 1, "let const var static local readonly") && !(c.lang is .C) { return true }
+    if near_says(c, i, 1, "mut ref") && near_says(c, i, 2, "let") { return true }
+    if near_says(c, i, 1, "as") && (c.lang is .Python || (c.lang is .Script && near_says(c, line_start(c, i), 0, "import"))) { return true }
+    if c.lang is .Script && near_says(c, i, 1, "as") {
+        let k = opener(c, i)
+        if k != NONE && near_says(c, k, 1, "import type") { return true }
+    }
+    if near_says(c, i, 1, "lambda") && c.lang is .Python { return true }
+    if is_target(c, i) { return true }
+    if is_arrow(c, i + 2) && c.lang is .Script | .Blood | .Rust && (c.lang is .Script || !(spell(c, i).byte(0) >= 'A' && spell(c, i).byte(0) <= 'Z')) { return true }
+    if c.lang is .Rust && p == '|' && (n == '|' || n == ',' || n == ':') { return true }
+    if c.lang is .C && (p == 'a' || p == '*') && !near_says(c, i, 1, "return struct enum union goto case else sizeof") && (n == '=' || n == ';' || n == ',' || n == '[' || n == ')') {
+        if n != ')' && n != ',' { return p == 'a' || near_kind(c, i, 2) == 'a' }
+        return holds_params(c, opener(c, i))
+    }
+    let k = opener(c, i)
+    if k == NONE { return false }
+    let from = p == '(' || p == ',' || p == '*' || p == '&' || (p == '.' && near_kind(c, i, 2) == '.') || near_says(c, i, 1, "mut move ref public private protected this")
+    if c.toks[k].kind == '(' && from && (n == ',' || n == ')' || n == ':' || n == '=' || n == '?' || (c.lang is .Go && (n == 'a' || n == '*' || n == '['))) && holds_params(c, k) { return true }
+    // `let { old } = x`, `const [old] = x` and `f({ old })` in a declaration.
+    let outer = k
+    while c.toks[outer].kind != '(' && outer > 0 {
+        if near_says(c, outer, 1, "let const var") { return p == ':' || p == '{' || p == ',' || p == '[' || p == '.' }
+        let next = opener(c, outer)
+        if next == NONE { return false }
+        outer = next
+    }
+    c.lang is .Script && outer != k && (p == ':' || p == '{' || p == ',' || p == '[') && holds_params(c, outer) && past(c, k) <= c.toks[outer].mate && near_kind(c, k, 1) != ':' && near_kind(c, k, 1) != '='
+}
+
+/// Text between two tags. Its words look like code to a lexer.
+fn is_jsx_text(c: Code, i: u64) -> bool {
+    let a = i
+    while a > 0 {
+        let k = c.toks[a - 1].kind
+        if k == 'a' || k == ',' || k == '.' || k == '!' || k == '?' || k == '\'' || k == '-' || k == ':' { a -= 1; if says_any(c, a, "return const let var implements extends if else") { return false }; continue }
+        break
+    }
+    let b = i + 1
+    while b < c.toks.len() {
+        let k = c.toks[b].kind
+        if k == 'a' || k == ',' || k == '.' || k == '!' || k == '?' || k == '\'' || k == '-' || k == ':' { b += 1; continue }
+        break
+    }
+    let left = near_kind(c, a, 1)
+    let right = kind_at(c, b)
+    let closes = right == '<' && kind_at(c, b + 1) == '/'
+    if left == '>' && !is_arrow(c, a - 1) { return closes || right == '{' || (right == '<' && is_name(c, b + 1)) }
+    left == '}' && closes
+}
+
+/// What `{ old }` is: a field and its value, or a block that ends in `old`.
+fn is_shorthand(c: Code, k: u64, alone: bool) -> bool {
+    if k == 0 { return false }
+    let p = c.toks[k - 1].kind
+    if c.lang is .Script {
+        if near_says(c, line_start(c, k), 0, "import export") { return false }
+        if !alone { return true }
+        // `<A b={old}>` holds an expression. `x = {old}` holds a field.
+        if p == '=' { return !(c.toks[k - 1].end == c.toks[k].at && k > 1 && c.toks[k - 2].end == c.toks[k - 1].at) }
+        return p == '(' || p == ',' || p == ':' || p == '[' || p == '?' || p == '|' || p == '&' || says(c, k - 1, "return")
+    }
+    if !(c.lang is .Blood | .Rust) || !is_name(c, k - 1) { return false }
+    let first = spell(c, k - 1).byte(0)
+    if first < 'A' || first > 'Z' { return false }
+    // A block behind a return type or a condition: `-> Old { old }`, `if x == Y { old }`.
+    let start = line_start(c, k)
+    for j in start..k { if says_any(c, j, "fn if while for match else test impl") || (j > 0 && c.toks[j].kind == '>' && c.toks[j - 1].kind == '-') { return false } }
+    true
+}
+
+/// `Shape.Line { a, old } => ..` and `let Point { old, .. } = p` make new names.
+fn is_pattern(c: Code, k: u64) -> bool {
+    if c.toks[k].mate == NONE { return false }
+    let after = c.toks[k].mate + 1
+    is_arrow(c, after + 1) || says(c, line_start(c, k), "let") && kind_at(c, after) == '=' || near_says(c, line_start(c, k), 0, "for")
+}
+
+/// `prefix` in `f"..."` and `b'...'` is part of the string.
+fn is_prefix(c: Code, i: u64) -> bool {
+    let t = c.toks[i]
+    if c.lang is .Script | .Shell | .Go || t.end - t.at > 2 || kind_at(c, i + 1) != '"' || c.toks[i + 1].at != t.end { return false }
+    for b in std.bytes.of_str(std.text.ascii_lower_str(spell(c, i))) { if !(b == 'r' || b == 'b' || b == 'f' || b == 'u' || b == 't' || b == 'l') { return false } }
+    true
+}
+
+fn judge(c: Code, i: u64, base: u64, t: Target) -> Use {
+    let tok = c.toks[i]
+    let next = if c.lang is .Go && kind_at(c, i + 1) == '[' { past(c, i + 1) } else { past_angles(c, i + 1) }
+    let u = Use { at: base + tok.at, end: base + tok.end, call: kind_at(c, next) == '(' }
+    if t.declared.contains(u.at) { u.call = false; return u }
+    if is_dotted(c, i) {
+        if t.member { u.risk = "receiver"; u.owner = owner_of(c, i) } else if !t.owners.contains(receiver(c, i)) { u.risk = "member" }
+        return u
+    }
+    if t.jsx && is_jsx_text(c, i) { u.risk = "jsx_text"; return u }
+    let p = near_kind(c, i, 1)
+    let n = kind_at(c, i + 1)
+    let k = opener(c, i)
+    let kind = if k == NONE { 0u8 } else { c.toks[k].kind }
+    // `struct { old int }` declares a field.
+    if c.lang is .Go && kind == '{' && near_says(c, k, 1, "struct interface") && (p == '{' || p == ';' || p == ',' || c.toks[i].first) && (i + 1 < c.toks.len() && !c.toks[i + 1].first && n != '}') { u.risk = "key"; return u }
+    if is_binding(c, i) {
+        u.risk = "shadow"
+        // `let { old } = x` reads the field `old`.
+        u.short = c.lang is .Script && kind == '{' && (p == '{' || p == ',') && (n == ',' || n == '}') && !near_says(c, line_start(c, k), 0, "import export")
+        return u
+    }
+    if c.lang is .Python {
+        if kind == '(' && (p == '(' || p == ',') && n == '=' && kind_at(c, i + 2) != '=' { u.risk = "keyword"; return u }
+    } else if kind == '{' || kind == '(' {
+        let colon = if n == '?' { kind_at(c, i + 2) } else { n }
+        let double = kind_at(c, i + 2) == ':' && c.lang is .Rust
+        if colon == ':' && !double && (p == '{' || p == ',' || p == '(' || p == ';' || c.toks[i].first) && !says(c, i - 1, "case") { u.risk = "key"; return u }
+        if kind == '{' && (p == '{' || p == ',') && (n == ',' || n == '}') {
+            if c.lang is .Blood | .Rust && is_pattern(c, k) && is_name(c, k - 1) { u.risk = "shadow"; u.short = true; return u }
+            if is_shorthand(c, k, p == '{' && n == '}') { u.short = true }
+        }
+    }
+    if t.member && p != '@' { u.risk = if u.short { "key" } else { "bare" } }
+    u
+}
+
+fn in_hole(holes: Vec<Hole>, at: u64) -> bool {
+    for h in holes { if at >= h.from && at < h.to { return true } }
+    false
+}
+
+/// Adds the uses in `src`, which begins at offset `base` of the file, and goes into the code inside its strings.
+fn collect_uses(src: [u8], lang: Lang, base: u64, t: Target, mut out: Vec<Use>) -> Code {
+    let c = read_code(src, lang)
+    for i in 0..c.toks.len() { if says(c, i, t.name) && !is_prefix(c, i) { out.push(judge(c, i, base, t)) } }
+    for at in matches(src, 0, src.len(), t.name, true) {
+        let end = at + t.name.len()
+        if c.text[at] != TEXT && c.text[at] != NOTE { continue }
+        if (at > 0 && word_byte(src[at - 1])) || (end < src.len() && word_byte(src[end])) || in_hole(c.holes, at) { continue }
+        let whole = at > 0 && end < src.len() && src[at - 1] == src[end] && (src[end] == '"' || src[end] == '\'' || src[end] == '`')
+        out.push(Use { at: base + at, end: base + end, risk: if c.text[at] == NOTE { "comment" } else if whole { "string" } else { "text" } })
+    }
+    for h in c.holes { let _ = collect_uses(src[h.from..h.to], lang, base + h.from, t, mut out) }
+    c
+}
+
+/// Every place of the name, in order. A new binding makes all uses in its scope uncertain: the declaration around it, or
+/// the whole file when there is none.
+fn uses_of(src: [u8], lang: Lang, t: Target, decls: Vec<Symbol>) -> Vec<Use> {
+    let out: Vec<Use> = []
+    let c = collect_uses(src, lang, 0, t, mut out)
+    out.sort_by { (a: Use, b: Use) -> Ordering => a.at.cmp(b.at) }
+    let scopes: Vec<(u64, u64)> = []
+    for u in out {
+        if u.risk != "shadow" { continue }
+        let from: u64 = 0
+        let to = src.len()
+        for s in decls { if s.from < u.at && s.to >= u.end && s.to - s.from < to - from && s.kind != "var" && s.kind != "const" { from = s.from; to = s.to } }
+        scopes.push((from, to))
+    }
+    for u in mut out {
+        if u.risk != "" || t.declared.contains(u.at) || t.member { continue }
+        for s in scopes { if u.at >= s.0 && u.end <= s.1 { u.risk = "shadow" } }
+    }
+    for u in mut out { if u.risk == "receiver" && has_owner(c, u, t, decls) { u.risk = "" } }
+    for u in mut out { if is_other(u, lang, t, decls) { u.risk = "other" } }
+    out
+}
+
+/// Places that cannot mean the declaration at all, so that nobody has to look at them. A member needs its dot, except
+/// in the body of a Python class and where JavaScript takes an object apart.
+fn is_other(u: Use, lang: Lang, t: Target, decls: Vec<Symbol>) -> bool {
+    if u.risk == "keyword" { return true }
+    if u.risk == "key" { return !t.member || !(lang is .Script) }
+    if !t.member || (u.risk != "bare" && u.risk != "shadow") || (lang is .Script && u.short) || lang is .Rust { return false }
+    if !(lang is .Python) { return true }
+    let kind: str = ""
+    let size = ~0u64
+    for d in decls { if d.from <= u.at && d.to >= u.end && d.to - d.from < size { size = d.to - d.from; kind = d.kind.clone() } }
+    kind != "class"
+}
+
+fn risk_text(code: str, name: str) -> str {
+    match code {
+        "shadow" => "$name is also a local name here",
+        "member" => "$name follows a dot on something that may not be the declaration",
+        "receiver" => "$name follows a dot on something whose type is not known here",
+        "bare" => "$name stands alone, but it is declared as a member",
+        "key" => "$name is a field name here",
+        "jsx_text" => "$name looks like text between tags",
+        "string" => "a string holds exactly $name, and code may look it up by that string",
+        "text" => "a string mentions $name",
+        "comment" => "a comment mentions $name",
+        _ => "$name",
+    }
+}
+
+const WORDS_SCRIPT: str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static await implements interface package private protected public"
+const WORDS_PYTHON: str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield"
+const WORDS_BLOOD: str = "fn let const pub priv struct enum union trait service layer bundle type impl test namespace linear extern shareable if else match while loop for in is return break continue fail try catch provide needs fails ensures requires defer errdefer move mut view true false region recur scope fork race all"
+const WORDS_RUST: str = "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while"
+const WORDS_GO: str = "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"
+const WORDS_C: str = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while"
+const WORDS_SHELL: str = "if then else elif fi case esac for while until do done in function select time"
+
+/// A keyword cannot name anything.
+fn is_keyword(lang: Lang, name: str) -> bool {
+    let words = match lang {
+        .Script => WORDS_SCRIPT, .Python => WORDS_PYTHON, .Blood => WORDS_BLOOD, .Rust => WORDS_RUST, .Go => WORDS_GO, .C => WORDS_C,
+        .Shell => WORDS_SHELL, .Toml => "",
+    }
+    has_word(words, name)
+}

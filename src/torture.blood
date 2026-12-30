@@ -474,7 +474,8 @@ fn over_mcp(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.I
 
 fn usage_errors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     c.put("a", "1\n")?
-    for op in ["create", "replace", "lines", "batch", "mcp", "replace-symbol", "delete-symbol", "after-symbol", "before-symbol", "append-to-symbol", "undo", "symbol", "rename", "torture-check"] {
+    for op in ["create", "replace", "lines", "batch", "mcp", "replace-symbol", "delete-symbol", "after-symbol", "before-symbol", "append-to-symbol", "undo", "symbol", "rename", "torture-check",
+        "add-import", "remove-import", "rename-symbol", "propagate-param", "move-block", "edit-table-cell", "split-string", "scratch"] {
         let help = c.want(0, "Usage: bedit $op", [op.clone(), "--help"])?
         c.expect(help.err == "" && help.out.contains("--json"), "the help of $op")
         let _ = c.want(2, "unknown flag --bogus", [op.clone(), "a", "--bogus"])?
@@ -917,7 +918,10 @@ fn identical_metadata(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Lib
     }
 }
 
-const CHECKS: [str; 50] = [
+/// Its place in `CHECKS`. The numbers of the checks behind it are in the documents.
+const SPEED: u64 = 50
+
+const CHECKS: [str; 57] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
@@ -929,6 +933,8 @@ const CHECKS: [str; 50] = [
     "large replace and overwrite", "MCP previews after large requests", "bare Git worktrees",
     "whole symbols over CLI and MCP", "multi-file rename", "one descriptor per folder", "same metadata, different bytes",
     "minimal diffs and visible whitespace", "guarded batches and undo", "doc-aware insertions", "titles, headers and shebangs", "MCP receipt parity",
+    "speed", "imports in Python, TypeScript and Blood packages", "repository rename with undo and guards", "parameters and moved blocks",
+    "table cells, split strings and mirrors", "scratch files and their handles", "new MCP tools match the command line",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -943,7 +949,8 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         33 => worktree_mcp(mut c)?, 34 => invalid_fields(mut c)?, 35 => input_refusals(mut c)?, 36 => hint_details(mut c)?,
         37 => generic_members(mut c)?, 38 => large_edits(mut c)?, 39 => mcp_previews(mut c)?, 40 => bare_worktrees(mut c)?,
         41 => whole_symbols(mut c)?, 42 => rename_files(mut c)?, 43 => pinned_batch(mut c)?, 44 => identical_metadata(mut c)?,
-        45 => minimal_diff(mut c)?, 46 => mixed_undo(mut c)?, 47 => doc_edits(mut c)?, 48 => title_edits(mut c)?, 49 => receipt_mcp(mut c)?, _ => {},
+        45 => minimal_diff(mut c)?, 46 => mixed_undo(mut c)?, 47 => doc_edits(mut c)?, 48 => title_edits(mut c)?, 49 => receipt_mcp(mut c)?,
+        51 => import_edits(mut c)?, 52 => { repository_rename(mut c)?; wide_rename(mut c)? }, 53 => parameters_and_moves(mut c)?, 54 => tables_strings_mirrors(mut c)?, 55 => scratch_life(mut c)?, 56 => new_tools(mut c)?, _ => {},
     }
 }
 
@@ -954,18 +961,18 @@ fn torture(json: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
     let exe = std.sys.Process.self_path()?
     let failed: Vec<str> = []
     let speed_note: str = ""
-    for i in 0..=CHECKS.len() {
+    for i in 0..CHECKS.len() {
         let tmp = std.r#test.TempDir.with_prefix("bedit")?
         defer std.r#test.TempDir.close(move tmp)?
         let c = Case { exe: exe.clone(), dir: tmp.path().clone() }
-        let name = if i < CHECKS.len() { CHECKS[i] } else { "speed" }
-        try { if i < CHECKS.len() { run_check(i, mut c)? } else { speed_note = speed(mut c)? } } catch {
+        let name = CHECKS[i]
+        try { if i != SPEED { run_check(i, mut c)? } else { speed_note = speed(mut c)? } } catch {
             std.sys.IoError { path, kind } => c.expect(false, "${kind.message()} at $path")
         }
         if c.wrong != "" { failed.push("$name: ${c.wrong}") }
-        if !json { std.sys.Stdio.write_out("${if c.wrong == "" { "ok  " } else { "FAIL" }} ${i + 1} $name${if i == CHECKS.len() { ": $speed_note" } else { "" }}${if c.wrong == "" { "" } else { "\n     ${c.wrong}" }}\n")? }
+        if !json { std.sys.Stdio.write_out("${if c.wrong == "" { "ok  " } else { "FAIL" }} ${i + 1} $name${if i == SPEED { ": $speed_note" } else { "" }}${if c.wrong == "" { "" } else { "\n     ${c.wrong}" }}\n")? }
     }
-    let total = CHECKS.len() + 1
+    let total = CHECKS.len()
     let passed = total - failed.len()
     let ok = failed.len() == 0
     std.sys.Stdio.write_out(if json { "${std.json.encode(SuiteJson { ok, passed, total, failed, speed: speed_note })}\n" } else { "$passed/$total checks passed\n" })?

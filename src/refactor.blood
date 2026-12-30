@@ -1,0 +1,291 @@
+namespace bedit
+
+// Edits that need more than one file or more than one place. Each one becomes byte ranges that are bound to the hash of
+// the version they were worked out from, and then a single transaction. Nothing here writes.
+
+/// What to do with a place that may mean something else.
+@derive(Copy, Eq)
+enum Risky { Refuse, Skip, Members, Rename }
+
+/// `members` takes calls on objects whose type is not known, and nothing else that is uncertain.
+fn Risky.takes(r: Risky, u: Use) -> bool { u.risk == "" || r is .Rename || (r is .Members && u.risk == "receiver") }
+fn Risky.blocks(r: Risky) -> bool { r is .Refuse | .Members }
+
+struct Plan { edits: Vec<Edit>, warnings: Vec<Warning> = [], found: Option<Found> = .None }
+
+const MAX_WARNINGS: u64 = 200
+const MAX_PLACES: u64 = 8
+
+fn risky_of(word: str) -> Risky fails { Refusal } {
+    match word {
+        "" | "refuse" => .Refuse, "skip" => .Skip, "members" => .Members, "rename" => .Rename,
+        _ => fail usage("risky takes refuse, skip, members or rename"),
+    }
+}
+
+fn warn(mut p: Plan, code: str, message: str, file: str, line: u64, blocking: bool) {
+    p.warnings.push(Warning { code: code.clone(), message: message.clone(), file: file.clone(), line: if line > 0 { .Some(line) } else { .None }, blocking })
+}
+
+fn spans_edit(path: str, sha256: str, spans: Vec<Span>) -> Edit { Edit { file: path.clone(), op: .Spans, sha256: sha256.clone(), spans: spans.clone() } }
+
+/// Runs a plan. A blocking warning refuses a write, and a dry run shows it.
+fn run_plan(a: Access, move p: Plan, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    let Plan { edits, warnings, found } = move p
+    warnings.sort_by { (x: Warning, y: Warning) -> Ordering => y.blocking.cmp(x.blocking) }
+    let total = warnings.len()
+    if !opt.dry {
+        let errors = [Refusal { file: w.file.clone(), edit: 0, lines: if w.line is .Some(n) { [n] } else { [] }, ..Refusal.new("risky", "${if w.line is .Some(n) { "line $n: " } else { "" }}${w.message}") } for w in warnings if w.blocking]
+        if errors.len() > 0 {
+            errors[errors.len() - 1].message.push(". Look at --dry-run, then narrow the scope or choose --risky skip, members (calls on unknown types) or rename (all)")
+            fail Rejected { errors, checked: 1 }
+        }
+    }
+    let out = execute(a, edits, opt)?
+    if total > MAX_WARNINGS {
+        warnings.truncate(MAX_WARNINGS)
+        warnings.push(Warning { code: "clipped", message: "${total - MAX_WARNINGS} more warnings" })
+    }
+    out.warnings = warnings
+    out.found = found
+    out
+}
+
+// ---- rename-symbol
+
+struct RenameAsk { old: str, new: str, paths: Vec<str> = [], globs: Vec<str> = [], risky: Risky = .Refuse, comments: bool = false, index_dir: str = "" }
+
+fn last_part(name: str) -> str {
+    match std.bytes.rfind_byte(name, '.') { .Some(dot) => name[dot + 1..].clone(), .None => name.clone() }
+}
+
+fn places_text(scan: Scan, all: Vec<Declared>) -> str {
+    let shown_first = ["${scan.sources[d.source].rel}:${d.line} (${d.full})" for d in all[0..std.num.min(all.len(), MAX_PLACES)]]
+    "${std.text.join(shown_first, ", ")}${if all.len() > MAX_PLACES { " and ${all.len() - MAX_PLACES} more" } else { "" }}"
+}
+
+/// The definitions that a name means, all in one language, and every other declaration of the same last name.
+fn definitions(scan: Scan, want: str, risky: Risky) -> (Vec<Declared>, Vec<Declared>) fails { Refusal } {
+    let name = last_part(want)
+    let all: Vec<Declared> = []
+    for i in 0..scan.sources.len() { for d in declared_in(scan.sources[i], i, name) { all.push(d.clone()) } }
+    let real = [d.clone() for d in all if d.body && scan.sources[d.source].scoped]
+    let tail = ".$want"
+    let chosen = [d.clone() for d in real if d.full == want || d.full.ends_with(tail)]
+    if chosen.is_empty() {
+        if real.len() > 0 { fail Refusal.new("symbol_not_found", "no declaration is named $want. There is ${places_text(scan, real)}") }
+        let broken = [s.rel.clone() for s in scan.sources if s.broken != ""]
+        let why = if broken.len() > 0 { ". Not readable as code: ${std.text.join(broken, ", ")}" } else { ". For a name without a declaration use bedit rename OLD NEW FILE" }
+        fail Refusal.new("symbol_not_found", "no function, type or constant named $want is declared in the ${scan.scanned} files searched$why")
+    }
+    // Another language has names of its own.
+    let lang = scan.sources[chosen[0].source].lang
+    let others = [d.clone() for d in all if d.body && (scan.sources[d.source].lang == lang || scan.sources[d.source].scoped)]
+    if others.len() > 1 && (chosen.len() < real.len() || !(risky is .Rename)) {
+        fail Refusal.new("symbol_ambiguous", "${others.len()} declarations are named $name, and a use does not say which it means: ${places_text(scan, others)}. Narrow with paths or glob to rename in one place only, or take them all with --risky rename")
+    }
+    for d in chosen { if scan.sources[d.source].lang != scan.sources[chosen[0].source].lang { fail Refusal.new("symbol_ambiguous", "$name is declared in several languages: ${places_text(scan, chosen)}. Narrow with paths or glob") } }
+    (chosen, all)
+}
+
+/// The type that declares a member.
+fn holder_of(d: Declared) -> str {
+    let parts = d.full.split(".")
+    if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }
+}
+
+/// The uses of a name in every file of its language.
+struct Traced { source: u64, uses: Vec<Use>, lines: Lines }
+
+fn trace(scan: Scan, chosen: Vec<Declared>, all: Vec<Declared>, name: str) -> Vec<Traced> {
+    let lang = scan.sources[chosen[0].source].lang
+    let member = true
+    let modules: Vec<str> = []
+    for d in chosen { if !d.member { member = false } }
+    for d in chosen {
+        if member { modules.push(holder_of(d)); continue }
+        for m in module_names(scan.sources[d.source]) { modules.push(m.clone()) }
+    }
+    let out: Vec<Traced> = []
+    for i in 0..scan.sources.len() {
+        let s = scan.sources[i]
+        if s.lang != lang || s.broken != "" { continue }
+        let low = std.text.ascii_lower_str(s.rel)
+        let t = Target { name: name.clone(), member, owners: if member { modules.clone() } else { aliases_in(s, modules) }, declared: [d.at for d in all if d.source == i],
+            jsx: low.ends_with("x") || low.ends_with(".js") }
+        out.push(Traced { source: i, uses: uses_of(s.bytes, lang, t, s.decls), lines: Lines.of(s.bytes) })
+    }
+    out
+}
+
+/// Files that hold the name and that this edit does not read as code of the same language.
+fn warn_elsewhere(mut p: Plan, scan: Scan, lang: Lang, name: str) {
+    for s in scan.sources {
+        if s.broken != "" && s.lang == lang { warn(mut p, "unclear", "holds $name but cannot be read as code: ${s.broken}", s.rel, 0, s.scoped); continue }
+        if s.lang != lang { warn(mut p, "other_language", "$name also stands in a file of another language", s.rel, Lines.of(s.bytes).at(first_word(s.bytes, name) ?? 0), false) }
+    }
+    for m in scan.mentions { warn(mut p, "mention", "$name is mentioned here and stays", m.0, m.1, false) }
+    for file in scan.unread { warn(mut p, "unread", "this file could not be searched", file, 0, true) }
+}
+
+fn rename_symbol(a: Access, ask: RenameAsk) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    let want = ask.old.replace("::", ".")
+    let name = last_part(want)
+    if !dotted_name(want) || !identifier(ask.new) { fail usage("rename-symbol needs a name or Outer.inner, and a new ASCII identifier without a dot") }
+    if name == ask.new { fail Refusal.new("no_change", "both names are the same") }
+    let scan = scan_repo(a, scope_of(a, ask.paths, ask.globs)?, name, ask.index_dir)
+    let (chosen, all) = definitions(scan, want, ask.risky)?
+    let lang = scan.sources[chosen[0].source].lang
+    if is_keyword(lang, ask.new) { fail usage("${ask.new} is a keyword of this language") }
+    let p = Plan { edits: [], found: .Some(found_of(scan, all)) }
+    let fresh = Target { name: ask.new.clone(), member: chosen[0].member, owners: if chosen[0].member { [holder_of(d) for d in chosen] } else { [] } }
+    for d in chosen {
+        let twin = "${d.full[0..d.full.len() - name.len()]}${ask.new}"
+        for x in scan.sources[d.source].decls { if d.member && x.name == twin { fail Refusal { file: scan.sources[d.source].rel.clone(), ..Refusal.new("rename_collision", "$twin is already declared") } } }
+    }
+    for t in trace(scan, chosen, all, name) {
+        let s = scan.sources[t.source]
+        let spans: Vec<Span> = []
+        for u in t.uses {
+            if u.risk == "other" { continue }
+            let line = t.lines.at(u.at)
+            if !s.scoped {
+                if u.risk == "" { warn(mut p, "out_of_scope", "a use of $name stays, because this file is outside the paths or glob", s.rel, line, ask.risky.blocks()) }
+                continue
+            }
+            if u.risk == "comment" || u.risk == "text" {
+                if u.risk == "comment" && ask.comments { spans.push(u.renamed(name, ask.new)) }
+                else { warn(mut p, u.risk, "${risk_text(u.risk, name)}. It stays", s.rel, line, false) }
+                continue
+            }
+            if !ask.risky.takes(u) {
+                warn(mut p, u.risk, "${risk_text(u.risk, name)}. It stays", s.rel, line, ask.risky.blocks())
+                continue
+            }
+            spans.push(u.renamed(name, ask.new))
+        }
+        if spans.is_empty() { continue }
+        for u in uses_of(s.bytes, lang, fresh, []) {
+            if u.risk == "" || (u.risk == "shadow" && !fresh.member) {
+                let r = Refusal.new("rename_collision", "${ask.new} already occurs on line ${t.lines.at(u.at)}")
+                r.file = s.rel.clone()
+                r.lines = [t.lines.at(u.at)]
+                fail r
+            }
+        }
+        p.edits.push(spans_edit(s.path, s.sha256, spans))
+    }
+    warn_elsewhere(mut p, scan, lang, name)
+    p
+}
+
+// ---- move-block
+
+struct MoveAsk {
+    file: str, symbol: str = "", line: u64 = 0, start: u64 = 0, end: u64 = 0, sha256: str = "",
+    to: str = "", create: bool = false, mkdir: bool = false,
+    before_line: Option<u64> = .None, after_line: Option<u64> = .None, before_symbol: str = "", after_symbol: str = "", at_end: bool = false,
+}
+
+/// Whether the last line has no line end.
+fn ends_open(src: [u8]) -> bool { src.len() > 0 && src[src.len() - 1] != '\n' }
+
+fn blank_line(src: [u8], lines: Lines, n: u64) -> bool { std.bytes.trim_ascii(line_of(src, lines, n - 1)).is_empty() }
+
+/// The lines `first..=last` of the block, with its documentation and decorators.
+fn block_lines(src: [u8], path: str, lines: Lines, ask: MoveAsk) -> (u64, u64) fails { Refusal } {
+    if ask.symbol == "" {
+        let end = if ask.end == 0 { ask.start } else { ask.end }
+        if ask.start == 0 || end < ask.start { fail usage("name the block: symbol, or start and end") }
+        if end > lines.count() { fail Refusal.new("no_such_line", "line $end does not exist: the file has ${plural(lines.count(), "line")}") }
+        return (ask.start, end)
+    }
+    if ask.start > 0 || ask.end > 0 { fail usage("name the block once: symbol, or start and end") }
+    let s = find_symbol_indexed(src, lines, path, ask.symbol, ask.line)?
+    let first = lines.at(s.from)
+    let (from, to) = symbol_range(src, s)
+    if from != lines.begin(first) || to != lines.end(lines.at(s.to - 1)) { fail usage("the symbol shares a line with other code. Move it by lines") }
+    (lines.at(doc_start(src, lines, first, source_language(path, src) ?? Lang.Blood, true)), lines.at(s.to - 1))
+}
+
+/// The number of lines above the place where the block goes.
+fn place_line(src: [u8], path: str, lines: Lines, ask: MoveAsk) -> u64 fails { Refusal } {
+    let ways: u64 = 0
+    for on in [ask.before_line.is_some(), ask.after_line.is_some(), ask.before_symbol != "", ask.after_symbol != "", ask.at_end] { if on { ways += 1 } }
+    if ways != 1 { fail usage("name the place once: before_line, after_line, before_symbol, after_symbol or at_end") }
+    if ask.at_end { return lines.count() }
+    if ask.before_line == Option.Some(0) { fail usage("lines count from 1") }
+    let line = if ask.before_line is .Some(n) { Option.Some(n - 1) } else { ask.after_line }
+    if line is .Some(n) {
+        if n > lines.count() { fail Refusal.new("no_such_line", "line $n does not exist: the file has ${plural(lines.count(), "line")}") }
+        return n
+    }
+    let s = find_symbol_indexed(src, lines, path, if ask.before_symbol != "" { ask.before_symbol } else { ask.after_symbol }, 0)?
+    if ask.after_symbol != "" { return lines.at(s.to - 1) }
+    lines.at(doc_start(src, lines, lines.at(s.from), source_language(path, src) ?? Lang.Blood, true)) - 1
+}
+
+fn move_block(a: Access, ask: MoveAsk) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    let file = try { load(a, ask.file)? } catch { r => { r.file = ask.file.clone(); fail r } }
+    let sha256 = digest(file.bytes)
+    if ask.sha256 != "" && !sha256.starts_with(std.text.ascii_lower_str(ask.sha256)) { fail Refusal { file: ask.file.clone(), ..Refusal.new("sha256_mismatch", "the file is not the version you read. Expected ${ask.sha256}, found $sha256") } }
+    let src: [u8] = file.bytes
+    let lines = Lines.of(src)
+    let (first, last) = block_lines(src, file.path, lines, ask)?
+    let block = std.text.from_utf8_slice(src[lines.begin(first)..lines.end(last)]) ?? fail Refusal.new("not_text", "the block is not UTF-8 text")
+    // A symbol takes the blank lines behind it along when others stand before it.
+    let gap: u64 = 0
+    let until = last
+    if ask.symbol != "" {
+        while gap < 2 && first > gap + 1 && blank_line(src, lines, first - gap - 1) { gap += 1 }
+        while (gap > 0 || first == 1) && until < lines.count() && blank_line(src, lines, until + 1) { until += 1 }
+        gap = std.num.max(gap, 1)
+    }
+    let cut = Span { from: lines.begin(first), to: lines.end(until), text: [] }
+    if until == lines.count() && gap > 0 && first > 1 {
+        // The last symbol leaves no blank lines at the end.
+        let up = first
+        while up > 1 && blank_line(src, lines, up - 1) { up -= 1 }
+        cut.from = lines.begin(up)
+    }
+    // Lines that leave an unterminated end take the line end before them along, so the end stays as it was.
+    if gap == 0 && until == lines.count() && first > 1 && ends_open(src) {
+        cut.from -= if crlf_at(src, lines, first - 1) { 2 } else { 1 }
+    }
+    let p = Plan { edits: [] }
+    if ask.create {
+        if ask.to == "" || !ask.at_end { fail usage("create needs to, a new file, and at_end") }
+        p.edits.push(spans_edit(file.path, sha256, [cut]))
+        p.edits.push(Edit { file: ask.to.clone(), op: .Create, text: if block.ends_with("\n") { block } else { "$block\n" }, mkdir: ask.mkdir })
+        warn(mut p, "imports", "imports and callers are not updated", ask.to, 0, false)
+        return p
+    }
+    if ask.mkdir { fail usage("mkdir needs create") }
+    let there = if ask.to == "" { file.clone() } else { try { load(a, ask.to)? } catch { r => { r.file = ask.to.clone(); fail r } } }
+    let same = there.path == file.path
+    let old: [u8] = there.bytes
+    let grid = Lines.of(old)
+    let at = place_line(old, there.path, grid, ask)?
+    if same && at + 1 >= first && at <= until { fail Refusal.new("no_change", "the block is already there: lines $first-$last") }
+    if !same && ask.symbol != "" {
+        let name = last_part(ask.symbol)
+        for s in symbols(old, source_language(there.path, old) ?? fail Refusal.new("no_symbols", "the target is no source file that bedit reads. Move the block by lines"))? {
+            if s.name == name { fail Refusal { file: ask.to.clone(), ..Refusal.new("symbol_exists", "$name is already declared on line ${grid.at(s.from)}") } }
+        }
+        warn(mut p, "imports", "imports and callers are not updated", there.rel, 0, false)
+    }
+    let text = block.clone()
+    if gap > 0 {
+        if !text.ends_with("\n") { text.push("\n") }
+        let space = std.text.repeat("\n", gap)
+        // Only as many blank lines as are missing.
+        if at < grid.count() && !blank_line(old, grid, at + 1) { text.push(space) }
+        if at > 0 && !blank_line(old, grid, at) { text = "$space$text" }
+    } else if at == grid.count() && ends_open(old) && text.ends_with("\n") {
+        text = text[0..text.len() - if text.ends_with("\r\n") { 2 } else { 1 }].clone()
+    }
+    let put = plan_lines(old, grid, Edit { file: "", op: .After, end: at, text })?
+    if same { p.edits.push(spans_edit(file.path, sha256, [cut, put])) }
+    else { p.edits.push(spans_edit(file.path, sha256, [cut])); p.edits.push(spans_edit(there.path, digest(old), [put])) }
+    p
+}

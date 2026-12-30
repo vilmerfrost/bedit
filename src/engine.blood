@@ -15,12 +15,22 @@ pub struct FileResult {
     inverse: Vec<Inverse> = [],
 }
 
+/// Something the caller should know. A `blocking` one stops the edit unless the caller chose what to do about it.
+@derive(std.Json)
+pub struct Warning { code: str, message: str, @std.Json(omit_empty) file: str = "", @std.Json(omit_empty) line: Option<u64> = .None, blocking: bool = false }
+
+/// How a repository-wide edit found its files.
+@derive(std.Json)
+pub struct Found { scanned: u64, candidates: u64, from_index: u64, extracted: u64, declarations: Vec<str>, calls: u64 }
+
 @derive(std.Json)
 pub struct Outcome {
     ok: bool = true, dry_run: bool, files: u64 = 0, hunks: u64 = 0, added: u64 = 0, removed: u64 = 0,
     lines_added: u64 = 0, lines_removed: u64 = 0, undo: bool = false,
     results: Vec<FileResult> = [],
     @std.Json(omit_empty) diff: str = "",
+    @std.Json(omit_empty) warnings: Vec<Warning> = [],
+    @std.Json(omit_empty) found: Option<Found> = .None,
 }
 
 @derive(Copy)
@@ -117,6 +127,12 @@ pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.
 
 fn execute(a: Access, edits: Vec<Edit>, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
     let errors: Vec<Refusal> = []
+    let tx = prepare(a, edits, opt, mut errors)
+    finish(move tx, move errors, edits.len())?
+}
+
+/// Reads every file and works out every new version. Nothing is written.
+fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) -> Transaction needs { std.sys.Fs } {
     let groups: Vec<Group> = []
     let by_name = Map.new<str, u64>()
     let by_path = Map.new<str, u64>()
@@ -133,7 +149,7 @@ fn execute(a: Access, edits: Vec<Edit>, opt: Options) -> Outcome needs { std.sys
             }
             if groups[g].edits.len() > 0 {
                 let first = groups[g].edits[0]
-                if e.op is .Create || edits[first].op is .Create {
+                if e.op is .Create | .Remove || edits[first].op is .Create | .Remove {
                     fail Refusal.new("overlap", "edits $first and $i depend on the same create (whole file). Supply the final content once")
                 }
             }
@@ -157,9 +173,10 @@ fn execute(a: Access, edits: Vec<Edit>, opt: Options) -> Outcome needs { std.sys
         let destinations = Set.new<str>()
         let first = g.edits[0]
         let create = edits[first].op is .Create
+        let remove = edits[first].op is .Remove
         for i in g.edits {
             let e = edits[i]
-            if create { break }
+            if create || remove { break }
             try {
                 if e.op is .Rename && !destinations.insert(e.text.clone()) {
                     fail Refusal.new("rename_collision", "another rename in this file already targets ${e.text}")
@@ -179,12 +196,12 @@ fn execute(a: Access, edits: Vec<Edit>, opt: Options) -> Outcome needs { std.sys
         }
         try { settle(mut spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r) } }
         if errors.len() > prior_errors { continue }
-        let bytes = if create { std.bytes.of_str(edits[first].text) } else { rebuild(src, spans) }
+        let bytes = if create { std.bytes.of_str(edits[first].text) } else if remove { [] } else { rebuild(src, spans) }
         let path = g.file.rel.clone()
-        try { record(mut tx, move g, lines, move bytes, opt, create, false)? }
+        try { record(mut tx, move g, lines, move bytes, opt, create, remove)? }
         catch { r => { r.edit = first; r.file = path; errors.push(move r) } }
     }
-    finish(move tx, move errors, edits.len())?
+    tx
 }
 
 fn restore_bytes(r: FileResult, src: [u8]) -> Vec<u8> fails { Refusal } {

@@ -1,12 +1,12 @@
-# CLAUDE.md: `bedit` v1.2.0
+# CLAUDE.md: `bedit` v1.3.0
 
 1. **Rule #1:** use Blood `0.0.28`. Run `blood guide`, `blood guide std`, `blood guide packages` and `blood show <symbol>` before you write Blood code.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines
    or less, writes in `commit.blood` only.
 3. **Doubt is a refusal.** A near match is a hint, never an edit.
-4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`70/70`), a release build, `./bedit torture-check --all` (`51/51`), then
-   `bsynth scan --repo . --json` and `blint check --repo . --pack blood`. No findings. On macOS and on Linux.
-5. [README.md](README.md) and the help text change with the behavior, in the same commit.
+4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`85/85`), a release build, `./bedit torture-check --all` (`57/57`), then
+   `bsynth scan --repo . --json` and `blint check --repo .` with `--pack blood` and `--pack docs`. No findings. On macOS and on Linux.
+5. [README.md](README.md), [STATUS.md](STATUS.md) and the help text change with the behavior, in the same commit.
 6. `create` and `bedit_create` reject links and fence every parent. Use exclusive staging and no-clobber publication by default.
 7. All MCP tools accept per-call `root`. With startup `--root`, allow only configured trees and verified linked worktrees,
    including their subfolders and worktrees of bare repositories.
@@ -14,7 +14,11 @@
    from a dry run to check an existing file on apply. Preserve the result hash separately.
 
 9. `bedit_batch` and CLI `batch` mix creates with edits. A create owns one path. Use `rename` directly or in a batch. Preview lexical renames and review all target files for scope conflicts.
+    For a whole repository use `rename-symbol` and read its `risky:` lines.
 10. Reuse locked folders until cleanup. Always verify displaced bytes after exchange. Line hashes only filter unequal lines.
+11. A new command is a row in `request.blood`. Flags, help, MCP schemas and batch fields come from there. Plans never write: they give hash-bound ranges to `execute`.
+12. `rename-symbol` and `propagate-param` refuse uncertain places by default. An index snapshot is a shortcut, never the list of files to search.
+13. `scratch` touches a file only when its handle, path hash and SHA-256 agree. `clean` also needs an expired handle.
 
 
 ## Edit contract

@@ -19,7 +19,7 @@ pub struct Symbol {
     hidden: bool = false,
 }
 
-struct Code { lang: Lang, text: Vec<u8>, toks: Vec<Tok>, broken: str }
+struct Code { lang: Lang, text: Vec<u8>, toks: Vec<Tok>, broken: str, holes: Vec<Hole> }
 
 fn read_code(src: [u8], lang: Lang) -> Code {
     let m = mask(src, lang)
@@ -60,8 +60,8 @@ fn read_code(src: [u8], lang: Lang) -> Code {
         first = false
     }
     for at in open { if toks[at].kind == '{' { give_up(mut m, "an opening brace is never closed") } }
-    let Mask { broken, out, .. } = move m
-    Code { lang, broken, text: out, toks }
+    let Mask { broken, out, holes, .. } = move m
+    Code { lang, broken, text: out, toks, holes }
 }
 
 fn kind_at(c: Code, i: u64) -> u8 { if i < c.toks.len() { c.toks[i].kind } else { 0 } }

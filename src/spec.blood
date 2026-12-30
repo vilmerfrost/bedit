@@ -100,6 +100,11 @@ fn symbol_op(name: str) -> Option<Op> {
 fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
     let what = "edit $i"
     let op = if v.get_view("op") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if command(op) is .Some(c) { if c.edits_file {
+        let names = c.names().split(" ")
+        let fields = [n.clone() for n in names if !n.starts_with("mirror")]
+        return file_edit(op, Fields.of(v, "$what ($op)", "op ${std.text.join(fields, " ")}")?)?
+    } }
     let by_text = op == "delete" && v.get_view("old").is_some()
     let allowed = match op {
         "create" => "file op content mkdir overwrite sha256",
@@ -111,7 +116,7 @@ fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
         "lines" => "file op start end new sha256",
         "insert" => "file op start end new sha256",
         "delete" => if by_text { "file op old all line symbol sha256 expected_matches" } else { "file op start end sha256" },
-        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\", \"delete\", \"replace-symbol\", \"delete-symbol\", \"after-symbol\", \"before-symbol\", \"append-to-symbol\", \"create\" or \"rename\""),
+        _ => fail usage("$what needs \"op\": \"replace\", \"lines\", \"insert\", \"delete\", \"replace-symbol\", \"delete-symbol\", \"after-symbol\", \"before-symbol\", \"append-to-symbol\", \"create\", \"rename\", \"add-import\", \"remove-import\", \"edit-table-cell\" or \"split-string\""),
     }
     let f = Fields.of(v, "$what ($op)", "$allowed expected_sha256")?
     if op == "create" { return create_edit(f)? }

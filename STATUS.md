@@ -1,0 +1,22 @@
+# bedit Status
+
+- **Version:** `1.3.0`
+- **Toolchain:** Blood `0.0.28`, `bsafe 0.4.0`, `btelemetry 0.4.0` and the first-party package `walk`. No Python.
+- **1.3.0** adds eight commands, each also an MCP tool: `add-import`, `remove-import`, `rename-symbol`, `propagate-param`,
+  `move-block`, `edit-table-cell`, `split-string` and `scratch`. It adds `--mirror`, `--mirror-check` and notes about claims of
+  other checkouts. Twenty creators of one file now always give the losers exit 2. Before, a loser could get exit 3 for a moment.
+- **1.2.0** added receipts and `undo`, declaration edits, exact match counts, syntax checks and per-call MCP roots.
+
+## Gate
+
+The same commands on macOS arm64 and Linux x86_64: 85 unit tests, 57 torture checks, no findings from `blood lint`, `bsynth` or
+`blint`. [AGENTS.md](AGENTS.md) lists them.
+
+## Known limits
+
+- `rename-symbol` and `propagate-param` read code without types. Uncertain places are refused by default. Compile or test
+  after an edit.
+- `bedit` reads the shared index that `bbrain index` writes and never writes one. Without it, the files that hold the name
+  are parsed on each call.
+- `split-string` refuses strings that hold code, such as f-strings with fields.
+- `move-block` does not update imports or callers.

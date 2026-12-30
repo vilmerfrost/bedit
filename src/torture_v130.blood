@@ -1,0 +1,331 @@
+namespace bedit
+
+// Checks 52 to 57: the edits of 1.3.0, run against this binary.
+
+/// The JSON of a call that has to work, or `Null`.
+fn Case.data(mut c: Case, args: Vec<str>) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = c.want(0, "", plus(args, ["--json"]))?
+    std.json.Value.parse(r.out) ?? .Null
+}
+
+fn text_at(v: std.json.Value, key: str) -> str { (v.get(key) ?? .Null).as_str() ?? "" }
+fn first_of(v: std.json.Value, key: str) -> std.json.Value { (v.get(key) ?? .Null).at(0) ?? .Null }
+
+fn import_edits(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let py = "#!/usr/bin/env python3\n\"\"\"Doc.\"\"\"\nimport os\nfrom typing import List\n\nprint(os.name, List)\n"
+    c.put("a.pyi", py)?
+    let _ = c.want(0, "a.pyi: line 4", ["add-import", "a.pyi", "--module", "typing", "--names", "Dict, Any as Every", "--check-syntax"])?
+    let once = py.replace("import List", "import List, Dict, Any as Every")
+    c.same("a.pyi", once)?
+    let _ = c.want(0, "no change", ["add-import", "a.pyi", "--module", "typing", "--names", "Dict, Any as Every"])?
+    c.same("a.pyi", once)?
+    let _ = c.want(2, "already comes from typing on line 4", ["add-import", "a.pyi", "--module", "other", "--names", "Dict"])?
+    let _ = c.want(2, "still used on line 6", ["remove-import", "a.pyi", "--module", "os"])?
+    let _ = c.want(0, "", ["remove-import", "a.pyi", "--module", "typing", "--names", "Dict, Every"])?
+    c.same("a.pyi", py)?
+    let ts = "import { a } from './a'\n\na()\n"
+    c.put("a.ts", ts)?
+    let _ = c.want(0, "", ["add-import", "a.ts", "--module", "./a", "--names", "b"])?
+    let _ = c.want(0, "", ["add-import", "a.ts", "--module", "react", "--default", "React", "--names", "useState"])?
+    c.same("a.ts", "import { a, b } from './a'\nimport React, { useState } from 'react'\n\na()\n")?
+    let _ = c.want(0, "", ["remove-import", "a.ts", "--module", "react"])?
+    let _ = c.want(0, "", ["remove-import", "a.ts", "--module", "./a", "--names", "b"])?
+    c.same("a.ts", ts)?
+    let pkg = "Package {\n    name: \"x\"\n    deps: [\n        Dep { name: \"walk\", source: .Blood }\n    ]\n}\n"
+    c.put("package.blood", pkg)?
+    let add: Vec<str> = ["add-import", "package.blood", "--module", "csv", "--caps", ".Fs"]
+    let _ = c.want(0, "+1 -0", add)?
+    c.same("package.blood", pkg.replace(".Blood }\n", ".Blood }\n        Dep { name: \"csv\", source: .Blood, caps: [.Fs] }\n"))?
+    let _ = c.want(0, "no change", add)?
+    let _ = c.want(2, "already a Dep with other fields", ["add-import", "package.blood", "--module", "csv"])?
+    let _ = c.want(0, "", ["remove-import", "package.blood", "--module", "csv"])?
+    c.same("package.blood", pkg)?
+    // In a batch the import and its first use land together, or not at all.
+    c.put("spec", r#"[{"file":"a.pyi","op":"add-import","module":"json"},{"file":"a.pyi","op":"replace","old":"os.name","new":"json"}]"#)?
+    let _ = c.want(0, "", ["batch", "spec"])?
+    c.same("a.pyi", py.replace("List\n\n", "List\nimport json\n\n").replace("os.name", "json"))?
+    c.clean(".")?
+}
+
+const LIB: str = "def load(key, limit=10):\n    \"\"\"load reads a row.\"\"\"\n    # load is slow\n    return key + limit\n"
+const APP: str = "import lib\nfrom lib import load\n\ndef main():\n    print(f\"{load(1)} load\")\n    return load(2, limit=3) + lib.load(4) + loader(5)\n"
+
+fn repository_rename(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("lib.pyi", LIB)?
+    c.put("pkg/app.pyi", APP)?
+    c.put("notes.md", "Call load first.\n")?
+    c.put("other.ts", "load();\n")?
+    c.put(".gitignore", "build/\n")?
+    c.put("build/copy.pyi", "load()\n")?
+    std.sys.Fs.make_dir_all("${c.dir}/.git")?
+    c.put(".env", "load=1\n")?
+    let args: Vec<str> = ["rename-symbol", "load", "fetch"]
+    let dry = c.want(0, "note: lib.pyi:3: a comment mentions load", plus(args, ["--dry-run"]))?
+    c.expect(dry.out.contains("notes.md:1") && dry.out.contains("other.ts:1") && !dry.out.contains("build/") && !dry.out.contains(".env"), "the preview says ${dry.out}")
+    c.same("lib.pyi", LIB)?
+    let done = c.want(0, "\"files\":2,", plus(args, ["--json"]))?
+    c.put("receipt", done.out)?
+    let app = APP.replace("import load", "import fetch").replace("{load(1)}", "{fetch(1)}").replace("return load(", "return fetch(").replace("lib.load", "lib.fetch")
+    c.same("lib.pyi", LIB.replace("def load", "def fetch"))?
+    c.same("pkg/app.pyi", app)?
+    c.same("notes.md", "Call load first.\n")?
+    c.same("build/copy.pyi", "load()\n")?
+    let _ = c.want(0, "2 files", ["undo", "receipt"])?
+    c.same("lib.pyi", LIB)?
+    c.same("pkg/app.pyi", APP)?
+
+    // Places that may mean something else refuse the write, with nothing changed.
+    let risky = "from lib import load\n\ndef f(load):\n    return load(1)\n\nHOOKS = {\"load\": 1}\nx.load()\nload(2)\n"
+    c.put("risky.pyi", risky)?
+    let no = c.want(2, "line 3: load is also a local name here", args)?
+    c.expect(no.err.contains("line 6: a string holds exactly load") && no.err.contains("line 7: load follows a dot"), "a risk is missing: ${no.err}")
+    c.same("lib.pyi", LIB)?
+    c.same("risky.pyi", risky)?
+    let _ = c.want(0, "3 files", plus(args, ["--risky", "skip", "--include-comments"]))?
+    c.same("risky.pyi", risky.replace("import load", "import fetch").replace("\nload(2)", "\nfetch(2)"))?
+    c.expect(c.see("lib.pyi")?.contains("# fetch is slow") && c.see("lib.pyi")?.contains("load reads a row"), "comments and strings")
+    // Outside the paths a use is reported, never forgotten.
+    let _ = c.want(2, "outside the paths or glob", ["rename-symbol", "fetch", "load", "--paths", "lib.pyi"])?
+    let _ = c.want(2, "already occurs", ["rename-symbol", "fetch", "main"])?
+    let _ = c.want(2, "is a keyword", ["rename-symbol", "fetch", "return"])?
+    let _ = c.want(2, "symbol_not_found", ["rename-symbol", "nothing", "x", "--json"])?
+    let _ = c.want(3, "must lie inside", ["rename-symbol", "fetch", "load", "--paths", "/usr"])?
+    // A method on an object of unknown type may be the method of something else.
+    let model = "class Repo:\n    def get(self, key):\n        return key\n"
+    let use = "from model import Repo\n\ndef f(r: Repo, d):\n    return r.get(1) + d.get(2)\n"
+    c.put("kind/model.pyi", model)?
+    c.put("kind/use.pyi", use)?
+    let member: Vec<str> = ["rename-symbol", "Repo.get", "find", "--root", "kind"]
+    let _ = c.want(2, "type is not known", member)?
+    c.same("kind/model.pyi", model)?
+    let _ = c.want(0, "2 files", plus(member, ["--risky", "skip"]))?
+    c.same("kind/use.pyi", use.replace("r.get", "r.find"))?
+    c.put("kind/model.pyi", model)?
+    c.put("kind/use.pyi", use)?
+    let _ = c.want(0, "2 files", plus(member, ["--risky", "members"]))?
+    c.same("kind/use.pyi", use.replace(".get", ".find"))?
+    c.clean(".")?
+    c.clean("pkg")?
+}
+
+/// A thousand files: 500 that use the name and 500 that do not.
+fn wide_rename(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("wide/lib.pyi", LIB)?
+    let filler = std.text.repeat("# a line that names nothing of interest\nvalue = 1\n", 60)
+    for i in 0..1000 { c.put("wide/p${i % 20}/m$i.pyi", if i % 2 == 0 { "from lib import load\nload($i)\n$filler" } else { filler })? }
+    let args: Vec<str> = ["rename-symbol", "load", "fetch", "--root", "wide", "--dry-run", "--json"]
+    let best = ~0u64
+    for _ in 0..3 {
+        let from = std.perf.now_ns()
+        let _ = c.want(0, "\"files\":501,", args)?
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    c.expect(best < 1_000_000_000, "1001 files took ${best / 1_000_000} ms")
+}
+
+fn parameters_and_moves(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    c.put("lib.pyi", LIB)?
+    c.put("pkg/app.pyi", APP)?
+    let rename: Vec<str> = ["propagate-param", "load", "--rename", "limit", "--to", "most"]
+    let r = c.want(0, "\"files\":2,", plus(rename, ["--json"]))?
+    c.put("receipt", r.out)?
+    c.same("lib.pyi", LIB.replace("limit", "most"))?
+    c.same("pkg/app.pyi", APP.replace("limit=3", "most=3"))?
+    let _ = c.want(0, "", ["undo", "receipt"])?
+    c.same("pkg/app.pyi", APP)?
+    // Between the others, in the declaration and in each call.
+    let _ = c.want(2, "needs a value", ["propagate-param", "load", "--add", "strict", "--position", "2"])?
+    c.same("lib.pyi", LIB)?
+    let _ = c.want(0, "2 files", ["propagate-param", "load", "--add", "strict", "--position", "2", "--value", "True"])?
+    c.same("lib.pyi", LIB.replace("(key, limit=10)", "(key, strict, limit=10)"))?
+    c.same("pkg/app.pyi", APP.replace("load(1)", "load(1, True)").replace("load(2, limit=3)", "load(2, limit=3, strict=True)").replace("load(4)", "load(4, True)"))?
+    let _ = c.want(2, "already has a parameter", ["propagate-param", "load", "--add", "strict=1"])?
+    c.put("a.blood", "fn f(a: u64) -> u64 { a }\nfn g() -> u64 { f(1) + f(f(2)) }\n")?
+    let _ = c.want(0, "a.blood", ["propagate-param", "f", "--add", "b: bool", "--value", "true", "--file", "a.blood"])?
+    c.same("a.blood", "fn f(a: u64, b: bool) -> u64 { a }\nfn g() -> u64 { f(1, true) + f(f(2, true), true) }\n")?
+
+    let src = "import os\n\n\n# about one\ndef one():\n    return 1\n\n\ndef two():\n    return 2\n"
+    c.put("m.pyi", src)?
+    let moved = c.want(0, "\"files\":2,", ["move-block", "m.pyi", "--symbol", "one", "--to", "deep/n.pyi", "--create", "--mkdir", "--at-end", "--check-syntax", "--json"])?
+    c.put("receipt", moved.out)?
+    c.same("deep/n.pyi", "# about one\ndef one():\n    return 1\n")?
+    c.expect(!c.see("m.pyi")?.contains("one") && c.see("m.pyi")?.contains("def two"), "the block is still there")
+    let _ = c.want(0, "removed", ["undo", "receipt"])?
+    c.same("m.pyi", src)?
+    c.expect(!std.sys.Fs.exists("${c.dir}/deep/n.pyi")?, "undo left the new file")
+    c.put("list", "1\n2\n3\n4\n5")?
+    let _ = c.want(0, "", ["move-block", "list", "--start", "2", "--end", "3", "--after-line", "5"])?
+    c.same("list", "1\n4\n5\n2\n3")?
+    // The other way the end of the file stays open too.
+    let _ = c.want(0, "", ["move-block", "list", "--start", "4", "--end", "5", "--before-line", "2"])?
+    c.same("list", "1\n2\n3\n4\n5")?
+    let _ = c.want(0, "", ["move-block", "list", "--start", "2", "--end", "3", "--at-end"])?
+    c.same("list", "1\n4\n5\n2\n3")?
+    let _ = c.want(2, "", ["move-block", "list", "--start", "2", "--end", "4", "--after-line", "3"])?
+    let _ = c.want(2, "", ["move-block", "list", "--start", "2", "--to", "none", "--at-end"])?
+    let _ = c.want(3, "", ["move-block", "list", "--start", "2", "--to", "../out", "--at-end", "--create"])?
+    let _ = c.want(4, "", ["move-block", "list", "--start", "2", "--after-line", "4", "--check-sha256", "000000000000"])?
+    c.same("list", "1\n4\n5\n2\n3")?
+    c.clean(".")?
+    c.clean("pkg")?
+}
+
+fn tables_strings_mirrors(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let table = "| Name    | Default | Note   |\n|:--------|--------:|--------|\n| timeout |    10 s | a `\\|` |\n| retries |       3 |        |\n"
+    let one = "# One\n\n## Limits\n\n$table\ntext | with pipe\n"
+    let two = "# Two\n\n$table\nother\n"
+    c.put("A.md", one)?
+    c.put("B.md", two)?
+    let edit: Vec<str> = ["edit-table-cell", "A.md", "--table", "Limits", "--row", "timeout", "--column", "Default", "--new", "9 s"]
+    let _ = c.want(0, "note: B.md:5", plus(edit, ["--mirror-check", "B.md", "--dry-run"]))?
+    let _ = c.want(0, "2 files", plus(edit, ["--mirror", "B.md"]))?
+    c.same("A.md", one.replace("   10 s", "    9 s"))?
+    c.same("B.md", two.replace("   10 s", "    9 s"))?
+    let _ = c.want(0, "no change", edit)?
+    let _ = c.want(2, "timeout", ["edit-table-cell", "A.md", "--row", "none", "--column", "1", "--new", "x"])?
+    // A mirror without the text refuses both files. The older commands take it too.
+    let _ = c.want(2, "cannot be mirrored", ["replace", "A.md", "--old", "# One", "--new", "# 1", "--mirror", "B.md"])?
+    c.expect(c.see("A.md")?.starts_with("# One"), "the first file changed alone")
+    let _ = c.want(0, "2 files", ["lines", "A.md", "--start", "8", "--new", "| retries | 4 | |", "--mirror", "B.md"])?
+    c.expect(c.see("A.md")?.contains("| 4 |") && c.see("B.md")?.contains("| 4 |"), "lines did not mirror")
+    let _ = c.want(3, "", ["replace", "A.md", "--old", "# One", "--new", "# 1", "--mirror", ".env"])?
+
+    // The parts of a string, read back here without the help of the command: what is left of them is the literal.
+    let body = "one two  three \\\\ four \\\" five \\x41\\n six é seven eight nine"
+    c.put("s.pyi", "S = \"$body\"\n")?
+    let _ = c.want(0, "", ["split-string", "s.pyi", "--line", "1", "--width", "16", "--check-syntax"])?
+    let parts = [l.trim() for l in c.see("s.pyi")?.lines() if l.starts_with("    ")]
+    c.expect(parts.len() > 3 && std.text.join([p[1..p.len() - 1].clone() for p in parts], "") == body, "the parts of ${c.see("s.pyi")?}")
+    let raw = "a \\n $$b \"c\" d e f g h i j k l m n o p q r s t u v w x y z"
+    c.put("s.blood", "const S: str = r#\"$raw\"#\n")?
+    let _ = c.want(0, "", ["split-string", "s.blood", "--line", "1", "--width", "16"])?
+    let strips = [l.trim() for l in c.see("s.blood")?.lines() if l.starts_with("    ")]
+    c.expect(strips.len() > 2 && std.text.join([p[3..p.len() - 3].clone() for p in strips], "") == raw, "the parts of ${c.see("s.blood")?}")
+    c.put("s.ts", "const s = `a $${b} c d e f g h i j k l m n o p`;\n")?
+    let _ = c.want(2, "holds code", ["split-string", "s.ts", "--line", "1", "--width", "16"])?
+    c.clean(".")?
+}
+
+fn scratch_life(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let made = c.data(["scratch", "create", "plan.md", "--content", "# Plan\n", "--ttl", "1h"])?
+    let f = first_of(made, "files")
+    let id = text_at(f, "handle_id")
+    let path = ".bedit-scratch/$id-plan.md"
+    c.expect(id.len() == 20 && text_at(f, "sha256") == digest("# Plan\n") && text_at(f, "path_hash").len() == 64 && (f.get("expires_epoch_ms") ?? .Null).as_u64() is .Some(_), "the handle is ${made.encode()}")
+    if c.wrong != "" { return }
+    c.same(path, "# Plan\n")?
+    c.same(".bedit-scratch/.gitignore", "*\n")?
+    let old = first_of(c.data(["scratch", "create", "old.txt", "--content", "old", "--ttl", "1ms"])?, "files")
+    let old_id = text_at(old, "handle_id")
+    // Files of somebody else, also one that looks like a scratch file.
+    c.put(".bedit-scratch/foreign.txt", "keep")?
+    c.put(".bedit-scratch/scr-0123456789abcdef-x.txt", "keep")?
+    let _ = c.want(0, "$old_id", ["scratch", "list"])?
+    for name in ["../x", "a/b", ".hidden", ".env", "id_rsa", "key.pem", ""] {
+        let r = c.bedit(["scratch", "create", name.clone(), "--content", "x"])?
+        c.expect(r.code == 2 || r.code == 3, "scratch took the name $name")
+    }
+
+    let _ = c.want(0, "dry run", ["scratch", "clean", "--dry-run"])?
+    c.expect(std.sys.Fs.exists("${c.dir}/.bedit-scratch/$old_id-old.txt")?, "a dry run removed a file")
+    let cleaned = c.data(["scratch", "clean"])?
+    c.expect((cleaned.get("removed") ?? .Null).as_u64() == Option.Some(1) && !std.sys.Fs.exists("${c.dir}/.bedit-scratch/$old_id-old.txt")?, "clean gave ${cleaned.encode()}")
+    c.same(path, "# Plan\n")?
+    c.same(".bedit-scratch/foreign.txt", "keep")?
+    c.same(".bedit-scratch/scr-0123456789abcdef-x.txt", "keep")?
+
+    // Out of the scratch folder: not over a file, not through a link, not out of the root and not to a secret.
+    c.put("taken", "keep")?
+    std.sys.Fs.make_dir_all("${c.dir}/out")?
+    std.sys.Fs.make_dir_all("${c.dir}/root")?
+    std.sys.Fs.symlink("../out", "${c.dir}/away")?
+    std.sys.Fs.symlink("/tmp", "${c.dir}/far")?
+    for (to, code) in [("../x", 3u8), ("/tmp/x", 3), ("far/x", 3), (".env", 3), (".git/x", 3), ("key.pem", 3), ("taken", 2), ("none/x", 2), (".bedit-scratch/x", 2)] {
+        let _ = c.want(code, "", ["scratch", "move", "--handle", id.clone(), "--to", to.clone()])?
+    }
+    c.same("taken", "keep")?
+    c.same(path, "# Plan\n")?
+    // A file that is not the one of its handle stays, for delete, move and clean alike.
+    c.put(path, "changed")?
+    for op in ["delete", "move"] {
+        let words: Vec<str> = ["scratch", op.clone(), "--handle", id.clone()]
+        let _ = c.want(4, "is not the one", if op == "move" { plus(words, ["--to", "new"]) } else { words })?
+    }
+    c.same(path, "changed")?
+    c.put(path, "# Plan\n")?
+    let _ = c.want(0, "moved", ["scratch", "move", "--handle", id.clone(), "--to", "docs/plan.md", "--mkdir"])?
+    c.same("docs/plan.md", "# Plan\n")?
+    c.expect(!std.sys.Fs.exists("${c.dir}/$path")?, "move left the scratch file")
+    let _ = c.want(2, "no scratch file has the handle", ["scratch", "delete", "--handle", id.clone()])?
+
+    let next = first_of(c.data(["scratch", "create", "b", "--content", "b"])?, "files")
+    let b = text_at(next, "handle_id")
+    // A handle that somebody edits, or copies to another name, proves nothing.
+    let note = ".bedit-scratch/.handles/$b.json"
+    let good = c.see(note)?
+    c.put(note, good.replace("$b-b", "foreign.txt"))?
+    let _ = c.want(2, "", ["scratch", "delete", "--handle", b.clone()])?
+    c.put(".bedit-scratch/.handles/scr-0123456789abcdef.json", good)?
+    let _ = c.want(2, "", ["scratch", "delete", "--handle", "scr-0123456789abcdef"])?
+    c.put(note, good)?
+    let _ = c.want(0, "removed", ["scratch", "delete", "--handle", b.clone()])?
+    c.expect(!std.sys.Fs.exists("${c.dir}/.bedit-scratch/$b-b")? && !std.sys.Fs.exists("${c.dir}/$note")?, "delete left something")
+    c.same(".bedit-scratch/foreign.txt", "keep")?
+    c.same(".bedit-scratch/scr-0123456789abcdef-x.txt", "keep")?
+    // A scratch folder that is a link is no scratch folder.
+    let _ = c.want(3, "", ["scratch", "create", "x", "--content", "x", "--scratch-dir", "far"])?
+    c.clean(".bedit-scratch")?
+}
+
+fn rpc_call(id: u64, tool: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}" }
+
+/// The same edits over MCP: every tool is listed, takes the fields of its schema and gives the bytes of the command line.
+fn new_tools(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let long = "S = \"aaaa bbbb cccc dddd eeee ffff gggg\"\n"
+    let table = "| a | b |\n|---|---|\n| x | 1 |\n"
+    for side in ["cli", "mcp"] {
+        c.put("$side/lib.pyi", LIB)?
+        c.put("$side/app.pyi", APP)?
+        c.put("$side/s.pyi", long)?
+        c.put("$side/t.md", table)?
+        c.put("$side/m", "1\n2\n3\n")?
+    }
+    let calls: [(str, str, str); 7] = [
+        ("add-import", "app.pyi --module json", r#"{"file":"app.pyi","module":"json"}"#),
+        ("remove-import", "app.pyi --module json", r#"{"file":"app.pyi","module":"json"}"#),
+        ("rename-symbol", "load fetch", r#"{"old":"load","new":"fetch"}"#),
+        ("propagate-param", "fetch --rename limit --to most", r#"{"symbol":"fetch","rename":"limit","to":"most"}"#),
+        ("move-block", "m --start 1 --at-end", r#"{"file":"m","start":1,"at_end":true}"#),
+        ("edit-table-cell", "t.md --row x --column 2 --new 22", r#"{"file":"t.md","row":"x","column":2,"new":"22"}"#),
+        ("split-string", "s.pyi --line 1 --width 16", r#"{"file":"s.pyi","line":1,"width":16}"#),
+    ]
+    let frames: Vec<str> = ["{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}"]
+    for i in 0..calls.len() {
+        let (op, words, args) = calls[i]
+        let argv: Vec<str> = [op.clone()]
+        for w in words.split(" ") { argv.push(w.clone()) }
+        let _ = c.want(0, "", plus(argv, ["--root", "cli"]))?
+        frames.push(rpc_call(i + 1, "bedit_${op.replace("-", "_")}", args))
+    }
+    let bogus = frames.len()
+    for op in COMMANDS { frames.push(rpc_call(frames.len(), "bedit_${op.replace("-", "_")}", "{\"bogus\":1}")) }
+    frames.push(rpc_call(frames.len(), "bedit_scratch", r#"{"op":"create","name":"n.txt","content":"é\n"}"#))
+    let rows = mcp_calls(c, "mcp", std.text.join(frames, "\n"))?
+    c.expect(rows.len() == frames.len(), "${rows.len()} answers for ${frames.len()} calls")
+    if c.wrong != "" { return }
+    for op in COMMANDS { c.expect(rows[0].contains("\"name\":\"bedit_${op.replace("-", "_")}\""), "$op is not listed") }
+    for i in 1..bogus { c.expect(rows[i].contains("\"isError\":false") && rows[i].contains("structuredContent"), rows[i]) }
+    for i in bogus..bogus + COMMANDS.len() { c.expect(rows[i].contains("\"isError\":true") && rows[i].contains("unknown field"), rows[i]) }
+    for name in ["lib.pyi", "app.pyi", "s.pyi", "t.md", "m"] { c.same("mcp/$name", c.see("cli/$name")?)? }
+    c.expect(c.see("mcp/app.pyi")?.contains("fetch(2, most=3)"), "the calls changed nothing")
+
+    // The answer of MCP is a receipt, and a handle from MCP works on the command line.
+    let renamed = (std.json.Value.parse(rows[4]) ?? .Null).get("result") ?? .Null
+    c.put("receipt", (renamed.get("structuredContent") ?? .Null).encode())?
+    let _ = c.want(0, "", ["undo", "receipt", "--root", "mcp"])?
+    c.expect(c.see("mcp/app.pyi")?.contains("limit=3"), "undo of the MCP receipt")
+    let made = (std.json.Value.parse(rows[rows.len() - 1]) ?? .Null).get("result") ?? .Null
+    let id = text_at(first_of(made.get("structuredContent") ?? .Null, "files"), "handle_id")
+    let _ = c.want(0, "moved", ["scratch", "move", "--handle", id, "--to", "n.txt", "--root", "mcp"])?
+    c.same("mcp/n.txt", "é\n")?
+}

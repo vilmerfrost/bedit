@@ -1,0 +1,482 @@
+namespace bedit
+
+// Adds and removes imports. An import that is there already is no change, a second meaning for one name is a refusal.
+// Only statements at the top level of the file count. Pure.
+
+/// `name` is what the module calls it, `alias` what this file calls it. `kind`: 'n' a name, 'm' the module, 'd' the
+/// default of a JavaScript module, '*' everything.
+struct Bound { name: str, alias: str = "", kind: u8 = 'n', from: u64 = 0, last: u64 = 0 }
+
+fn Bound.local(b: Bound) -> str {
+    if b.alias != "" { return b.alias.clone() }
+    // `import a.b` binds `a`.
+    if b.kind == 'm' { return b.name[0..b.name.find(".") ?? b.name.len()].clone() }
+    b.name.clone()
+}
+
+/// One statement: tokens `from..=last`.
+struct Import { from: u64, last: u64, module: str, names: Vec<Bound> = [], types: bool = false, open: u64 = NONE, form: str = "" }
+
+fn dotted_name(s: str) -> bool {
+    for part in s.split(".") { if !identifier(part) { return false } }
+    true
+}
+
+/// `a`, `a as b` and `*`.
+fn read_bound(text: str) -> Bound fails { Refusal } {
+    let t = text.trim()
+    if t == "*" { return Bound { name: "*", kind: '*' } }
+    let words = [w.clone() for w in t.split(" ") if w != ""]
+    let ok = words.len() == 1 || (words.len() == 3 && words[1] == "as")
+    if !ok || !identifier(words[0]) || (words.len() == 3 && !identifier(words[2])) { fail usage("expected a name or NAME as ALIAS, not ${std.json.encode(shown(text))}") }
+    Bound { name: words[0].clone(), alias: if words.len() == 3 && words[2] != words[0] { words[2].clone() } else { "" } }
+}
+
+fn python_module(c: Code, from: u64) -> (str, u64) {
+    let j = from
+    let out: str = ""
+    while kind_at(c, j) == '.' { out.push("."); j += 1 }
+    if is_name(c, j) && !says(c, j, "import") { let (name, next) = dotted(c, j); out.push(name); j = next }
+    (out, j)
+}
+
+/// The last token of the logical line that begins at `i`.
+fn python_end(c: Code, i: u64) -> u64 {
+    let j = past(c, i)
+    while j < c.toks.len() && !c.toks[j].first && c.toks[j].kind != ';' { j = past(c, j) }
+    j - 1
+}
+
+fn bound_at(c: Code, j: u64, kind: u8) -> (Bound, u64) {
+    let (name, next) = if kind == 'm' { dotted(c, j) } else { (spell(c, j), j + 1) }
+    let b = Bound { name, kind, from: j, last: next - 1 }
+    if says(c, next, "as") && is_name(c, next + 1) { b.alias = spell(c, next + 1); b.last = next + 1; next += 2 }
+    (b, next)
+}
+
+fn python_imports(c: Code, src: [u8]) -> Vec<Import> {
+    let out: Vec<Import> = []
+    for i in 0..c.toks.len() {
+        let t = c.toks[i]
+        if !t.first || (t.at > 0 && src[t.at - 1] != '\n') || !says_any(c, i, "import from") { continue }
+        let last = python_end(c, i)
+        if says(c, i, "import") {
+            let s = Import { from: i, last, module: "", form: "import" }
+            let j = i + 1
+            while j <= last && is_name(c, j) { let (b, next) = bound_at(c, j, 'm'); s.names.push(b); j = next + 1 }
+            if s.names.len() == 1 { s.module = s.names[0].name.clone() }
+            out.push(move s)
+            continue
+        }
+        let (module, j) = python_module(c, i + 1)
+        if !says(c, j, "import") { continue }
+        let s = Import { from: i, last, module, form: "from" }
+        j += 1
+        if kind_at(c, j) == '*' { s.names.push(Bound { name: "*", kind: '*', from: j, last: j }) }
+        if kind_at(c, j) == '(' { s.open = j; j += 1 }
+        while j <= last && is_name(c, j) { let (b, next) = bound_at(c, j, 'n'); s.names.push(b); j = next + 1 }
+        out.push(move s)
+    }
+    out
+}
+
+fn literal_at(c: Code, src: [u8], i: u64) -> str {
+    let t = c.toks[i]
+    if t.end < t.at + 2 { return "" }
+    std.text.from_utf8_lossy(src[t.at + 1..t.end - 1])
+}
+
+fn script_imports(c: Code, src: [u8]) -> Vec<Import> {
+    let out: Vec<Import> = []
+    let i: u64 = 0
+    while i < c.toks.len() {
+        if !says(c, i, "import") || !c.toks[i].first || kind_at(c, i + 1) == '(' || kind_at(c, i + 1) == '.' { i = past(c, i); continue }
+        let s = Import { from: i, last: i, module: "", form: "import" }
+        let j = i + 1
+        if says(c, j, "type") && !says(c, j + 1, "from") && kind_at(c, j + 1) != ',' { s.types = true; j += 1 }
+        while j < c.toks.len() && c.toks[j].kind != '"' && c.toks[j].kind != ';' {
+            if says(c, j, "from") && kind_at(c, j + 1) == '"' { j += 1; break }
+            if c.toks[j].kind == '*' && says(c, j + 1, "as") { s.names.push(Bound { name: "*", alias: spell(c, j + 2), kind: '*', from: j, last: j + 2 }); j += 3; continue }
+            if c.toks[j].kind == '{' {
+                s.open = j
+                let k = j + 1
+                while k < c.toks[j].mate && c.toks[j].mate != NONE {
+                    if says(c, k, "type") && is_name(c, k + 1) && !says(c, k + 1, "as") { k += 1 }
+                    if !is_name(c, k) { k += 1; continue }
+                    let (b, next) = bound_at(c, k, 'n')
+                    s.names.push(b)
+                    k = next
+                }
+                j = past(c, j)
+                continue
+            }
+            if is_name(c, j) { s.names.push(Bound { name: "default", alias: spell(c, j), kind: 'd', from: j, last: j }) }
+            j += 1
+        }
+        if kind_at(c, j) == '"' {
+            s.module = literal_at(c, src, j)
+            s.last = if kind_at(c, j + 1) == ';' { j + 1 } else { j }
+            i = s.last + 1
+            out.push(move s)
+        } else { i = std.num.max(j, i + 1) }
+    }
+    out
+}
+
+/// Where the first import goes: behind a shebang, leading comments, a docstring or directives such as `"use client"`.
+fn import_top(c: Code, src: [u8], lines: Lines) -> u64 {
+    let line: u64 = 1
+    let count = lines.count()
+    while line <= count {
+        let from = lines.begin(line)
+        let at = from
+        while at < lines.end(line) && blank_byte(c.text[at]) { at += 1 }
+        if at >= src.len() || src[from] == '\n' || src[from] == '\r' || (c.text[at] != '\n' && at < lines.end(line)) { break }
+        line += 1
+    }
+    let i: u64 = 0
+    while i < c.toks.len() && c.toks[i].kind == '"' && c.toks[i].first {
+        let next = if kind_at(c, i + 1) == ';' { i + 1 } else { i }
+        if next + 1 < c.toks.len() && !c.toks[next + 1].first { break }
+        line = lines.at(c.toks[next].end - 1) + 1
+        i = next + 1
+        if c.lang is .Python { break }
+    }
+    if line > count { src.len() } else { lines.begin(line) }
+}
+
+fn insert_line(src: [u8], lines: Lines, at: u64, text: str, gap: bool) -> Span {
+    let crlf = lines.count() > 0 && crlf_at(src, lines, lines.at(std.num.min(at, src.len().saturating_sub(1))))
+    let lead = if at > 0 && src[at - 1] != '\n' { "\n" } else { "" }
+    let tail = if gap && at < src.len() && src[at] != '\n' && src[at] != '\r' { "\n\n" } else { "\n" }
+    Span { from: at, to: at, text: fit_ends("$lead$text$tail", crlf) }
+}
+
+/// Adds names to a list in its own style: on the last line, or one for each line.
+fn extend_list(c: Code, src: [u8], lines: Lines, s: Import, text: str) -> Span {
+    if s.names.is_empty() { let at = c.toks[s.open].end; return Span { from: at, to: at, text: std.bytes.of_str(" $text ") } }
+    let last = s.names[0].clone()
+    for b in s.names { if b.kind == 'n' { last = b.clone() } }
+    let at = c.toks[last.last].end
+    let start = last.from
+    // `type A` in a TypeScript list.
+    if start > 0 && says(c, start - 1, "type") && s.open != NONE && start - 1 > s.open { start -= 1 }
+    let sep: str = " "
+    if s.open != NONE && c.toks[start].first {
+        let n = lines.at(c.toks[start].at)
+        let indent = std.text.from_utf8_lossy(src[lines.begin(n)..c.toks[start].at])
+        sep = "${if crlf_at(src, lines, n) { "\r\n" } else { "\n" }}$indent"
+        return Span { from: at, to: at, text: std.bytes.of_str(",$sep${text.replace(", ", ",$sep")}") }
+    }
+    Span { from: at, to: at, text: std.bytes.of_str(",$sep$text") }
+}
+
+fn bound_text(b: Bound) -> str { if b.alias == "" { b.name.clone() } else { "${b.name} as ${b.alias}" } }
+
+fn wanted(e: Edit) -> Vec<Bound> fails { Refusal } {
+    let out: Vec<Bound> = []
+    for text in e.names {
+        let b = read_bound(text)?
+        for x in out { if x.local() == b.local() { fail usage("the name ${b.local()} is there twice") } }
+        out.push(b)
+    }
+    out
+}
+
+/// Drops the names that the file has already. Another meaning for one of them is a refusal.
+fn missing_names(c: Code, all: Vec<Import>, module: str, names: Vec<Bound>, lines: Lines) -> Vec<Bound> fails { Refusal } {
+    let out: Vec<Bound> = []
+    for want in names {
+        let there = false
+        for s in all {
+            for have in s.names {
+                if have.local() != want.local() || (have.kind == '*' && have.alias == "") { continue }
+                let same = have.kind == want.kind && have.name == want.name && (have.kind == 'm' || s.module == module)
+                // `import a.b` and `import a.c` both bind `a`.
+                if have.kind == 'm' && want.kind == 'm' && have.alias == "" && want.alias == "" { if same { there = true }; continue }
+                if same { there = true; continue }
+                let r = Refusal.new("import_conflict", "${want.local()} already comes from ${if have.kind == 'm' { have.name } else { s.module }} on line ${lines.at(c.toks[s.from].at)}")
+                r.lines = [lines.at(c.toks[s.from].at)]
+                fail r
+            }
+            if want.kind == 'n' && s.module == module { for have in s.names { if have.kind == '*' && have.alias == "" { there = true } } }
+        }
+        if !there { out.push(want.clone()) }
+    }
+    out
+}
+
+/// A function or class of this file with the same name would hide the import, or the import would hide it.
+fn no_declaration(c: Code, src: [u8], lines: Lines, names: Vec<Bound>) fails { Refusal } {
+    let decls = declarations(c, src) ?? []
+    for b in names {
+        for d in decls {
+            if d.hidden || !kind_is_code(d.kind) || d.name != b.local() { continue }
+            let r = Refusal.new("import_conflict", "${b.local()} is already declared in this file on line ${lines.at(d.from)}")
+            r.lines = [lines.at(d.from)]
+            fail r
+        }
+    }
+}
+
+fn add_python(c: Code, src: [u8], lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    let bare = without_lead(e.module, '.')
+    if (bare == "" && e.names.is_empty()) || (bare != "" && !dotted_name(bare)) { fail usage("module must be a Python module such as a.b or .b") }
+    if e.names.is_empty() && bare != e.module { fail usage("a relative import needs names") }
+    if e.default_name != "" || e.types { fail usage("default and type_only are for JavaScript and TypeScript") }
+    let all = python_imports(c, src)
+    let names: Vec<Bound> = if e.names.is_empty() { [Bound { name: e.module.clone(), alias: e.alias.clone(), kind: 'm' }] } else { wanted(e)? }
+    if !e.names.is_empty() && e.alias != "" { fail usage("alias belongs to a module. Write NAME as ALIAS in names") }
+    if e.alias != "" && !identifier(e.alias) { fail usage("alias is not an identifier") }
+    let todo = missing_names(c, all, e.module, names, lines)?
+    no_declaration(c, src, lines, todo)?
+    if todo.is_empty() { return [] }
+    let text = std.text.join([bound_text(b) for b in todo], ", ")
+    if todo[0].kind == 'n' {
+        for s in all {
+            if s.form == "from" && s.module == e.module && !s.names.is_empty() && s.names[0].kind == 'n' { return [extend_list(c, src, lines, s, text)] }
+        }
+    }
+    let line = if todo[0].kind == 'm' { "import $text" } else { "from ${e.module} import $text" }
+    if e.module == "__future__" || all.is_empty() { return [insert_line(src, lines, import_top(c, src, lines), line, all.is_empty())] }
+    // Stay in the block at the top: a later import may follow code that it needs.
+    let last = all[0].clone()
+    for s in all { if s.from == last.last + 1 || (s.from == last.last + 2 && kind_at(c, last.last + 1) == ';') { last = s.clone() } }
+    [insert_line(src, lines, lines.end(lines.at(c.toks[last.last].end - 1)), line, false)]
+}
+
+fn add_script(c: Code, src: [u8], lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    for b in std.bytes.of_str(e.module) { if b == '"' || b == '\'' || b == '\\' || b < ' ' { fail usage("module holds a quote, a backslash or a control character") } }
+    let all = script_imports(c, src)
+    let names = wanted(e)?
+    if e.alias != "" { if !names.is_empty() || !identifier(e.alias) { fail usage("alias imports the whole module: import * as ALIAS. Leave names out") }; names.push(Bound { name: "*", alias: e.alias.clone(), kind: '*' }) }
+    for b in names { if b.kind == '*' && b.alias == "" { fail usage("use alias for import * as ALIAS") } }
+    if e.default_name != "" {
+        if !identifier(e.default_name) { fail usage("default is not an identifier") }
+        names.push(Bound { name: "default", alias: e.default_name.clone(), kind: 'd' })
+    }
+    if names.is_empty() { for s in all { if s.module == e.module { return [] } } }
+    let todo = missing_names(c, all, e.module, names, lines)?
+    no_declaration(c, src, lines, todo)?
+    if todo.is_empty() && !names.is_empty() { return [] }
+    let listed = [bound_text(b) for b in todo if b.kind == 'n']
+    if listed.len() == todo.len() && listed.len() > 0 {
+        for s in all {
+            if s.module == e.module && s.types == e.types && s.open != NONE { return [extend_list(c, src, lines, s, std.text.join(listed, ", "))] }
+        }
+    }
+    let parts: Vec<str> = []
+    for b in todo { if b.kind == 'd' { parts.push(b.alias.clone()) } }
+    for b in todo { if b.kind == '*' { parts.push("* as ${b.alias}") } }
+    if listed.len() > 0 { parts.push("{ ${std.text.join(listed, ", ")} }") }
+    // The style of the last import, else of the file.
+    let quote: str = if std.bytes.count_byte(src, '\'') > std.bytes.count_byte(src, '"') { "'" } else { "\"" }
+    let semi: str = if all.is_empty() && !std.text.from_utf8_lossy(src).contains(";\n") && src.len() > 0 { "" } else { ";" }
+    if all.len() > 0 {
+        let end = c.toks[all[all.len() - 1].last]
+        semi = if end.kind == ';' { ";" } else { "" }
+        let text = if end.kind == ';' { c.toks[all[all.len() - 1].last - 1] } else { end }
+        quote = if src[text.at] == '\'' { "'" } else { "\"" }
+    }
+    let from = if parts.is_empty() { "" } else { "${if e.types { "type " } else { "" }}${std.text.join(parts, ", ")} from " }
+    let line = "import $from$quote${e.module}$quote$semi"
+    if all.is_empty() { return [insert_line(src, lines, import_top(c, src, lines), line, true)] }
+    [insert_line(src, lines, lines.end(lines.at(c.toks[all[all.len() - 1].last].end - 1)), line, false)]
+}
+
+/// Whole lines when nothing else is on them.
+fn line_span(src: [u8], from: u64, to: u64) -> Span {
+    let a = from
+    let b = to
+    while a > 0 && (src[a - 1] == ' ' || src[a - 1] == '\t') { a -= 1 }
+    while b < src.len() && (src[b] == ' ' || src[b] == '\t' || src[b] == '\r') { b += 1 }
+    if (a > 0 && src[a - 1] != '\n') || (b < src.len() && src[b] != '\n') { return Span { from, to, text: [] } }
+    Span { from: a, to: std.num.min(b + 1, src.len()), text: [] }
+}
+
+/// Takes item `at` with one of its commas out of a list, and its line when it stands alone.
+fn drop_item(c: Code, src: [u8], from: u64, last: u64) -> Span {
+    let a = c.toks[from].at
+    let b = c.toks[last].end
+    if kind_at(c, last + 1) == ',' {
+        b = c.toks[last + 1].end
+        if c.toks[from].first && (last + 2 >= c.toks.len() || c.toks[last + 2].first) { return line_span(src, a, b) }
+        while b < src.len() && src[b] == ' ' { b += 1 }
+        return Span { from: a, to: b, text: [] }
+    }
+    // Blood lists may leave the commas out: the line goes too.
+    if c.toks[from].first && kind_at(c, from.saturating_sub(1)) != ',' && (last + 1 >= c.toks.len() || c.toks[last + 1].first) { return line_span(src, a, b) }
+    if from > 0 && c.toks[from - 1].kind == ',' { return Span { from: c.toks[from - 1].at, to: b, text: [] } }
+    Span { from: a, to: b, text: [] }
+}
+
+fn is_used(src: [u8], lang: Lang, name: str, skip: Vec<Import>, c: Code) -> Option<u64> {
+    for u in uses_of(src, lang, Target { name: name.clone() }, []) {
+        if u.risk == "member" || u.risk == "key" || u.risk == "other" || u.risk == "comment" || u.risk == "text" { continue }
+        let inside = false
+        for s in skip { if u.at >= c.toks[s.from].at && u.end <= c.toks[s.last].end { inside = true } }
+        if !inside { return .Some(u.at) }
+    }
+    .None
+}
+
+fn remove_import(c: Code, src: [u8], lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    let all = if c.lang is .Python { python_imports(c, src) } else { script_imports(c, src) }
+    if e.default_name != "" || e.alias != "" || e.types { fail usage("name what to remove in names. A default import goes by its local name") }
+    let asked = [read_bound(n)?.local() for n in e.names]
+    let spans: Vec<Span> = []
+    let gone: Vec<str> = []
+    let others = false
+    for s in all {
+        let hits: Vec<u64> = []
+        for k in 0..s.names.len() {
+            let b = s.names[k]
+            let whole = s.form == "import" && c.lang is .Python
+            if (if whole { b.name != e.module } else { s.module != e.module }) { continue }
+            if asked.is_empty() { if whole || !(c.lang is .Python) || e.all { hits.push(k) } else { others = true }; continue }
+            if asked.contains(b.local()) || asked.contains(b.name) { hits.push(k) }
+        }
+        let bare = s.names.is_empty() && s.module == e.module && asked.is_empty()
+        if hits.is_empty() && !bare { continue }
+        for k in hits { gone.push(s.names[k].local()) }
+        if hits.len() == s.names.len() { spans.push(line_span(src, c.toks[s.from].at, c.toks[s.last].end)); continue }
+        // `import D, { a } from "m"` without all of its braces would leave an empty list.
+        let braced: u64 = 0
+        for b in s.names { if b.kind == 'n' { braced += 1 } }
+        let left = braced
+        for k in hits { if s.names[k].kind == 'n' { left -= 1 } }
+        if !(c.lang is .Python) && s.open != NONE && braced > 0 && left == 0 {
+            spans.push(drop_item(c, src, s.open, c.toks[s.open].mate))
+            for k in hits { if s.names[k].kind != 'n' { spans.push(drop_item(c, src, s.names[k].from, s.names[k].last)) } }
+            continue
+        }
+        for k in hits {
+            let from = s.names[k].from
+            if s.names[k].kind == 'n' && s.open != NONE && from - 1 > s.open && says(c, from - 1, "type") { from -= 1 }
+            // The last items of a list give up the comma before them, the others the one behind.
+            let tail = kind_at(c, s.names[s.names.len() - 1].last + 1) != ','
+            for j in k + 1..s.names.len() { if !hits.contains(j) { tail = false } }
+            if tail && kind_at(c, from.saturating_sub(1)) == ',' { spans.push(Span { from: c.toks[from - 1].at, to: c.toks[s.names[k].last].end, text: [] }); continue }
+            spans.push(drop_item(c, src, from, s.names[k].last))
+        }
+    }
+    if spans.is_empty() && others { fail usage("only names of ${e.module} are imported. List them in names, or use all") }
+    let c_all = all
+    for name in gone {
+        if name == "*" || e.risky == "skip" { continue }
+        if is_used(src, c.lang, name, c_all, c) is .Some(at) {
+            let r = Refusal.new("import_in_use", "$name is still used on line ${lines.at(at)}. Remove the use first, or pass risky skip")
+            r.lines = [lines.at(at)]
+            fail r
+        }
+    }
+    join_spans(mut spans)
+    spans
+}
+
+/// Neighbors in a list can claim the same comma.
+fn join_spans(mut spans: Vec<Span>) {
+    spans.sort_by { (a: Span, b: Span) -> Ordering => a.from.cmp(b.from) }
+    let out: Vec<Span> = []
+    for s in spans {
+        let n = out.len()
+        if n > 0 && s.from <= out[n - 1].to && s.text.is_empty() && out[n - 1].text.is_empty() { out[n - 1].to = std.num.max(out[n - 1].to, s.to); continue }
+        out.push(s.clone())
+    }
+    spans = out
+}
+
+// ---- package.blood
+
+/// The value of `field` in the braces at `open`: its first token, or `NONE`.
+fn field_at(c: Code, open: u64, field: str) -> u64 {
+    if c.toks[open].mate == NONE { return NONE }
+    let j = open + 1
+    while j < c.toks[open].mate { if says(c, j, field) && kind_at(c, j + 1) == ':' { return j + 2 }; j = past(c, j) }
+    NONE
+}
+
+struct BloodDep { from: u64, last: u64, name: str }
+
+fn blood_deps(c: Code, src: [u8], open: u64) -> Vec<BloodDep> {
+    let out: Vec<BloodDep> = []
+    let j = open + 1
+    while j < c.toks[open].mate {
+        if says(c, j, "Dep") && kind_at(c, j + 1) == '{' && c.toks[j + 1].mate != NONE {
+            let name = field_at(c, j + 1, "name")
+            out.push(BloodDep { from: j, last: c.toks[j + 1].mate, name: if name == NONE { "" } else { literal_at(c, src, name) } })
+            j = past(c, j + 1)
+        } else { j = past(c, j) }
+    }
+    out
+}
+
+fn flat(text: [u8]) -> str {
+    let out = squash(text)
+    out.retain { b => b != ',' }
+    std.text.from_utf8_lossy(out)
+}
+
+fn plan_blood(c: Code, src: [u8], lines: Lines, path: str, e: Edit) -> Vec<Span> fails { Refusal } {
+    if (std.path.file_name(path) ?? "") != "package.blood" { fail usage("Blood source has no imports. Name the package.blood that lists the Dep") }
+    if !e.names.is_empty() || e.alias != "" || e.default_name != "" || e.types { fail usage("a Blood Dep takes module, source, caps and allow_ffi") }
+    if !dotted_name(e.module) { fail usage("module must be a package name") }
+    let top: u64 = 1
+    if !says(c, 0, "Package") || kind_at(c, 1) != '{' || c.toks[1].mate == NONE { fail Refusal.new("symbols_unclear", "cannot find Package { .. }") }
+    let list = field_at(c, top, "deps")
+    let deps = if list == NONE || kind_at(c, list) != '[' { [] } else { blood_deps(c, src, list) }
+    if e.op is .RemoveImport {
+        for d in deps { if d.name == e.module { return [drop_item(c, src, d.from, d.last)] } }
+        return []
+    }
+    let source = if e.source == "" { ".Blood" } else { e.source.trim() }
+    let parsed = read_code(source, .Blood)
+    // One value and nothing behind it: `.Name` with or without fields.
+    let whole = parsed.broken == "" && kind_at(parsed, 0) == '.' && is_name(parsed, 1)
+    let after = if kind_at(parsed, 2) == '{' { past(parsed, 2) } else { 2 }
+    if kind_at(parsed, 2) == '{' && parsed.toks[2].mate == NONE { whole = false }
+    if !whole || after != parsed.toks.len() || source.contains("\n") || parsed.text.contains(NOTE) { fail usage("source must be a value such as .Blood or .Git { url: \"..\", rev: \"..\" }") }
+    let caps: Vec<str> = []
+    for cap in e.caps { let name = without_lead(cap.trim(), '.'); if !identifier(name) { fail usage("caps takes names such as .Fs") }; caps.push(".$name") }
+    let fields: Vec<str> = ["name: \"${e.module}\"", "source: $source"]
+    if caps.len() > 0 { fields.push("caps: [${std.text.join(caps, ", ")}]") }
+    if e.allow_ffi { fields.push("allow_ffi: true") }
+    let line = "Dep { ${std.text.join(fields, ", ")} }"
+    for d in deps {
+        if d.name != e.module { continue }
+        if flat(src[c.toks[d.from].at..c.toks[d.last].end]) == flat(line) { return [] }
+        let r = Refusal.new("import_conflict", "${e.module} is already a Dep with other fields on line ${lines.at(c.toks[d.from].at)}")
+        r.lines = [lines.at(c.toks[d.from].at)]
+        fail r
+    }
+    if list == NONE {
+        let close = lines.at(c.toks[c.toks[top].mate].at)
+        return [insert_line(src, lines, lines.begin(close), "    deps: [\n        $line\n    ]", false)]
+    }
+    if deps.is_empty() || !c.toks[deps[deps.len() - 1].from].first {
+        let close = c.toks[c.toks[list].mate].at
+        if deps.is_empty() { return [Span { from: c.toks[list].end, to: close, text: fit_ends("\n        $line\n    ", crlf_at(src, lines, 1)) }] }
+        let end = c.toks[deps[deps.len() - 1].last].end
+        return [Span { from: end, to: end, text: std.bytes.of_str(", $line") }]
+    }
+    let last = deps[deps.len() - 1]
+    let n = lines.at(c.toks[last.from].at)
+    let indent = std.text.from_utf8_lossy(src[lines.begin(n)..c.toks[last.from].at])
+    let wide = lines.at(c.toks[last.last].at) > n
+    let text = if wide { "${indent}Dep {\n${std.text.join(["$indent    $f\n" for f in fields], "")}$indent}" } else { "$indent$line" }
+    let end = lines.end(lines.at(c.toks[last.last].at))
+    let comma = kind_at(c, last.last + 1) == ','
+    [insert_line(src, lines, end, if comma { "$text," } else { text }, false)]
+}
+
+fn plan_import(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    let lang = source_language(path, src) ?? fail Refusal.new("no_symbols", "imports are known in Python, JavaScript, TypeScript and package.blood")
+    let c = read_code(src, lang)
+    if c.broken != "" { fail Refusal.new("symbols_unclear", "cannot read the file: ${c.broken}") }
+    if e.op is .AddImport && e.all { fail usage("all belongs to remove-import") }
+    if !(lang is .Blood) && (e.source != "" || !e.caps.is_empty() || e.allow_ffi) { fail usage("source, caps and allow_ffi belong to package.blood") }
+    if lang is .Blood { return plan_blood(c, src, lines, path, e)? }
+    if !(lang is .Python | .Script) { fail Refusal.new("no_symbols", "imports are known in Python, JavaScript, TypeScript and package.blood") }
+    if e.op is .RemoveImport { return remove_import(c, src, lines, e)? }
+    if lang is .Python { add_python(c, src, lines, e)? } else { add_script(c, src, lines, e)? }
+}

@@ -1,6 +1,6 @@
-# bedit 1.2.0
+# bedit 1.3.0
 
-Create files, edit text, lines or declarations, and rename identifiers across files. One binary, as a command line
+Create files, edit text, lines or declarations, and rename, move and re-parameterize code across a repository. One binary, as a command line
 tool and as an MCP server. Pure Blood `0.0.28`; no Python. macOS (arm64) and Linux (x86_64).
 
 ```sh
@@ -8,12 +8,14 @@ bedit create docs/notes.md --mkdir --content '# Notes'
 bedit replace src/app.ts --symbol Store.save --old 'return null' --new 'return row'
 bedit lines notes.md --insert-after 12 --new 'one more line'
 bedit batch edits.json --dry-run
+bedit rename-symbol loadUser fetchUser --dry-run
 ```
 
 - **A miss tells you what to fix.** It prints the closest lines and how they differ, so the second try works.
 - **`--symbol` replaces context.** The search stays inside one function, class, struct or method.
 - **All or nothing.** A batch is checked in full before the first write. A failed write puts every file back.
 - **No lost work.** A file that changed after it was read is not overwritten.
+- **Doubt is a refusal.** A place that may mean something else stops a rename and is listed. It is never changed in silence.
 - **Secrets are off limits**, for reading and for writing.
 
 ## Install
@@ -32,11 +34,14 @@ As an MCP server, for example in Claude Code:
 claude mcp add bedit -- /path/to/bedit mcp --root /path/to/repo
 ```
 
-The tools are `bedit_create`, `bedit_replace`, `bedit_lines`, `bedit_symbol`, `bedit_batch` and `bedit_undo`.
+The 14 tools are `bedit_create`, `bedit_replace`, `bedit_lines`, `bedit_symbol`, `bedit_batch`, `bedit_undo`,
+`bedit_add_import`, `bedit_remove_import`, `bedit_rename_symbol`, `bedit_propagate_param`, `bedit_move_block`,
+`bedit_edit_table_cell`, `bedit_split_string` and `bedit_scratch`. The last eight take the flags of their commands as
+fields, with `_` in place of `-`.
 Send one JSON-RPC message per line. Blank lines and notifications have no reply.
 If `tools/call` lacks a nonempty string in `params.name`, the server returns error `-32602` with the request ID.
 
-All six tools accept an optional `root` string for one call. Relative roots start at the server's first root.
+All tools accept an optional `root` string for one call. Relative roots start at the server's first root.
 With no startup `--root`, any existing unfenced directory is available. With `--root`, choose that directory,
 a folder inside it, a registered linked Git worktree, or a subfolder of that worktree. Two checkouts of a bare
 repository can select each other. The worktree and Git's registration must
@@ -143,7 +148,7 @@ such as `retryCount` intact. A match can be a reference alone. Multiple recogniz
 of the old name across targets give `symbol_ambiguous`. An existing destination token gives
 `rename_collision`. Either failure stops the entire batch.
 
-This is a lexical edit. It can change unrelated names in different scopes and leave references in
+For a whole repository use [rename-symbol](#rename-symbol). `rename` is a lexical edit of the files that you name. It can change unrelated names in different scopes and leave references in
 masked regions such as string interpolation unchanged. It does not resolve imports, check keywords
 or type-check the result. Review the diff. To guard multiple files, pass each current digest back
 as `sha256` in a batch. For example, the same edits over MCP use the existing tool.
@@ -154,6 +159,127 @@ as `sha256` in a batch. For example, the same edits over MCP use the existing to
   {"file":"src/app.ts","op":"rename","old":"retry","new":"retryOnce"}
 ]}}
 ```
+
+## rename-symbol
+
+```sh
+bedit rename-symbol loadUser fetchUser --dry-run
+bedit rename-symbol Store.save persist --paths src --glob '*.py' --risky skip
+```
+
+Rename a function, type or constant in its declaration and in every file of its language that uses it, in one
+transaction. The command needs no list of files. Code inside f-strings and templates counts. Strings, comments, longer
+names, object keys and keyword arguments stay as they are. `{ old }` becomes `{ old: new }` where it stands for a field.
+
+No type checker runs, so some places are uncertain:
+
+| Place | Example |
+|---|---|
+| A local variable or parameter of the same name, and all uses in its scope | `def f(load): load(1)` |
+| A function behind a dot that does not name its module | `other.load()` |
+| A method on an object whose type the file does not show | `d.get(1)` for `Repo.get` |
+| A string that holds exactly the name | `HOOKS = {"load": 1}` |
+| Text between JSX tags | `<b>Card</b>` |
+| A use outside `--paths` or `--glob` | |
+
+The type of an object is known from an annotation, a constructor call, the class around it or the name of the type.
+Uncertain places refuse the write and are listed with file and line. `--dry-run` shows them beside the diff. Then narrow the
+scope or choose `--risky`:
+
+| `--risky` | Effect |
+|---|---|
+| `refuse` | The default. Any uncertain place stops the edit |
+| `skip` | Change the certain places and report the others |
+| `members` | Also change calls on objects of unknown type. Refuse the rest |
+| `rename` | Change every place in the table |
+
+Mentions in comments, prose and other languages are notes and never stop an edit. `--include-comments` renames
+whole words in comments too. Several declarations of one name, a new name that is taken and a keyword are refused.
+
+Every file that Git does not ignore is searched on each call. If there is a shared index (`snapshot.bidx`, written by
+`bbrain index` to `blood-index/v1` in the common Git directory, or named with `--index-dir`), its facts replace the
+extraction for each file whose hash still agrees. An old snapshot therefore hides nothing.
+
+## propagate-param
+
+```sh
+bedit propagate-param load --add 'limit: int' --value 10 --dry-run
+bedit propagate-param load --rename limit --to max_rows
+```
+
+`--add` puts a parameter into the declaration and `--value` into each call, at `--position N` or at the end. Without
+`--value` the new parameter needs a default. Python calls that name their arguments get
+`name=value`. `--rename` and `--to` change the parameter, its uses in the body and the keyword arguments of Python calls.
+Calls are found as in `rename-symbol`, with the same `--paths`, `--glob` and `--risky`. A call that spreads its
+arguments and a function that is passed on without a call are uncertain too.
+
+## move-block
+
+```sh
+bedit move-block app.py --symbol helper --to util.py --at-end
+bedit move-block notes.md --start 4 --end 9 --after-line 20
+```
+
+Move lines or a declaration with its documentation and decorators, within a file or to another one, in one
+transaction. Name the place with one of `--before-line`, `--after-line`, `--before-symbol`, `--after-symbol` and
+`--at-end`. `--create` makes the target file, with `--mkdir` its folders too. Imports and callers are not updated.
+
+## Imports
+
+```sh
+bedit add-import app.py --module os.path --names 'join, split as cut'
+bedit add-import app.ts --module ./api --names load --default Api
+bedit add-import package.blood --module csv --source .Blood --caps .Fs
+bedit remove-import app.py --module os.path --names join
+```
+
+Names join an existing import of the module, in its style. An import that is there already is no change, and so is
+removing one that is not. A name that already means something else in the file is refused. `remove-import` refuses
+while the name is still used, unless you pass `--risky skip`. JavaScript also takes `--alias` for `import * as` and `--type-only`.
+In `package.blood` the command edits the `Dep` list. Run `blood pkg update` after it.
+
+## edit-table-cell
+
+```sh
+bedit edit-table-cell README.md --table Limits --row timeout --column Default --new '30 s'
+```
+
+Change one cell of a Markdown table and no other byte. `--table`, `--row` and `--column` take a number from 1 or a
+text: the heading above the table, the first cell of the row and the name of the column. Write `=3` for the text `3`.
+Padding keeps an aligned table aligned while the text fits. Pipes in the text are escaped. `--old` guards the old text.
+
+## split-string
+
+`bedit split-string src/help.blood --line 12 --width 100` splits one long literal in Blood, Python, JavaScript or
+TypeScript at spaces and line ends, never inside an escape or a character. The new source is read back, and the edit is
+refused unless the parts hold the same bytes. Strings that hold code, such as f-strings with fields, are refused.
+
+## Mirrors and claims
+
+`--mirror FILE` makes the same change in a second file that shares the text, such as `CLAUDE.md` beside `AGENTS.md`. If the text
+is not there exactly once, neither file changes. `--mirror-check FILE` only reports the difference. Both work with
+`replace`, `lines`, the symbol commands, the import commands, `edit-table-cell` and `split-string`.
+
+When another checkout holds a changed file through `bdiff-live claim --hold`, the answer has a `claim_overlap` note.
+The edit still happens: a claim is advice.
+
+## scratch
+
+```sh
+bedit scratch create plan.md --content '# Plan' --ttl 2h --json
+bedit scratch list
+bedit scratch move --handle scr-0123456789abcdef --to docs/plan.md
+bedit scratch delete --handle scr-0123456789abcdef
+bedit scratch clean
+```
+
+Scratch files stand in `.bedit-scratch` in the root, or in `--scratch-dir`. The folder ignores itself in Git. Each file belongs to
+a handle, a `bsafe.handle` envelope with `handle_id`, `sha256`, `path_hash` and `expires_epoch_ms`. The time to live is 24 hours, or `--ttl`
+from `1ms` to `30d`.
+
+`move` and `delete` need the handle, and the file must still be the one that the handle was made for. `move` stays in the
+root and refuses links, secrets and, without `--overwrite`, existing files. `clean` removes only files whose handle has expired and
+still agrees. A file without a handle is never touched.
 
 ## lines
 
@@ -190,6 +316,10 @@ Use `--delete` to remove the line. It cannot be combined with any text input. MC
 | `delete-symbol` | `symbol` and optional `line` |
 | `rename` | `old` and `new` identifiers, one edit per target file |
 | `lines` | `start`, `end`, `new` |
+| `add-import` | `module`, optional `names`, `alias`, `default`, `type_only`, `source`, `caps` and `allow_ffi` |
+| `remove-import` | `module`, optional `names`, `all` and `risky` |
+| `edit-table-cell` | `row`, `column`, `new`, optional `table` and `old` |
+| `split-string` | `line` and optional `width` |
 | `insert` | `new`, and `start` (before that line) or `end` (after that line, 0 for the top) |
 | `delete` | `start` and `end`, or `old` with `expected_matches`, `all`, `line` or `symbol` |
 
@@ -215,6 +345,7 @@ Pass `dry_run`, `show_whitespace`, `check_syntax` and `outline` at the call leve
 | `--outline` | Include recognized original declarations touched by a change. |
 | `--check-syntax` | Parse JSON and check quote and bracket balance in TOML and recognized code. Extensions ignore case. Skip unrecognized formats such as Markdown and plain text. |
 | `--check-sha256 HASH` | For single-file edits of existing files, require a version by 12 to 64 hex digits. Use `sha256` for existing-file edits in a batch or MCP. |
+| `--mirror FILE`, `--mirror-check FILE` | Make the same change in a second file, or only report where it differs. |
 | `--root DIR` | The folder to stay in. Relative paths then start there. CLI paths start at the working directory inside the enclosing repository. MCP paths start at its root. |
 | `--json` | Answers and errors as one JSON object on standard output. |
 | `--help` | Flags and examples of the command. |
@@ -255,7 +386,7 @@ Use `--root` when needed to reselect the original root.
 |---|---|
 | 0 | Done |
 | 1 | A torture check failed |
-| 2 | Bad flag, invalid receipt, syntax or match count, overlapping edits, missing parent, file already exists, invalid text or size, failed match, ambiguous definition, rename collision, missing file or line, read-only file or folder |
+| 2 | Bad flag, invalid receipt, syntax or match count, overlapping edits, missing parent, file already exists, invalid text or size, failed match, ambiguous definition, rename collision, uncertain place in a rename, import conflict or import still in use, missing value for a new parameter, declaration that the target of a move has already, mirror without the text, failed byte proof, unknown or damaged scratch handle, missing file or line, read-only file or folder |
 | 3 | A secret, `.git`, outside the allowed roots, a forbidden link or a non-regular file |
 | 4 | The file contents or required mode have changed |
 | 5 | The disk failed. The message names any file that could not be put back and where its original is. |
@@ -297,7 +428,8 @@ moment in which another writer's new file could be replaced.
 - `SIGKILL` or a power cut in that moment can leave a batch half done, with the originals in `.bedit-*.tmp`. `bedit` does not
   call `fsync`.
 - The new file belongs to you. Mode bits are kept; ownership by someone else, extended attributes and ACLs are not.
-- Files over 32 MiB are refused. Only `create` can add a file.
+- Files over 32 MiB are refused. Only `create`, `move-block --create` and `scratch` can add a file.
+- `rename-symbol` and `propagate-param` read code without types. Run your compiler or tests after them.
 
 ## Safety
 
@@ -329,6 +461,9 @@ Median of 41 cold processes, start and exit included, as `bedit torture-check --
 | Batch over five files, with `--symbol` | 3.3 ms | 1.7 ms |
 | Peak memory | 2.9 MiB | 2.9 MiB |
 
+`rename-symbol` searches 4,152 files in about 60 ms and a repository of 40 files in about 10 ms on that Mac, process start included. The
+first of these runs, which had to wait for the disk, took 0.6 s.
+
 A call to a running `bedit mcp` skips the process start: a median of 0.28 ms on that Mac and 0.09 ms on that Linux machine.
 The machines are one Apple silicon Mac and one 8-core server, both with other work running, and the files are small. Memory grows with the size of the file.
 
@@ -338,14 +473,14 @@ Each call appends one line to a local file through [btelemetry](https://github.c
 name, time, memory, bytes printed and exit status. Never arguments, paths or text. Nothing leaves the machine.
 `BLOODTOOLS_TELEMETRY=0` turns it off.
 
-`bedit mcp` records `mcp-create`, `mcp-replace`, `mcp-lines`, `mcp-symbol`, `mcp-undo` or `mcp-batch` after each answer, with the time
+`bedit mcp` records `mcp-create`, `mcp-replace`, `mcp-lines`, `mcp-symbol`, `mcp-undo`, `mcp-batch` or `mcp-` and the name of a newer command after each answer, with the time
 of that call, the bytes of its answer line and exit 0, or 1 for an error. The server itself, `tools/list`, unknown tools and
 other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (70 tests), then `./bedit torture-check --all` (51 checks).
-Run `bsynth scan --repo . --json` and `blint check --repo . --pack blood`. Both must report zero findings.
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (85 tests), then `./bedit torture-check --all` (57 checks).
+Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
 

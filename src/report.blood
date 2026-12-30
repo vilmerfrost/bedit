@@ -38,6 +38,12 @@ fn report(o: Outcome, json: bool) -> str {
         } else { out.push_str("${r.file}: $where, sha256 ${r.sha256[0..12]}\n") }
         if !r.symbols.is_empty() { out.push_str("  symbols: ${std.text.join(r.symbols, ", ")}\n") }
     }
+    for i in 0..std.num.min(o.warnings.len(), MAX_SHOWN) {
+        let w = o.warnings[i]
+        let at = if w.line is .Some(n) { "${w.file}:$n: " } else if w.file != "" { "${w.file}: " } else { "" }
+        out.push_str("${if w.blocking { "risky" } else { "note" }}: $at${w.message}\n")
+    }
+    if o.warnings.len() > MAX_SHOWN { out.push_str("${o.warnings.len() - MAX_SHOWN} more notes. Use --json for all\n") }
     if o.dry_run || o.files > 1 { out.push_str("${if o.dry_run { "dry run, nothing written: " } else { "" }}${plural(o.files, "file")}, ${plural(o.hunks, "hunk")}, +${o.added} -${o.removed}\n") }
     std.text.from_utf8_lossy(out)
 }

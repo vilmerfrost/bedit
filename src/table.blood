@@ -1,0 +1,178 @@
+namespace bedit
+
+// Changes one cell of a Markdown table and no other byte. The cell keeps its width when the column is aligned and the
+// new text fits. Pure.
+
+/// `head` and `rows` are line numbers. The delimiter row is `head + 1`.
+struct Table { head: u64, rows: Vec<u64> = [], heading: str = "" }
+
+/// The text between the pipes, as ranges of `line`. An escaped pipe is text.
+fn cells_of(line: [u8]) -> Vec<(u64, u64)> {
+    let end = line.len()
+    while end > 0 && (line[end - 1] == '\n' || line[end - 1] == '\r') { end -= 1 }
+    let from: u64 = 0
+    while from < end && blank_byte(line[from]) { from += 1 }
+    let out: Vec<(u64, u64)> = []
+    if from < end && line[from] == '|' { from += 1 } else { from = 0 }
+    let i = from
+    while i < end {
+        if line[i] == '\\' { i += 2; continue }
+        if line[i] == '|' { out.push((from, i)); from = i + 1 }
+        i += 1
+    }
+    if out.is_empty() { return out }
+    if std.bytes.trim_ascii(line[std.num.min(from, end)..end]).len() > 0 { out.push((from, end)) }
+    out
+}
+
+fn cell_text(line: [u8], cell: (u64, u64)) -> str { std.text.from_utf8_lossy(std.bytes.trim_ascii(line[cell.0..cell.1])) }
+
+/// How a reader sees the cell: without code marks, bold marks and escapes.
+fn plain_cell(text: str) -> str { text.replace("\\|", "|").replace("`", "").replace("*", "").trim() }
+
+fn is_delimiter(line: [u8], count: u64) -> bool {
+    let cells = cells_of(line)
+    if cells.len() != count || count == 0 { return false }
+    for cell in cells {
+        let t = cell_text(line, cell)
+        let dashes: u64 = 0
+        for i in 0..t.len() {
+            if t.byte(i) == '-' { dashes += 1; continue }
+            if t.byte(i) != ':' || (i > 0 && i + 1 < t.len()) { return false }
+        }
+        if dashes == 0 { return false }
+    }
+    true
+}
+
+fn tables_of(src: [u8], lines: Lines) -> Vec<Table> {
+    let out: Vec<Table> = []
+    let heading: str = ""
+    let fence: u8 = 0
+    let width: u64 = 0
+    let n: u64 = 1
+    while n <= lines.count() {
+        let line = line_of(src, lines, n - 1)
+        let text = std.bytes.trim_ascii(line)
+        n += 1
+        if text.is_empty() { continue }
+        let run: u64 = 0
+        while run < text.len() && text[run] == text[0] { run += 1 }
+        if (text[0] == '`' || text[0] == '~') && run >= 3 {
+            if fence == 0 { fence = text[0]; width = run } else if fence == text[0] && run >= width && run == text.len() { fence = 0 }
+            continue
+        }
+        if fence != 0 { continue }
+        if text[0] == '#' && run <= 6 && run < text.len() && text[run] == ' ' {
+            heading = std.text.from_utf8_lossy(std.bytes.trim_ascii(text[run..]))
+            continue
+        }
+        let cells = cells_of(line)
+        if cells.is_empty() || n > lines.count() || !is_delimiter(line_of(src, lines, n - 1), cells.len()) { continue }
+        let t = Table { head: n - 1, heading: heading.clone() }
+        n += 1
+        while n <= lines.count() && !cells_of(line_of(src, lines, n - 1)).is_empty() { t.rows.push(n); n += 1 }
+        out.push(move t)
+    }
+    out
+}
+
+/// `3` is a place counted from 1. Other text is matched, and `=3` is the text `3`.
+fn place_of(word: str) -> Option<u64> {
+    if word.starts_with("=") { return .None }
+    .Some(std.num.parse_u64(word) ?? return .None)
+}
+
+fn chars(b: [u8]) -> u64 { let n: u64 = 0; for x in b { if (x & 192) != 128 { n += 1 } }; n }
+
+/// The one place whose text is `want`. Several or none is a refusal that shows what there is.
+fn match_one(what: str, texts: Vec<str>, want: str) -> u64 fails { Refusal } {
+    let ask = if want.starts_with("=") { want[1..].clone() } else { want.clone() }
+    let hits = [i for i in 0..texts.len() if texts[i] == ask]
+    if hits.is_empty() { hits = [i for i in 0..texts.len() if plain_cell(texts[i]) == plain_cell(ask)] }
+    if hits.len() == 1 { return hits[0] }
+    if hits.len() > 1 { fail Refusal.new("ambiguous", "${hits.len()} ${what}s are ${std.json.encode(shown(ask))}, at ${std.text.join(["${i + 1}" for i in hits], ", ")}. Name one by its number") }
+    let some = [std.json.encode(shown(texts[i])) for i in 0..std.num.min(texts.len(), 12)]
+    fail Refusal.new("not_found", "no $what is ${std.json.encode(shown(ask))}. There are ${texts.len()}: ${std.text.join(some, ", ")}${if texts.len() > 12 { ", .." } else { "" }}")
+}
+
+fn numbered(what: str, n: u64, count: u64) -> u64 fails { Refusal } {
+    if n == 0 || n > count { fail Refusal.new("not_found", "$what $n does not exist. There are $count, counted from 1") }
+    n - 1
+}
+
+fn pick_table(all: Vec<Table>, want: str) -> u64 fails { Refusal } {
+    if all.is_empty() { fail Refusal.new("not_found", "the file has no Markdown table") }
+    if want == "" { if all.len() == 1 { return 0 }; fail Refusal.new("ambiguous", "the file has ${all.len()} tables. Name one by its number or its heading") }
+    if place_of(want) is .Some(n) { return numbered("table", n, all.len())? }
+    let ask = if want.starts_with("=") { want[1..].clone() } else { without_lead(want, '#').trim() }
+    let hits = [i for i in 0..all.len() if all[i].heading == ask]
+    if hits.len() == 1 { return hits[0] }
+    if hits.len() > 1 { fail Refusal.new("ambiguous", "${hits.len()} tables are under $ask. Use a number: ${std.text.join(["${i + 1}" for i in hits], ", ")}") }
+    fail Refusal.new("not_found", "no table is under the heading ${std.json.encode(shown(ask))}. Tables are under: ${std.text.join([std.json.encode(t.heading) for t in all], ", ")}")
+}
+
+fn plan_cell(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    let lower = std.text.ascii_lower_str(path)
+    if !(lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown")) { fail usage("edit-table-cell needs a Markdown file") }
+    if has_byte(e.text, '\n') || has_byte(e.text, '\r') { fail usage("a table cell cannot hold a line end. Use <br>") }
+    let all = tables_of(src, lines)
+    let t = all[pick_table(all, e.table)?]
+    let head = line_of(src, lines, t.head - 1)
+    let names = [cell_text(head, c) for c in cells_of(head)]
+    let col = match place_of(e.column) { .Some(n) => numbered("column", n, names.len())?, .None => match_one("column", names, e.column)? }
+    let row = if place_of(e.row) is .Some(n) { numbered("row", n, t.rows.len())? } else {
+        // The first column names a row. Look at the other cells only when it does not.
+        let firsts: Vec<str> = []
+        for n in t.rows { let line = line_of(src, lines, n - 1); firsts.push(cell_text(line, cells_of(line)[0])) }
+        match_one("row", firsts, e.row)?
+    }
+    let n = t.rows[row]
+    let line = line_of(src, lines, n - 1)
+    let cells = cells_of(line)
+    if col >= cells.len() { fail Refusal.new("not_found", "row ${row + 1} on line $n has only ${plural(cells.len(), "cell")}") }
+    let (from, to) = cells[col]
+    let raw = line[from..to]
+    let old = cell_text(line, cells[col])
+    if e.old != "" && e.old != old && e.old != plain_cell(old) { fail Refusal.new("not_found", "the cell on line $n holds ${std.json.encode(shown(old))}, not ${std.json.encode(shown(e.old))}") }
+    // An unescaped pipe would add a column.
+    let text = std.bytes.Bytes.new()
+    let new = e.text.trim()
+    for i in 0..new.len() {
+        if new.byte(i) == '|' && !odd_slashes(new, i) { text.push_byte('\\') }
+        text.push_byte(new.byte(i))
+    }
+    if odd_slashes(new, new.len()) { fail usage("a backslash at the end of a cell would escape its pipe") }
+    if std.bytes.cmp(text, old) is .Equal { return [] }
+    let below = line_of(src, lines, t.head)
+    let rule = cells_of(below)[col]
+    let head_cell = cells_of(head)[col]
+    let width = chars(raw)
+    let aligned = width == chars(below[rule.0..rule.1]) && width == chars(head[head_cell.0..head_cell.1])
+    let mark = cell_text(below, rule)
+    let lead: u64 = 0
+    while lead < raw.len() && blank_byte(raw[lead]) { lead += 1 }
+    let trail: u64 = 0
+    while trail < raw.len() - lead && blank_byte(raw[raw.len() - 1 - trail]) { trail += 1 }
+    if old == "" { lead = std.num.min(raw.len(), 1); trail = lead }
+    let size = chars(text)
+    let (before, after) = if aligned && size + std.num.min(lead, 1) + std.num.min(trail, 1) <= width {
+        let spare = width - size
+        if mark.ends_with(":") && mark.starts_with(":") { (spare / 2, spare - spare / 2) }
+        else if mark.ends_with(":") { let right = std.num.min(trail, 1); (spare - right, right) }
+        else { let left = std.num.min(lead, 1); (left, spare - left) }
+    } else { (std.num.min(lead, 1), std.num.min(trail, 1)) }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.text.repeat(" ", before))
+    out.push_bytes(text)
+    out.push_str(std.text.repeat(" ", after))
+    let base = lines.begin(n)
+    [Span { from: base + from, to: base + to, text: out.into_vec() }]
+}
+
+/// Whether an odd number of backslashes ends at `i`.
+fn odd_slashes(s: str, i: u64) -> bool {
+    let k = i
+    while k > 0 && s.byte(k - 1) == '\\' { k -= 1 }
+    (i - k) % 2 == 1
+}

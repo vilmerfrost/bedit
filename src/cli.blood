@@ -1,12 +1,13 @@
 namespace bedit
 
-const VERSION: str = "1.2.0"
+const VERSION: str = "1.3.0"
 
-const HELP: str = r#"bedit 1.2.0: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
+const HELP: str = r#"bedit 1.3.0: atomic edits for agents. Use it in place of sed -i, heredocs and patch.
   bedit create docs/notes.md --mkdir --content '# Notes'
   bedit replace src/app.ts --symbol save --old 'retry(1)' --new 'retry(3)'
   bedit lines notes.md --insert-after 12 --new 'one more line'
   bedit batch edits.json --dry-run
+  bedit rename-symbol loadUser fetchUser --dry-run
 
 Commands
   create         write a new UTF-8 file without replacing an existing name
@@ -18,10 +19,17 @@ Commands
   undo           reverse an applied --json receipt after checking every result hash
   delete-symbol  remove a declaration
   after-symbol   add code after a declaration
-  rename         change an identifier in one or more files
+  rename         change an identifier in the files that you name
+  rename-symbol  rename a declaration and its uses in the whole repository
+  propagate-param  add or rename a parameter, and follow it to the calls
+  move-block     move lines or a declaration, also to another file
+  add-import, remove-import  Python, JavaScript, TypeScript and package.blood
+  edit-table-cell  change one cell of a Markdown table
+  split-string   split a long string, proven to hold the same bytes
+  scratch        create, list, move, clean and delete files that expire
   lines          replace, insert or delete lines by number
   batch          many edits in many files, all or nothing
-  mcp            six tools on standard input and output, including bedit_batch
+  mcp            the same edits as 14 tools on standard input and output
   torture-check  test this binary on this machine
 bedit COMMAND --help explains the flags. bedit --version prints the version.
 Use --name=value for a value starting with -- or equal to -h.
@@ -29,6 +37,7 @@ Use --name=value for a value starting with -- or equal to -h.
 CLI paths stay in the current repository or --root DIR (--repo DIR for create).
 MCP tools accept a per-call root. See bedit mcp --help for worktree access.
 For edits use --check-syntax, --show-whitespace, --outline, --dry-run or --json.
+Use --mirror FILE to make the same change in a second file, such as CLAUDE.md beside AGENTS.md.
 Use --expected-sha256 HASH for a full pre-image guard. Use bedit undo receipt.json to reverse.
 Secrets (.env, *.pem, *.key, ..), .git and links out of the root are off limits.
 
@@ -140,6 +149,9 @@ SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
   replace-symbol may include include_doc_comment (default false). See bedit symbol --help.
   delete-symbol                symbol and optional line
   rename                       old and new identifiers, one edit per file
+  add-import, remove-import    module and names. See bedit add-import --help
+  edit-table-cell              table, row, column, new and optional old
+  split-string                 line and optional width
 Every edit refers to the files as they are now, so line numbers do not shift inside a batch.
 Edits are numbered from 0 in errors. Lines count from 1. Omit unused line, symbol and sha256 fields.
 New text cannot contain NUL. expected_sha256 takes a full digest instead of sha256.
@@ -147,7 +159,9 @@ All edits are checked before the first write, and all failures are reported at o
 When a write fails, every file goes back to what it was.
 "#
 
-const MCP_HELP: str = r#"Serve bedit_create, bedit_replace, bedit_lines, bedit_symbol, bedit_undo and bedit_batch over MCP on standard input and output.
+const MCP_HELP: str = r#"Serve the edits over MCP on standard input and output, as 14 tools: bedit_create, bedit_replace, bedit_lines,
+bedit_symbol, bedit_undo, bedit_batch, bedit_add_import, bedit_remove_import, bedit_rename_symbol, bedit_propagate_param,
+bedit_move_block, bedit_edit_table_cell, bedit_split_string and bedit_scratch.
   bedit mcp --root /path/to/repo
 
 Usage: bedit mcp [--root DIR]... [--json]
@@ -183,6 +197,10 @@ Line and symbol slices use local endings. At unterminated EOF supply a newline t
 Create writes exact content. Replace changes only matched bytes with local endings.
 "#
 
+const MIRROR_HELP: str = r#"  --mirror FILE        make the same change in FILE too, or refuse both
+  --mirror-check FILE  only report where FILE differs from the change
+"#
+
 const TORTURE_HELP: str = r#"Test this binary on this machine, in temporary folders.
   bedit torture-check --all
 
@@ -194,6 +212,7 @@ struct Args { op: str, rest: Vec<str> = [], values: Map<str, str>, flags: Vec<st
 
 /// Flags with a value, then flags without one.
 fn flags_of(op: str) -> (str, str) {
+    if command(op) is .Some(c) { return c.flags() }
     match op {
         "create" => ("--content --root --repo --check-sha256", "--stdin --mkdir --overwrite --dry-run --json --help"),
         "replace" => ("--old --new --expected-matches --line --symbol --check-sha256 --root", "--all --dry-run --json --help"),
@@ -207,12 +226,17 @@ fn flags_of(op: str) -> (str, str) {
     }
 }
 
+/// The older commands that change one file, and so can mirror it.
+fn can_mirror(op: str) -> bool { has_word("replace lines symbol replace-symbol delete-symbol after-symbol before-symbol append-to-symbol", op) }
+
 fn has_word(words: str, w: str) -> bool { w.len() > 0 && words.split(" ").contains(w) }
 
 fn parse(args: Vec<str>) -> Args fails { Refusal } {
     let op = args[0].clone()
     let (valued, plain) = flags_of(op)
-    if op != "mcp" && op != "torture-check" {
+    let own = command(op).is_some()
+    if op != "mcp" && op != "torture-check" && !own {
+        if can_mirror(op) { valued.push(" --mirror --mirror-check") }
         plain.push(" --check-syntax --show-whitespace --outline")
         if op != "batch" && op != "undo" { valued.push(" --expected-sha256") }
         if op == "symbol" { valued.push(" --op") }
@@ -259,6 +283,7 @@ fn parse(args: Vec<str>) -> Args fails { Refusal } {
         if a.op == "delete-symbol" && (a.flags.contains("--stdin") || a.values.contains("--new-file") || a.values.contains("--new")) { fail usage("delete-symbol takes no text") }
         if a.op != "replace-symbol" && a.flags.contains("--include-doc-comment") { fail usage("--include-doc-comment needs replace-symbol") }
     }
+    if own { return a }
     if a.values.lookup("--expected-sha256") is .Some(hash) {
         if hash.len() != 64 || a.values.contains("--check-sha256") { fail usage("--expected-sha256 needs 64 hex digits and cannot be combined with --check-sha256") }
         a.values.insert("--check-sha256", hash.clone())
@@ -346,9 +371,19 @@ fn help_of(op: str) -> str {
     }
 }
 
-fn is_command(op: str) -> bool { has_word("create replace replace-symbol delete-symbol after-symbol before-symbol append-to-symbol symbol undo rename lines batch mcp torture-check", op) }
+/// The other file of `--mirror` and `--mirror-check`.
+fn mirror_from(a: Args) -> Mirror fails { Refusal } {
+    if a.values.lookup("--mirror") == Option.Some("") || a.values.lookup("--mirror-check") == Option.Some("") { fail usage("the mirror needs a file") }
+    let path = a.values.get("--mirror") ?? ""
+    let check = a.values.get("--mirror-check") ?? ""
+    if path != "" && check != "" { fail usage("use --mirror or --mirror-check, never both") }
+    if check != "" { Mirror { path: check, check: true } } else { Mirror { path } }
+}
+
+fn is_command(op: str) -> bool { command(op).is_some() || has_word("create replace replace-symbol delete-symbol after-symbol before-symbol append-to-symbol symbol undo rename lines batch mcp torture-check", op) }
 
 fn check_shape(a: Args) fails { Refusal } {
+    if command(a.op) is .Some(c) { return check_places(a, c)? }
     if a.op == "rename" {
         if a.rest.len() < 3 { fail usage("bedit rename needs OLD NEW FILE [FILE ...]") }
         return
@@ -377,8 +412,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
             if !a.flags.contains("--help") { check_shape(a)? }
             a
         } catch { r => fail Rejected { errors: [r], checked: 0 } }
-        if a.flags.contains("--help") { std.sys.Stdio.write_out(help_of(op))?
+        if a.flags.contains("--help") {
+            if command(op) is .Some(c) { std.sys.Stdio.write_out(c.help())?; return 0 }
+            std.sys.Stdio.write_out(help_of(op))?
             if op != "torture-check" && op != "mcp" {
+                if can_mirror(op) { std.sys.Stdio.write_out(MIRROR_HELP)? }
                 std.sys.Stdio.write_out(COMMON_HELP)?
                 if op != "batch" && op != "undo" { std.sys.Stdio.write_out("  --expected-sha256 HASH  require the full pre-image digest (--check-sha256 accepts 12..64 hex digits)\n")? }
             }
@@ -386,6 +424,12 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
         let access = try { Access.open(a.roots, op == "mcp")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
         if op == "mcp" { serve(access)?; return 0 }
         let opt = Options { dry: a.flags.contains("--dry-run"), visible: a.flags.contains("--show-whitespace"), syntax: a.flags.contains("--check-syntax"), outline: a.flags.contains("--outline") }
+        if command(op) is .Some(c) {
+            let f = try { request_fields(a, c)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
+            let answer = perform(access, op, f, opt)?
+            std.sys.Stdio.write_out(if json { "${answer.data}\n" } else { answer.text })?
+            return 0
+        }
         let done = if op == "undo" {
             let text = try {
                 if a.rest[0] == "-" {
@@ -394,7 +438,10 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
                 } else { read_bounded_input(a.rest[0], MAX_RECEIPT)? }
             } catch { r => fail Rejected { errors: [r], checked: 0 } }
             reverse_receipt(access, text, opt)?
-        } else { execute(access, edits_from(a)?, opt)? }
+        } else {
+            let mirror = try { mirror_from(a)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
+            run_edits(access, edits_from(a)?, mirror, opt)?
+        }
         std.sys.Stdio.write_out(report(done, json))?
         0
     } catch {

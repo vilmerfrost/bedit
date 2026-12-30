@@ -1,0 +1,247 @@
+namespace bedit
+
+// Scratch files with an owner. Every file has a handle: an envelope of `bsafe.handle` that names the file, its hash and
+// the time it expires. A file without a valid handle is never touched, and all writes go through the usual transaction.
+
+const HANDLES: str = ".handles"
+const DAY_MS: u64 = 86_400_000
+const MAX_TTL_MS: u64 = 2_592_000_000
+const MAX_HANDLES: u64 = 10_000
+
+/// The payload of the envelope.
+@derive(std.Json)
+struct Ticket { name: str, file: str, sha256: str, bytes: u64, path_hash: str, expires_epoch_ms: u64 }
+
+@derive(std.Json)
+struct ScratchFile {
+    handle_id: str, name: str, path: str, sha256: str, bytes: u64, path_hash: str, created_epoch_ms: u64, expires_epoch_ms: u64, expired: bool,
+    /// `ok`, `missing`, `changed` or why the file cannot be trusted.
+    state: str,
+    @std.Json(omit_empty) envelope: str = "",
+}
+
+@derive(std.Json)
+struct Skipped { handle_id: str, reason: str }
+
+@derive(std.Json)
+struct ScratchReport {
+    ok: bool = true, op: str, dry_run: bool, scratch_dir: str, files: Vec<ScratchFile> = [], removed: u64 = 0,
+    @std.Json(omit_empty) skipped: Vec<Skipped> = [],
+    @std.Json(omit_empty) moved_to: str = "",
+}
+
+/// `access` allows the repository and the scratch folder, both without links.
+struct Bench { access: Access, dir: str, owner: str }
+
+struct ScratchAsk { op: str, name: str = "", content: Option<str> = .None, handle: str = "", to: str = "", ttl: str = "", dir: str = "", mkdir: bool = false, overwrite: bool = false }
+
+/// `500ms`, `90s`, `30m`, `24h` and `7d`.
+fn read_ttl(text: str) -> u64 fails { Refusal } {
+    if text == "" { return DAY_MS }
+    let digits: u64 = 0
+    while digits < text.len() && text.byte(digits) >= '0' && text.byte(digits) <= '9' { digits += 1 }
+    let n = std.num.parse_u64(text[0..digits]) ?? 0
+    let unit: u64 = match text[digits..].clone() { "ms" => 1, "s" => 1000, "m" => 60_000, "h" => 3_600_000, "d" => DAY_MS, _ => 0 }
+    if n == 0 || unit == 0 || n > MAX_TTL_MS / unit { fail usage("ttl takes a time such as 30m, 24h or 7d, up to 30d") }
+    n * unit
+}
+
+/// A plain file name: letters, digits, `.`, `_` and `-`.
+fn scratch_name(name: str) -> bool {
+    if name == "" || name.len() > 100 || name.starts_with(".") { return false }
+    for b in std.bytes.of_str(name) { if !(word_byte(b) && b < 128) && b != '.' && b != '-' { return false } }
+    true
+}
+
+fn handle_name(id: str) -> bool {
+    if id.len() != 20 || !id.starts_with("scr-") { return false }
+    for b in std.bytes.of_str(id[4..].clone()) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+fn hash_text(label: str, text: str) -> str { digest("$label\0$text") }
+
+/// Finds the scratch folder. A folder outside the repository has to exist, and MCP allows it only inside its roots.
+fn open_bench(a: Access, dir: str) -> Bench needs { std.sys.Fs } fails { Refusal } {
+    let root = a.roots[0].clone()
+    let strict = Access { selected: true, ..a.clone() }
+    let place = if dir == "" { child_path(root.real, SCRATCH) } else { mac_alias(std.path.normalize(if dir.starts_with("/") { dir.clone() } else { child_path(root.real, dir) })) }
+    if place == root.real { fail usage("the scratch folder cannot be the root itself") }
+    no_secret(a, place)?
+    let inside = false
+    for r in a.roots { if under(r.real, place).is_some() { inside = true } }
+    if inside {
+        // Every folder on the way is checked again when it is opened.
+        let _ = destination(strict, child_path(place, "x"))?
+        if entry(place)? is .Some(st) { if !(st.kind is .Dir) { fail Refusal.new("not_regular", "the scratch folder is a link or a file") } }
+    } else {
+        let real = real_dir(place)?
+        if real != place { fail Refusal.new("outside", "the scratch folder must not follow links") }
+        if !permits(a, real) { fail Refusal.new("outside", "the scratch folder is outside the allowed folders") }
+        let extra = root_at(place, real)?
+        check_root_path(a, place, real)?
+        strict.roots.push(extra)
+    }
+    Bench { access: strict, owner: hash_text("bedit.scratch", place)[0..32].clone(), dir: place }
+}
+
+fn handle_path(b: Bench, id: str) -> str { "${b.dir}/$HANDLES/$id.json" }
+
+/// Reads one handle and holds it against the disk. The tag of an envelope proves no owner, so every field is checked.
+fn read_handle(b: Bench, id: str) -> (ScratchFile, Loaded) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    if !handle_name(id) { fail usage("a handle looks like scr- and 16 hex digits") }
+    let note = try { load(b.access, handle_path(b, id))? } catch { r => { if r.code == "no_such_file" { fail Refusal.new("no_handle", "no scratch file has the handle $id") }; fail r } }
+    let bad = Refusal.new("bad_handle", "the handle $id is damaged or belongs to something else")
+    let text = std.text.from_utf8_slice(note.bytes) ?? fail bad
+    let env = bsafe.handle.decode_envelope(text.trim()) ?? fail bad
+    let t = std.json.decode<Ticket>(env.payload_json) ?? fail bad
+    if env.handle_id != id || env.repo_hash != b.owner || env.tree_hash != t.sha256 || !scratch_name(t.name) || t.file != "$id-${t.name}" { fail bad }
+    let path = child_path(b.dir, t.file)
+    if t.path_hash != hash_text("bedit.path", path) { fail bad }
+    let state = match entry(path)? {
+        .None => "missing",
+        .Some(st) => if !(st.kind is .File) || st.nlink != 1 { "foreign" } else {
+            let now = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE) ?? fail Refusal.new("io", "cannot read the scratch file")
+            if digest(now) == t.sha256 { "ok" } else { "changed" }
+        },
+    }
+    let file = ScratchFile {
+        handle_id: id.clone(), name: t.name.clone(), path, sha256: t.sha256.clone(), bytes: t.bytes, path_hash: t.path_hash.clone(),
+        created_epoch_ms: env.created_epoch_ms, expires_epoch_ms: t.expires_epoch_ms, expired: now_ms() > t.expires_epoch_ms, state,
+    }
+    (file, note)
+}
+
+fn state_refusal(f: ScratchFile) -> Refusal {
+    let r = match f.state {
+        "missing" => Refusal.new("no_such_file", "the scratch file of ${f.handle_id} is gone. bedit scratch clean drops the handle when it expires"),
+        "changed" => Refusal.new("sha256_mismatch", "the scratch file is not the one that ${f.handle_id} was made for"),
+        _ => Refusal.new("not_regular", "the scratch file is a link or has other names"),
+    }
+    r.file = f.path.clone()
+    r
+}
+
+fn handle_ids(b: Bench) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
+    let dir = "${b.dir}/$HANDLES"
+    let st = entry(dir)? ?? return []
+    if !(st.kind is .Dir) { fail Refusal.new("not_regular", "the folder of the handles is a link or a file") }
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? fail Refusal.new("io", "cannot list the handles") {
+        if e.name.ends_with(".json") && handle_name(e.name[0..e.name.len() - 5].clone()) { out.push(e.name[0..e.name.len() - 5].clone()) }
+        if out.len() > MAX_HANDLES { fail Refusal.new("too_large", "over $MAX_HANDLES handles") }
+    }
+    out.sort()
+    out
+}
+
+fn removal(path: str, sha256: str) -> Edit { Edit { file: path.clone(), op: .Remove, sha256: sha256.clone() } }
+
+fn scratch(a: Access, ask: ScratchAsk, opt: Options) -> ScratchReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    let (b, out, edits) = try {
+        let b = open_bench(a, ask.dir)?
+        let out = ScratchReport { op: ask.op.clone(), dry_run: opt.dry, scratch_dir: b.dir.clone() }
+        let edits: Vec<Edit> = []
+        let idle = ask.op == "list" || ask.op == "clean"
+        if idle && (ask.name != "" || ask.content.is_some() || ask.handle != "" || ask.to != "" || ask.ttl != "" || ask.mkdir || ask.overwrite) { fail usage("scratch ${ask.op} takes only scratch_dir") }
+        match ask.op {
+            "create" => scratch_create(b, ask, mut out, mut edits)?,
+            "list" => scratch_list(b, mut out)?,
+            "move" | "delete" => scratch_take(b, ask, mut out, mut edits)?,
+            "clean" => {},
+            _ => fail usage("scratch takes create, list, move, clean or delete"),
+        }
+        (b, out, edits)
+    } catch { r => fail Rejected { errors: [r], checked: 1 } }
+    if ask.op == "clean" { scratch_clean(b, opt, mut out)?; return out }
+    // The three edits are one request for the caller.
+    if edits.len() > 0 { try { let _ = execute(b.access, edits, opt)? } catch { r => fail Rejected { errors: r.errors.clone(), checked: 1 } } }
+    out
+}
+
+fn scratch_create(b: Bench, ask: ScratchAsk, mut out: ScratchReport, mut edits: Vec<Edit>) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let text = ask.content ?? fail usage("content is missing. The command line also takes --stdin")
+    if !scratch_name(ask.name) { fail usage("name takes letters, digits, dot, underscore and dash, and cannot start with a dot") }
+    if ask.handle != "" || ask.to != "" || ask.overwrite || ask.mkdir { fail usage("create takes name, content, ttl and scratch_dir") }
+    let now = now_ms()
+    let expires = now + read_ttl(ask.ttl)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(ask.name)
+    let id = "scr-${hash_text("bedit.handle", "$pid $nonce ${std.perf.now_ns()} $now ${ask.name}")[0..16]}"
+    let file = "$id-${ask.name}"
+    let path = child_path(b.dir, file)
+    no_secret(b.access, path)?
+    no_secret(b.access, child_path(b.dir, ask.name))?
+    let sha256 = digest(text)
+    let path_hash = hash_text("bedit.path", path)
+    let ticket = Ticket { name: ask.name.clone(), file, sha256: sha256.clone(), bytes: text.len(), path_hash: path_hash.clone(), expires_epoch_ms: expires }
+    let env = bsafe.handle.HandleEnvelope {
+        kind: .Custom { name: "scratch" }, handle_id: id.clone(), repo_hash: b.owner.clone(), tree_hash: sha256.clone(), created_epoch_ms: now, ok: true,
+        summary: "scratch file", payload_json: std.json.encode(ticket),
+    }
+    let sealed = try { bsafe.handle.encode_envelope(env)? } catch { e => fail usage(e.message()) }
+    // The envelope hides what looks like a secret, and a handle has to read back exactly.
+    let back = bsafe.handle.decode_envelope(sealed) ?? fail usage("the handle does not read back")
+    if back != env { fail usage("the name looks like a secret. Choose another") }
+    let ignore = child_path(b.dir, ".gitignore")
+    if entry(ignore)?.is_none() { edits.push(Edit { file: ignore, op: .Create, text: "*\n", mkdir: true }) }
+    edits.push(Edit { file: path.clone(), op: .Create, text: text.clone(), mkdir: true })
+    edits.push(Edit { file: handle_path(b, id), op: .Create, text: "$sealed\n", mkdir: true })
+    out.files.push(ScratchFile { handle_id: id, name: ask.name.clone(), path, sha256, bytes: text.len(), path_hash, created_epoch_ms: now, expires_epoch_ms: expires, expired: false, state: "ok", envelope: sealed })
+}
+
+fn scratch_list(b: Bench, mut out: ScratchReport) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    for id in handle_ids(b)? {
+        try { out.files.push(read_handle(b, id)?.0.clone()) } catch { r => out.skipped.push(Skipped { handle_id: id.clone(), reason: r.message.clone() }) }
+    }
+}
+
+/// `move` and `delete` need the handle, and the file has to be the one it was made for.
+fn scratch_take(b: Bench, ask: ScratchAsk, mut out: ScratchReport, mut edits: Vec<Edit>) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    if ask.handle == "" { fail usage("handle is missing. See bedit scratch list") }
+    if ask.name != "" || ask.content.is_some() || ask.ttl != "" { fail usage("name, content and ttl belong to create") }
+    let (f, note) = read_handle(b, ask.handle)?
+    if f.state != "ok" { fail state_refusal(f) }
+    if ask.op == "move" {
+        if ask.to == "" { fail usage("to is missing: the new place of the file") }
+        let d = destination(b.access, if ask.to.starts_with("/") { ask.to.clone() } else { child_path(b.access.roots[0].real, ask.to) })?
+        let target = child_path(d.dir, d.name)
+        if target == b.dir || under(b.dir, target).is_some() { fail usage("to has to lie outside the scratch folder") }
+        let data = load(b.access, f.path)?
+        if digest(data.bytes) != f.sha256 { fail Refusal.new("changed", "the scratch file changed. Try again") }
+        let text = std.text.from_utf8_slice(data.bytes) ?? fail Refusal.new("not_text", "the scratch file is not UTF-8 text")
+        edits.push(Edit { file: target.clone(), op: .Create, text, mkdir: ask.mkdir, overwrite: ask.overwrite })
+        out.moved_to = target
+    } else if ask.to != "" || ask.mkdir || ask.overwrite { fail usage("to, mkdir and overwrite belong to move") }
+    edits.push(removal(f.path, f.sha256))
+    edits.push(removal(note.path, digest(note.bytes)))
+    out.removed = 1
+    out.files.push(f.clone())
+}
+
+/// Drops what has expired and still is what its handle says. Each file is a transaction of its own.
+fn scratch_clean(b: Bench, opt: Options, mut out: ScratchReport) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    let ids = try { handle_ids(b)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
+    for id in ids {
+        try {
+            let (f, note) = read_handle(b, id)?
+            if !f.expired { continue }
+            if f.state != "ok" && f.state != "missing" { fail state_refusal(f) }
+            let edits: Vec<Edit> = [removal(note.path, digest(note.bytes))]
+            if f.state == "ok" { edits.push(removal(f.path, f.sha256)) }
+            try { let _ = execute(b.access, edits, opt)? } catch { r => fail r.errors[0].clone() }
+            out.removed += 1
+            out.files.push(f.clone())
+        } catch { r => out.skipped.push(Skipped { handle_id: id.clone(), reason: r.message.clone() }) }
+    }
+}
+
+fn scratch_text(r: ScratchReport) -> str {
+    let out: str = if r.dry_run { "dry run, nothing written\n" } else { "" }
+    for f in r.files {
+        let what = match r.op { "create" => "created", "delete" | "clean" => "removed", "move" => "moved to ${r.moved_to}", _ => if f.expired { "${f.state}, expired" } else { f.state } }
+        out.push("${f.handle_id} ${f.path}: $what, ${f.bytes} bytes, sha256 ${f.sha256[0..12]}, expires_epoch_ms ${f.expires_epoch_ms}\n")
+    }
+    for s in r.skipped { out.push("${s.handle_id}: kept, ${s.reason}\n") }
+    if r.files.is_empty() && r.skipped.is_empty() { out.push(if r.op == "clean" { "nothing has expired\n" } else { "no scratch files\n" }) }
+    out
+}

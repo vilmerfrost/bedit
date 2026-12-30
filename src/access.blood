@@ -129,8 +129,9 @@ fn exists_error() -> Refusal { Refusal.new("exists", "the file already exists. U
 fn original(a: Access, d: Destination, f: Folder, overwrite: bool) -> Option<Loaded> needs { std.sys.Fs } fails { Refusal } {
     let .Some(st) = entry(child_path(f.path, d.name))? else { return .None }
     if !(st.kind is .File) { fail Refusal.new("not_regular", "create requires a regular file, never a link") }
-    if st.nlink != 1 { fail pinned_refusal(.HardLinked { links: st.nlink }) }
+    // Before the links: another creator has two names for a moment while it puts its file in place.
     if !overwrite { fail exists_error() }
+    if st.nlink != 1 { fail pinned_refusal(.HardLinked { links: st.nlink }) }
     let path = child_path(d.dir, d.name)
     let old = load(a, path)?
     if old.path != path || old.folder != f.id || !same_content(old.stat, st) || st.file_id().is_none() {

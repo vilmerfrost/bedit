@@ -19,6 +19,11 @@ pub enum Op {
     After,
     ReplaceSymbol, DeleteSymbol, AfterSymbol, BeforeSymbol, AppendSymbol,
     Rename,
+    AddImport, RemoveImport, TableCell, SplitString,
+    /// Byte ranges that another part of bedit worked out from the version in `sha256`. No caller can ask for it.
+    Spans,
+    /// The whole file goes. Only for scratch files with a valid handle.
+    Remove,
 }
 
 pub struct Edit {
@@ -27,6 +32,10 @@ pub struct Edit {
     start: u64 = 0, end: u64 = 0, sha256: str = "",
     expected_matches: Option<u64> = .None, include_doc_comment: bool = false,
     mkdir: bool = false, overwrite: bool = false,
+    module: str = "", names: Vec<str> = [], alias: str = "", default_name: str = "", types: bool = false,
+    source: str = "", caps: Vec<str> = [], allow_ffi: bool = false, risky: str = "",
+    table: str = "", row: str = "", column: str = "", width: u64 = 0,
+    spans: Vec<Span> = [],
 }
 
 /// Bytes `from..to` of the original become `text`.
@@ -67,6 +76,18 @@ fn check_edit(e: Edit) fails { Refusal } {
         .Rename => {
             if !identifier(e.old) || !identifier(e.text) { fail usage("rename needs two ASCII identifiers") }
             if e.old == e.text { fail Refusal.new("no_change", "both identifiers are the same") }
+        },
+        .AddImport | .RemoveImport => {
+            if e.module == "" { fail usage("module is missing") }
+        },
+        .TableCell => {
+            if e.row == "" || e.column == "" { fail usage("row and column are needed, each as a number or a text") }
+        },
+        .SplitString => {
+            if e.line == 0 { fail usage("line is needed: a line of the string") }
+        },
+        .Spans | .Remove => {
+            if e.sha256.len() != 64 { fail usage("a planned edit needs the hash of its file") }
         },
     }
 }
@@ -212,6 +233,10 @@ fn plan_edit(src: [u8], path: str, lines: Lines, e: Edit, mut definitions: Map<s
         .Replace => plan_replace(src, path, lines, e)?,
         .ReplaceSymbol | .DeleteSymbol | .AfterSymbol | .BeforeSymbol | .AppendSymbol => [plan_symbol(src, path, lines, e)?],
         .Rename => plan_rename(src, path, lines, e, mut definitions)?,
+        .AddImport | .RemoveImport => plan_import(src, path, lines, e)?,
+        .TableCell => plan_cell(src, path, lines, e)?,
+        .SplitString => plan_split(src, path, lines, e)?,
+        .Spans => e.spans.clone(),
         _ => [plan_lines(src, lines, e)?],
     }
 }

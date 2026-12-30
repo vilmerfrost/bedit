@@ -29,7 +29,8 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "batch" => "batch",
         "mcp" => "mcp",
         "torture-check" => "torture-check",
-        _ => "",
+        // The names in this table are constants too.
+        _ => if command(args[0]) is .Some(c) { c.op.clone() } else { "" },
     }
 }
 

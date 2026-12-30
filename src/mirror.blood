@@ -1,0 +1,127 @@
+namespace bedit
+
+// Two files that share text, such as AGENTS.md and CLAUDE.md: `mirror` makes the same change in the other file inside one
+// transaction, and `mirror_check` only says where the other file differs. Also the notice that another checkout holds a
+// file.
+
+struct Mirror { path: str = "", check: bool = false }
+
+/// Where the lines `r.old_from..r.old_to` stand in the other file, found with as many lines around them as agree.
+fn find_twin(old: [u8], lines: Lines, r: Block, other: [u8]) -> Option<(u64, u64)> {
+    let count = lines.count()
+    for (up, down) in [(3u64, 3u64), (2, 2), (1, 1), (1, 0), (0, 1), (0, 0)] {
+        let first = r.old_from - std.num.min(up, r.old_from)
+        let last = std.num.min(r.old_to + down, count)
+        let needle = old[lines.begin(first + 1)..lines.begin(last + 1)]
+        // Blank lines name no place.
+        if std.bytes.trim_ascii(needle).is_empty() { continue }
+        let hits = [at for at in matches(other, 0, other.len(), needle, false) if at == 0 || other[at - 1] == '\n']
+        if hits.len() > 1 { return .None }
+        if hits.len() == 1 {
+            let from = hits[0] + lines.begin(r.old_from + 1) - lines.begin(first + 1)
+            return .Some((from, from + lines.begin(r.old_to + 1) - lines.begin(r.old_from + 1)))
+        }
+    }
+    .None
+}
+
+/// The same change for the other file, and the lines of the edited file that have no twin there.
+fn mirror_spans(old: [u8], new: [u8], other: [u8]) -> (Vec<Span>, Vec<u64>) {
+    let al = Lines.of(old)
+    let bl = Lines.of(new)
+    let all: Vec<Block> = []
+    compare_region(old, al, new, bl, Block { old_from: 0, old_to: al.count(), new_from: 0, new_to: bl.count() }, mut all)
+    let spans: Vec<Span> = []
+    let missing: Vec<u64> = []
+    for r in all {
+        match find_twin(old, al, r, other) {
+            .Some((from, to)) => spans.push(Span { from, to, text: new[bl.begin(r.new_from + 1)..bl.begin(r.new_to + 1)].to_vec() }),
+            .None => missing.push(r.new_from + 1),
+        }
+    }
+    (spans, missing)
+}
+
+fn run_edits(a: Access, edits: Vec<Edit>, mirror: Mirror, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    if mirror.path == "" {
+        let out = execute(a, edits, opt)?
+        note_claims(a, mut out)
+        return out
+    }
+    let errors: Vec<Refusal> = []
+    let tx = prepare(a, edits, Options { dry: false, ..opt }, mut errors)
+    if errors.len() > 0 { fail Rejected { errors, checked: edits.len() } }
+    let twin = try { load(a, mirror.path)? } catch { r => { r.file = mirror.path.clone(); fail Rejected { errors: [move r], checked: 1 } } }
+    let all = edits.clone()
+    let notes: Vec<Warning> = []
+    if tx.changes.len() > 0 {
+        let c = tx.changes[0]
+        if tx.changes.len() > 1 || c.file.path == twin.path { fail Rejected { errors: [usage("a mirror needs one edited file and another file beside it")], checked: 1 } }
+        let (spans, missing) = mirror_spans(c.file.bytes, c.bytes, twin.bytes)
+        if mirror.check {
+            for n in missing { notes.push(Warning { code: "mirror_drift", message: "the text changed at line $n of ${c.file.rel} has no single twin here", file: twin.rel.clone() }) }
+            let grid = Lines.of(twin.bytes)
+            for s in spans { notes.push(Warning { code: "mirror_stale", message: "the same text stands here and was not changed. Pass it as mirror to change both", file: twin.rel.clone(), line: .Some(grid.at(s.from)) }) }
+        } else {
+            if missing.len() > 0 {
+                let r = Refusal.new("mirror_drift", "the text around ${line_list(missing)} of ${c.file.rel} is not in this file exactly once, so the change cannot be mirrored. Use mirror_check, or edit both files in a batch")
+                r.file = twin.rel.clone()
+                fail Rejected { errors: [move r], checked: 1 }
+            }
+            all.push(spans_edit(twin.path, digest(twin.bytes), spans))
+        }
+    }
+    let out = execute(a, all, opt)?
+    for n in notes { out.warnings.push(n.clone()) }
+    note_claims(a, mut out)
+    out
+}
+
+// ---- Claims of other checkouts
+
+/// What `bdiff-live claim --hold` writes. A path that ends in `/` holds a folder.
+@derive(std.Json)
+struct Lease { owner: str, branch: str, paths: Vec<str>, expires: u64 }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64() }
+
+/// The Git directory of one checkout. It names the owner of a lease.
+fn private_dir(top: str) -> str needs { std.sys.Fs } {
+    let marker = child_path(top, ".git")
+    let st = std.sys.Fs.lstat(marker) ?? return ""
+    if st.kind is .Dir { return marker }
+    let line = git_record(marker)
+    if line.starts_with("gitdir: ") { git_path(top, line[8..].clone()) } else { "" }
+}
+
+/// Only a notice: a lease is advice, and a reader that fails must not stop an edit.
+fn note_claims(a: Access, mut out: Outcome) needs { std.sys.Fs, std.sys.Clock } {
+    if out.results.is_empty() { return }
+    let top = repository(out.results[0].root)
+    let common = common_dir(top)
+    if common == "" { return }
+    let dir = child_path(common, "bdiff-live-claims")
+    let st = std.sys.Fs.lstat(dir) ?? return
+    if !(st.kind is .Dir) { return }
+    let own = "${std.enc.hex_32(std.hash.blake3(private_dir(top)))}.json"
+    let now = now_ms()
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".json") || e.name == own { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(child_path(dir, e.name), 1_048_576) ?? continue
+        let lease = std.json.decode<Lease>(bytes.to_str() ?? continue) ?? continue
+        if lease.expires <= now { continue }
+        for r in out.results {
+            let path = child_path(r.root, r.file)
+            let start = under(top, path) ?? continue
+            let rel = path[start..].clone()
+            for held in lease.paths {
+                if held != "." && held != rel && !(held.ends_with("/") && rel.starts_with(held)) { continue }
+                if !no_secret_name(a, held) { continue }
+                out.warnings.push(Warning { code: "claim_overlap", message: "another checkout holds $held for ${(lease.expires - now) / 60_000 + 1} more minutes (branch ${shown(lease.branch)})", file: r.file.clone() })
+                break
+            }
+        }
+    }
+}
+
+fn no_secret_name(a: Access, path: str) -> bool { a.policy.check_path(path).is_allowed() }

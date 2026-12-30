@@ -1,0 +1,357 @@
+namespace bedit
+
+// Adds or renames a parameter of one function and follows it to the calls. A call that cannot be read with certainty is
+// a risk, never a guess.
+
+struct ParamAsk {
+    symbol: str, file: str = "", line: u64 = 0,
+    /// The parameter as it is written in the declaration, `limit: int = 10`.
+    add: str = "",
+    /// What the calls pass for it.
+    value: str = "",
+    /// Its place among the parameters as written, from 1. 0 is the end.
+    position: u64 = 0,
+    rename: str = "", to: str = "",
+    paths: Vec<str> = [], globs: Vec<str> = [], risky: Risky = .Refuse, index_dir: str = "",
+}
+
+/// Tokens `from..=last` of one parameter or argument.
+@derive(Copy)
+struct Part { from: u64, last: u64 }
+
+/// Splits the bracket at `open` at its commas. `types` reads `<A, B>` as one type.
+fn parts_of(c: Code, open: u64, types: bool) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let end = c.toks[open].mate
+    if end == NONE { return out }
+    let from = open + 1
+    let j = from
+    let lambda = false
+    while j < end {
+        let k = c.toks[j].kind
+        if c.lang is .Python && says(c, j, "lambda") { lambda = true }
+        if lambda && k == ':' { lambda = false }
+        if k == ',' && !lambda { if j > from { out.push(Part { from, last: j - 1 }) }; from = j + 1 }
+        if k == '<' && (types || (j > 0 && c.toks[j - 1].end == c.toks[j].at && c.lang is .Script)) {
+            let past = past_angles(c, j)
+            if past > j && (types || kind_at(c, past) == '(') { j = past; continue }
+        }
+        // `|a, b| x` and the type `|A, B| -> C`.
+        if k == '|' && c.lang is .Rust | .Blood && (j == from || near_kind(c, j, 1) == ':' || near_says(c, j, 1, "move")) {
+            let q = j + 1
+            while q < end && c.toks[q].kind != '|' { q = past(c, q) }
+            if q < end { j = q + 1; continue }
+        }
+        j = past(c, j)
+    }
+    if end > from { out.push(Part { from, last: end - 1 }) }
+    out
+}
+
+/// The `(` of the parameters behind the declared name `i`.
+fn params_open(c: Code, i: u64) -> u64 {
+    let j = i + 1
+    if c.lang is .Go && kind_at(c, j) == '[' { j = past(c, j) } else { j = past_angles(c, j) }
+    if c.lang is .Script && (kind_at(c, j) == '=' || kind_at(c, j) == ':') {
+        let sign = value_sign(c, j)
+        if sign == NONE { return NONE }
+        j = sign + 1
+        if says(c, j, "async") { j += 1 }
+        if says(c, j, "function") { j += 1; if is_name(c, j) { j += 1 } }
+        j = past_angles(c, j)
+    }
+    if kind_at(c, j) == '(' && c.toks[j].mate != NONE { j } else { NONE }
+}
+
+/// The token that names a parameter, or `NONE` for a pattern.
+fn param_name(c: Code, p: Part) -> u64 {
+    let j = p.from
+    if c.lang is .C {
+        let name = NONE
+        while j <= p.last && c.toks[j].kind != '=' && c.toks[j].kind != '[' { if is_name(c, j) { name = j }; j = past(c, j) }
+        return name
+    }
+    while j <= p.last && (says_any(c, j, "mut move ref public private protected readonly override") || c.toks[j].kind == '*' || c.toks[j].kind == '&' || c.toks[j].kind == '.' || c.toks[j].kind == '\'') {
+        // A parameter may be called `move`.
+        if is_name(c, j) && (j == p.last || !is_name(c, j + 1)) { break }
+        j += 1
+    }
+    if j <= p.last && is_name(c, j) { j } else { NONE }
+}
+
+fn has_default(c: Code, p: Part) -> bool {
+    let j = p.from
+    while j <= p.last { if c.toks[j].kind == '=' && !is_arrow(c, j + 1) { return true }; j = past(c, j) }
+    false
+}
+fn is_optional(c: Code, p: Part) -> bool {
+    let name = param_name(c, p)
+    has_default(c, p) || (c.lang is .Script && name != NONE && name < p.last && c.toks[name + 1].kind == '?')
+}
+fn is_spread(c: Code, p: Part) -> bool { (c.lang is .Python && c.toks[p.from].kind == '*') || (kind_at(c, p.from) == '.' && kind_at(c, p.from + 1) == '.') }
+fn is_keyword_argument(c: Code, p: Part) -> bool { c.lang is .Python && is_name(c, p.from) && p.last > p.from && c.toks[p.from + 1].kind == '=' && kind_at(c, p.from + 2) != '=' }
+
+/// Puts `text` at place `at` of the list in the bracket at `open`, in the style of the list.
+fn insert_part(c: Code, src: [u8], base: u64, open: u64, parts: Vec<Part>, at: u64, text: str) -> Span {
+    if parts.is_empty() { let to = base + c.toks[open].end; return Span { from: to, to, text: std.bytes.of_str(text) } }
+    let near = if at < parts.len() { parts[at] } else { parts[parts.len() - 1] }
+    let sep: str = " "
+    let start = c.toks[near.from].at
+    if c.toks[near.from].first {
+        let edge = start
+        while edge > 0 && src[edge - 1] != '\n' { edge -= 1 }
+        sep = "${if edge > 1 && src[edge - 2] == '\r' { "\r\n" } else { "\n" }}${std.text.from_utf8_lossy(src[edge..start])}"
+    }
+    if at < parts.len() { return Span { from: base + start, to: base + start, text: std.bytes.of_str("$text,$sep") } }
+    let end = base + c.toks[near.last].end
+    Span { from: end, to: end, text: std.bytes.of_str(",$sep$text") }
+}
+
+/// Text that goes into another expression has to be one expression.
+fn one_part(lang: Lang, text: str, types: bool) -> bool {
+    let c = read_code("($text)", lang)
+    if c.broken != "" || kind_at(c, 0) != '(' || c.toks[0].mate != c.toks.len() - 1 { return false }
+    for t in c.toks { if t.mate == NONE && (t.kind == '(' || t.kind == ')' || t.kind == '[' || t.kind == ']' || t.kind == '{' || t.kind == '}') { return false }; if t.kind == ';' { return false } }
+    for i in 0..text.len() { if text.byte(i) == '\n' { return false } }
+    parts_of(c, 0, types).len() == 1 && !c.text.contains(NOTE)
+}
+
+/// A call of the function, with the code that holds it: a string can hold code of its own.
+struct Call { c: Code, src: Vec<u8>, base: u64, open: u64, name: u64 }
+
+fn calls_at(src: [u8], lang: Lang, base: u64, places: Set<u64>, mut out: Vec<Call>) {
+    let c = read_code(src, lang)
+    let names: Vec<u64> = []
+    for i in 0..c.toks.len() { if places.contains(base + c.toks[i].at) { names.push(i) } }
+    for h in c.holes { calls_at(src[h.from..h.to], lang, base + h.from, places, mut out) }
+    for i in names {
+        let open = if lang is .Go && kind_at(c, i + 1) == '[' { past(c, i + 1) } else { past_angles(c, i + 1) }
+        out.push(Call { c: c.clone(), src: src.to_vec(), base, open, name: i })
+    }
+}
+
+struct Function { source: u64, decl: Declared, from: u64, to: u64, open: u64, holder: str }
+
+fn find_function(scan: Scan, ask: ParamAsk, chosen: Vec<Declared>) -> Function fails { Refusal } {
+    let hits = [d.clone() for d in chosen if (ask.line == 0 || d.line == ask.line) && (ask.file == "" || scan.sources[d.source].path == ask.file)]
+    if hits.is_empty() { fail Refusal.new("symbol_not_found", "${ask.symbol} is not declared there. It is at ${places_text(scan, chosen)}") }
+    if hits.len() > 1 { fail Refusal.new("symbol_ambiguous", "name one of ${places_text(scan, hits)} with file or line") }
+    let d = hits[0].clone()
+    let s = scan.sources[d.source]
+    let c = read_code(s.bytes, s.lang)
+    let i: u64 = 0
+    while i < c.toks.len() && c.toks[i].at != d.at { i += 1 }
+    let open = params_open(c, i)
+    if open == NONE { fail usage("${d.full} on line ${d.line} has no parameter list. Name a function") }
+    let from = d.at
+    let to = c.toks[c.toks[open].mate].end
+    for x in s.decls { if x.from <= d.at && x.to >= to && (x.name == d.full) { from = x.from; to = x.to } }
+    let parts = d.full.split(".")
+    Function { source: d.source, decl: d, from, to, open, holder: if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" } }
+}
+
+fn propagate_param(a: Access, given: ParamAsk) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    let ask = given.clone()
+    if (ask.add == "") == (ask.rename == "") { fail usage("use add, or rename with to") }
+    if ask.rename != "" && (!identifier(ask.rename) || !identifier(ask.to)) { fail usage("rename and to are the old and the new name of the parameter") }
+    if ask.rename != "" && (ask.value != "" || ask.position > 0) { fail usage("value and position belong to add") }
+    if ask.add != "" && ask.to != "" { fail usage("to belongs to rename") }
+    if ask.rename != "" && ask.rename == ask.to { fail Refusal.new("no_change", "both names are the same") }
+    let want = ask.symbol.replace("::", ".")
+    if !dotted_name(want) { fail usage("symbol must be a name or Outer.inner") }
+    let name = last_part(want)
+    if ask.file != "" {
+        let d = destination(a, ask.file)?
+        ask.file = child_path(d.dir, d.name)
+    }
+    let scan = scan_repo(a, scope_of(a, ask.paths, ask.globs)?, name, ask.index_dir)
+    let (chosen, all) = definitions(scan, want, ask.risky)?
+    let f = find_function(scan, ask, chosen)?
+    let s = scan.sources[f.source].clone()
+    if is_keyword(s.lang, ask.to) { fail usage("${ask.to} is a keyword of this language") }
+    let p = Plan { edits: [], found: .Some(found_of(scan, all)) }
+    let traced = trace(scan, [f.decl.clone()], all, name)
+    let spans: Vec<Vec<Span>> = [[] for _ in scan.sources]
+    if ask.rename != "" { rename_param(s, f, ask, traced, scan, mut p, mut spans)? } else { add_param(s, f, ask, traced, scan, mut p, mut spans)? }
+    for i in 0..spans.len() {
+        if spans[i].len() > 0 { p.edits.push(spans_edit(scan.sources[i].path, scan.sources[i].sha256, spans[i])) }
+    }
+    for x in scan.sources { if x.broken != "" && x.lang == s.lang { warn(mut p, "unclear", "holds $name but cannot be read as code: ${x.broken}", x.rel, 0, x.scoped) } }
+    for file in scan.unread { warn(mut p, "unread", "this file could not be searched", file, 0, true) }
+    p
+}
+
+fn passes_keyword(s: Source, at: u64, word: str) -> bool {
+    let place: Set<u64> = Set.new()
+    let _ = place.insert(at)
+    let calls: Vec<Call> = []
+    calls_at(s.bytes, s.lang, 0, place, mut calls)
+    for call in calls {
+        for x in parts_of(call.c, call.open, false) {
+            if (is_keyword_argument(call.c, x) && says(call.c, x.from, word)) || (kind_at(call.c, x.from) == '*' && kind_at(call.c, x.from + 1) == '*') { return true }
+        }
+    }
+    false
+}
+
+/// Goes through the calls. Everything else that names the function is a risk when `strict`: its calls are out of sight.
+/// With `word` a doubtful place only counts when it is a call that passes this keyword.
+fn visit_calls(scan: Scan, traced: Vec<Traced>, name: str, risky: Risky, strict: bool, word: str, mut p: Plan) -> Vec<(u64, Vec<Call>)> {
+    let out: Vec<(u64, Vec<Call>)> = []
+    for t in traced {
+        let s = scan.sources[t.source]
+        let places: Set<u64> = Set.new()
+        for u in t.uses {
+            let line = t.lines.at(u.at)
+            if u.risk == "comment" || u.risk == "text" || u.risk == "other" { continue }
+            if u.risk == "" && !u.call {
+                // Declarations and imports are no uses that call.
+                let row = std.text.from_utf8_lossy(line_of(s.bytes, t.lines, line - 1)).trim()
+                if row.starts_with("import ") || row.starts_with("from ") || row.starts_with("export {") || !strict { continue }
+                let declared = false
+                for d in declared_in(s, t.source, name) { if d.at == u.at { declared = true } }
+                if !declared { warn(mut p, "indirect_reference", "$name is passed on here without a call", s.rel, line, risky.blocks()) }
+                continue
+            }
+            if word != "" && (u.risk != "" || !s.scoped) && !(u.call && passes_keyword(s, u.at, word)) { continue }
+            if !s.scoped { if u.call { warn(mut p, "out_of_scope", "a call of $name stays, because this file is outside the paths or glob", s.rel, line, risky.blocks()) }; continue }
+            if u.risk != "" && !(risky.takes(u) && u.call) {
+                if strict || u.call { warn(mut p, u.risk, "${risk_text(u.risk, name)}. It stays", s.rel, line, risky.blocks()) }
+                continue
+            }
+            let _ = places.insert(u.at)
+        }
+        if places.len() == 0 { continue }
+        let calls: Vec<Call> = []
+        calls_at(s.bytes, s.lang, 0, places, mut calls)
+        out.push((t.source, calls))
+    }
+    out
+}
+
+fn rename_param(s: Source, f: Function, ask: ParamAsk, traced: Vec<Traced>, scan: Scan, mut p: Plan, mut spans: Vec<Vec<Span>>) fails { Refusal } {
+    let c = read_code(s.bytes, s.lang)
+    let lines = Lines.of(s.bytes)
+    let params = parts_of(c, f.open, true)
+    let at = NONE
+    let names: Vec<str> = []
+    for x in params { let n = param_name(c, x); if n != NONE { names.push(spell(c, n)); if says(c, n, ask.rename) { at = c.toks[n].at } } }
+    if at == NONE { fail Refusal.new("not_found", "${f.decl.full} has no parameter ${ask.rename}. It has: ${std.text.join(names, ", ")}") }
+    let open_at = c.toks[f.open].at
+    for u in uses_of(s.bytes, s.lang, Target { name: ask.to.clone() }, []) {
+        if u.at >= f.from && u.end <= f.to && (u.risk == "" || u.risk == "shadow") { fail Refusal.new("rename_collision", "${ask.to} already occurs inside ${f.decl.full} on line ${lines.at(u.at)}") }
+    }
+    let inner = [d.clone() for d in s.decls if d.from > f.from && d.to <= f.to]
+    let nested = false
+    for u in uses_of(s.bytes, s.lang, Target { name: ask.rename.clone(), declared: [at] }, inner) {
+        if u.at < open_at || u.end > f.to { continue }
+        let line = lines.at(u.at)
+        // Fields and keyword arguments of other calls keep their name.
+        if u.risk == "member" || u.risk == "key" || u.risk == "other" { continue }
+        if u.risk == "comment" || u.risk == "text" || u.risk == "string" { warn(mut p, u.risk, "${risk_text(u.risk, ask.rename)}. It stays", s.rel, line, false); continue }
+        if !ask.risky.takes(u) {
+            nested = true
+            warn(mut p, u.risk, "${risk_text(u.risk, ask.rename)}. It stays", s.rel, line, ask.risky.blocks())
+            continue
+        }
+        spans[f.source].push(u.renamed(ask.rename, ask.to))
+    }
+    if nested && ask.risky is .Skip { fail Refusal.new("symbol_ambiguous", "${ask.rename} is bound again inside ${f.decl.full}, so its uses cannot be told apart. Rename the inner one first") }
+    // Only Python names parameters at the call.
+    if !(s.lang is .Python) { return }
+    for (source, calls) in visit_calls(scan, traced, last_part(ask.symbol), ask.risky, true, ask.rename, mut p) {
+        let where = scan.sources[source]
+        let grid = Lines.of(where.bytes)
+        for call in calls {
+            for x in parts_of(call.c, call.open, false) {
+                let t = call.c.toks[x.from]
+                if is_keyword_argument(call.c, x) && says(call.c, x.from, ask.rename) {
+                    spans[source].push(Span { from: call.base + t.at, to: call.base + t.end, text: std.bytes.of_str(ask.to) })
+                } else if t.kind == '*' && kind_at(call.c, x.from + 1) == '*' {
+                    warn(mut p, "spread_call", "this call passes a dict that may hold ${ask.rename}", where.rel, grid.at(call.base + t.at), ask.risky.blocks())
+                }
+            }
+        }
+    }
+}
+
+fn add_param(s: Source, f: Function, ask: ParamAsk, traced: Vec<Traced>, scan: Scan, mut p: Plan, mut spans: Vec<Vec<Span>>) fails { Refusal } {
+    if !one_part(s.lang, ask.add, true) { fail usage("add takes one parameter as the declaration writes it, on one line") }
+    if ask.value != "" && !one_part(s.lang, ask.value, false) { fail usage("value takes one expression on one line") }
+    let c = read_code(s.bytes, s.lang)
+    let own = read_code("(${ask.add})", s.lang)
+    let new = parts_of(own, 0, true)[0]
+    let id = param_name(own, new)
+    if id == NONE { fail usage("add names no parameter") }
+    let title = spell(own, id)
+    let params = parts_of(c, f.open, true)
+    for x in params { let n = param_name(c, x); if n != NONE && says(c, n, title) { fail Refusal.new("no_change", "${f.decl.full} already has a parameter $title") } }
+    for u in uses_of(s.bytes, s.lang, Target { name: title.clone() }, []) {
+        if u.at >= f.from && u.end <= f.to && (u.risk == "" || u.risk == "shadow") {
+            warn(mut p, "shadow", "$title is already used inside ${f.decl.full} and would now mean the parameter", s.rel, Lines.of(s.bytes).at(u.at), ask.risky.blocks())
+        }
+    }
+    let at = if ask.position == 0 { params.len() } else { ask.position - 1 }
+    if at > params.len() { fail usage("position ${ask.position} is behind the end: ${f.decl.full} has ${plural(params.len(), "parameter")}") }
+    // `*args`, `**kwargs` and `...rest` stay last.
+    if ask.position == 0 { while at > 0 && is_spread(c, params[at - 1]) && !is_star(c, params[at - 1]) { at -= 1 } }
+    let receives = params.len() > 0 && takes_receiver(c, f, params[0])
+    if receives && at == 0 { fail usage("the first parameter is the object itself. Use position 2 or more") }
+    let optional = is_optional(own, new)
+    let star = false
+    for i in 0..at { if is_star(c, params[i]) { star = true } }
+    for i in 0..params.len() {
+        if star || is_spread(c, params[i]) { continue }
+        if i < at && !optional && is_optional(c, params[i]) { fail usage("$title has no default and would follow ${spell(c, param_name(c, params[i]))}, which has one. Give it a default or an earlier position") }
+        if i >= at && optional && !is_optional(c, params[i]) && c.lang is .Python { fail usage("$title has a default and would stand before a parameter without one") }
+    }
+    spans[f.source].push(insert_part(c, s.bytes, 0, f.open, params, at, ask.add))
+    let calls = visit_calls(scan, traced, last_part(ask.symbol), ask.risky, !optional || ask.value != "", "", mut p)
+    for (source, list) in calls {
+        let where = scan.sources[source]
+        let grid = Lines.of(where.bytes)
+        for call in list { fit_call(call, f, ask, title, if receives { at - 1 } else { at }, receives, optional, star, where, grid, mut p, mut spans[source])? }
+    }
+}
+
+/// `*args` ends the positional parameters. `**kwargs` ends all of them.
+fn is_star(c: Code, x: Part) -> bool { c.lang is .Python && c.toks[x.from].kind == '*' && kind_at(c, x.from + 1) != '*' }
+
+/// Whether calls leave the first parameter out: `self` and the value before the dot.
+fn takes_receiver(c: Code, f: Function, first: Part) -> bool {
+    if !f.decl.member { return false }
+    if c.lang is .Python { return says_any(c, first.from, "self cls") }
+    if c.lang is .Rust { for j in first.from..first.last + 1 { if says(c, j, "self") { return true } }; return false }
+    if !(c.lang is .Blood) || f.holder == "" { return false }
+    for j in first.from..first.last + 1 { if says(c, j, last_part(f.holder)) { return true } }
+    false
+}
+
+priv fn fit_call(call: Call, f: Function, ask: ParamAsk, title: str, index: u64, receives: bool, optional: bool, star: bool, s: Source, lines: Lines, mut p: Plan, mut spans: Vec<Span>) fails { Refusal } {
+    let c = call.c
+    if call.open >= c.toks.len() || c.toks[call.open].kind != '(' || c.toks[call.open].mate == NONE { return }
+    let line = lines.at(call.base + c.toks[call.name].at)
+    let args = parts_of(c, call.open, false)
+    let at = index
+    // `Class.method(x, ..)` passes the object as an argument.
+    if receives && (!is_dotted(c, call.name) || receiver(c, call.name) == f.holder) && !(c.lang is .Python && receiver(c, call.name) != f.holder) { at += 1 }
+    let plain: u64 = 0
+    for x in args { if !is_keyword_argument(c, x) && !is_spread(c, x) { plain += 1 } }
+    let blocking = ask.risky.blocks()
+    for x in args {
+        if is_spread(c, x) && (ask.value != "" || plain >= at) { warn(mut p, "spread_call", "this call spreads its arguments, so the place of $title is not known. It stays", s.rel, line, blocking); return }
+    }
+    if ask.value == "" {
+        if optional && plain <= at || (optional && star) { return }
+        fail Refusal { file: s.rel.clone(), lines: [line], ..Refusal.new("value_needed", "the call on line $line needs a value for $title. Pass value") }
+    }
+    if call.base > 0 && (has_byte(ask.value, '"') || has_byte(ask.value, '\'') || has_byte(ask.value, '\\')) { warn(mut p, "inside_string", "this call stands inside a string, where the value cannot hold quotes. It stays", s.rel, line, blocking); return }
+    if c.lang is .Python && (star || plain < args.len() || plain < at) {
+        // Behind a keyword only a keyword may follow. With enough arguments before it the place is still certain.
+        if !star && plain > at { spans.push(insert_part(c, call.src, call.base, call.open, args, at, ask.value)); return }
+        spans.push(insert_part(c, call.src, call.base, call.open, args, args.len(), "$title=${ask.value}"))
+        return
+    }
+    if args.len() < at { warn(mut p, "short_call", "this call leaves out parameters before $title. It stays", s.rel, line, blocking); return }
+    spans.push(insert_part(c, call.src, call.base, call.open, args, at, ask.value))
+}

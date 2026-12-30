@@ -1,0 +1,381 @@
+namespace bedit
+
+// The commands since 1.3.0. One table names the fields of each command: the flags of the command line, the arguments of
+// the MCP tool, its schema and the fields in a batch all come from it, so they cannot drift apart.
+
+/// `fields` holds `name:type`, with `!` behind a required one. Types: `s` text, `n` whole number, `b` true or false, `l` a
+/// list of texts, `x` a number or a text. `places` are the fields that the command line takes without a flag.
+struct Command { op: str, tool: str, about: str, places: str, fields: str, edits_file: bool = false }
+
+const COMMANDS: [str; 8] = ["add-import", "remove-import", "rename-symbol", "propagate-param", "move-block", "edit-table-cell", "split-string", "scratch"]
+
+fn command(op: str) -> Option<Command> {
+    let guard = "sha256:s expected_sha256:s mirror:s mirror_check:s"
+    let repo = "paths:l glob:l risky:s index_dir:s"
+    let c = match op {
+        "add-import" => Command { op: "", tool: "bedit_add_import", places: "file", edits_file: true,
+            about: "Add an import to Python, JavaScript, TypeScript or package.blood. Names join an existing import of the module. An import that is there already is no change, and a name that already means something else is refused.",
+            fields: "file:s! module:s! names:l alias:s default:s type_only:b source:s caps:l allow_ffi:b $guard" },
+        "remove-import" => Command { op: "", tool: "bedit_remove_import", places: "file", edits_file: true,
+            about: "Remove an import, or names of it, from Python, JavaScript, TypeScript or package.blood. Refuses while the name is still used. An import that is not there is no change.",
+            fields: "file:s! module:s! names:l all:b risky:s $guard" },
+        "rename-symbol" => Command { op: "", tool: "bedit_rename_symbol", places: "old new",
+            about: "Rename a function, type or constant in its declaration and in every file that uses it, in one transaction. Leaves strings, comments and other names alone. Places that may mean something else, such as a local of the same name, stop the edit and are listed. Try dry_run first.",
+            fields: "old:s! new:s! $repo include_comments:b" },
+        "propagate-param" => Command { op: "", tool: "bedit_propagate_param", places: "symbol",
+            about: "Add a parameter to a function, or rename one, and follow it to the calls in every file, in one transaction. Give add (the parameter as declared) and value (what calls pass), or rename and to.",
+            fields: "symbol:s! add:s value:s position:n rename:s to:s file:s line:n $repo" },
+        "move-block" => Command { op: "", tool: "bedit_move_block", places: "file",
+            about: "Move lines or a whole declaration within a file or to another file, in one transaction. Name the block with symbol or start and end, and the place with one of before_line, after_line, before_symbol, after_symbol and at_end.",
+            fields: "file:s! symbol:s line:n start:n end:n to:s create:b mkdir:b before_line:n after_line:n before_symbol:s after_symbol:s at_end:b sha256:s expected_sha256:s" },
+        "edit-table-cell" => Command { op: "", tool: "bedit_edit_table_cell", places: "file", edits_file: true,
+            about: "Change one cell of a Markdown table and nothing else. table, row and column take a number from 1 or a text: the heading above the table, the first cell of the row and the name of the column. Write =3 for the text 3.",
+            fields: "file:s! table:x row:x! column:x! new:s! old:s $guard" },
+        "split-string" => Command { op: "", tool: "bedit_split_string", places: "file", edits_file: true,
+            about: "Split a long string literal in Blood, Python, JavaScript or TypeScript into parts. The result is read back and refused unless it holds the same bytes.",
+            fields: "file:s! line:n! width:n $guard" },
+        "scratch" => Command { op: "", tool: "bedit_scratch", places: "op",
+            about: "Scratch files that belong to a handle. create returns the handle, move takes the file out to its place, delete removes it, clean removes only what has expired. A file without a valid handle or with other content is never touched.",
+            fields: "op:s! name:s content:s ttl:s handle:s to:s mkdir:b overwrite:b scratch_dir:s" },
+        _ => return .None,
+    }
+    c.op = op.clone()
+    .Some(c)
+}
+
+/// `(name, type, required)` for each field.
+fn Command.list(c: Command) -> Vec<(str, u8, bool)> {
+    let out: Vec<(str, u8, bool)> = []
+    for word in c.fields.split(" ") {
+        let cut = word.find(":") ?? continue
+        out.push((word[0..cut].clone(), word.byte(cut + 1), word.ends_with("!")))
+    }
+    out
+}
+
+fn Command.names(c: Command) -> str { std.text.join([f.0.clone() for f in c.list()], " ") }
+
+const OPTION_FIELDS: str = "dry_run show_whitespace check_syntax outline"
+
+fn field_help(op: str, name: str) -> str {
+    match name {
+        "file" => if op == "propagate-param" { "File that declares the function, when several do" } else { "File relative to the selected root" },
+        "module" => "Module as the import writes it: a.b, ./util, or the name of a Blood Dep",
+        "names" => "Names to import, each NAME or NAME as ALIAS. Without names the module itself is meant",
+        "alias" => "Name for the whole module: import M as ALIAS, or import * as ALIAS",
+        "default" => "Local name for the default export of a JavaScript module",
+        "type_only" => "TypeScript import type",
+        "source" => "Blood Dep source, such as .Blood (default) or .Git { url: \"..\", rev: \"..\" }",
+        "caps" => "Blood Dep capabilities, such as .Fs",
+        "allow_ffi" => "Set allow_ffi: true on the Blood Dep",
+        "all" => "Also remove every from-import of the module",
+        "risky" => if op == "remove-import" { "refuse (default) or skip the check for uses" } else { "What to do with places that may mean something else: refuse (default) and list them, skip them, take members (calls on objects whose type is not known) or rename all of them" },
+        "old" => if op == "edit-table-cell" { "Refuse unless the cell holds this text" } else { "Name now, or Outer.inner" },
+        "new" => if op == "edit-table-cell" { "New text of the cell. Pipes are escaped" } else { "New ASCII identifier" },
+        "paths" => "Edit only below these files and folders. Uses elsewhere are reported",
+        "glob" => "Edit only files that match, such as *.ts or !*_test.py",
+        "index_dir" => "Folder with snapshot.bidx. Default: blood-index/v1 in the shared Git directory, where bbrain index puts it",
+        "include_comments" => "Also rename whole words in comments",
+        "symbol" => if op == "propagate-param" { "Function name or Outer.inner" } else { "Declaration to move, with its docs and decorators" },
+        "add" => "New parameter as the declaration writes it, such as limit: int = 10",
+        "value" => "Expression that calls pass for the new parameter",
+        "position" => "Place among the parameters as written, from 1. Default: the end",
+        "rename" => "Parameter to rename",
+        "to" => match op { "propagate-param" => "New name of the parameter", "move-block" => "Target file. Default: the same file", _ => "Target file for move" },
+        "line" => match op { "split-string" => "A line of the string", _ => "Line of the declaration, when several share the name" },
+        "width" => "Most bytes in one part, 16 or more. Default 100",
+        "start" => "First line of the block", "end" => "Last line of the block. Default: start",
+        "create" => "Make the target file. Needs to and at_end",
+        "mkdir" => "Create missing parent folders",
+        "before_line" => "Put the block before this line", "after_line" => "Put the block after this line. 0 is the top",
+        "before_symbol" => "Put the block before this declaration", "after_symbol" => "Put the block after this declaration",
+        "at_end" => "Put the block at the end of the file",
+        "table" => "Number of the table, or the heading above it. May be left out for the only table",
+        "row" => "Number of the body row, or the text of its first cell", "column" => "Number of the column, or its header",
+        "mirror" => "Make the same change in this other file, or refuse both",
+        "mirror_check" => "Only report where this other file differs from the change",
+        "sha256" => "Require current SHA-256 prefix, 12 to 64 hex digits",
+        "expected_sha256" => "Require this full pre-image SHA-256 instead of sha256",
+        "op" => "create, list, move, clean or delete",
+        "name" => "File name for create", "content" => "Exact UTF-8 text for create",
+        "ttl" => "Time until the file expires, such as 30m, 24h (default) or 7d",
+        "handle" => "Handle from create or list, for move and delete",
+        "overwrite" => "Allow move to replace an existing regular file",
+        "scratch_dir" => "Scratch folder. Default: .bedit-scratch in the root",
+        "root" => "Per-call folder, including registered worktree subfolders",
+        "dry_run" => if op == "scratch" { "Check and answer without writing, SHA-256 digests included" } else { "Preview numbered diff and SHA-256 digests without writing" },
+        "show_whitespace" => "Display spaces, tabs and CR on changed lines",
+        "check_syntax" => "Parse JSON and check quote and bracket balance in TOML and recognized code",
+        "outline" => "Include changed symbol names when recognized",
+        _ => "",
+    }
+}
+
+fn schema_type(kind: u8, name: str) -> str {
+    match kind {
+        'n' => if name == "after_line" { "\"type\":\"integer\",\"minimum\":0" } else if name == "width" { "\"type\":\"integer\",\"minimum\":16" } else { "\"type\":\"integer\",\"minimum\":1" },
+        'b' => "\"type\":\"boolean\"",
+        'l' => "\"type\":\"array\",\"items\":{\"type\":\"string\"}",
+        'x' => "\"type\":[\"integer\",\"string\"]",
+        _ => match name {
+            "risky" => "\"type\":\"string\",\"enum\":[\"refuse\",\"skip\",\"members\",\"rename\"]",
+            "op" => "\"type\":\"string\",\"enum\":[\"create\",\"list\",\"move\",\"clean\",\"delete\"]",
+            _ => "\"type\":\"string\"",
+        },
+    }
+}
+
+fn Command.schema(c: Command) -> str {
+    let props: Vec<str> = []
+    let needed: Vec<str> = []
+    for (name, kind, required) in c.list() {
+        let type = if c.op == "remove-import" && name == "risky" { "\"type\":\"string\",\"enum\":[\"refuse\",\"skip\"]" } else { schema_type(kind, name) }
+        props.push("\"$name\":{$type,\"description\":${std.json.encode(field_help(c.op, name))}}")
+        if required { needed.push("\"$name\"") }
+    }
+    let common = if c.op == "scratch" { "root dry_run" } else { "root $OPTION_FIELDS" }
+    for name in common.split(" ") { props.push("\"$name\":{${schema_type(if name == "root" { 's' } else { 'b' }, name)},\"description\":${std.json.encode(field_help(c.op, name))}}") }
+    "{\"name\":\"${c.tool}\",\"description\":${std.json.encode(c.about)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(props, ",")}},\"required\":[${std.text.join(needed, ",")}]}}"
+}
+
+/// What the commands of this file add to one edit of a batch.
+fn batch_fields() -> str {
+    let seen: Vec<str> = [w.clone() for w in "file op old new start end line symbol all sha256 expected_sha256 content mkdir overwrite mirror mirror_check".split(" ")]
+    let props: Vec<str> = []
+    for op in COMMANDS {
+        let c = command(op) ?? continue
+        if !c.edits_file { continue }
+        for (name, kind, _) in c.list() {
+            if seen.contains(name) { continue }
+            seen.push(name.clone())
+            props.push("\"$name\":{${schema_type(kind, name)},\"description\":${std.json.encode(field_help(op, name))}}")
+        }
+    }
+    std.text.join(props, ",")
+}
+
+/// All tools: the ones written in `TOOLS`, then the commands of this file.
+fn all_tools() -> str {
+    let twin = "\"mirror\":{\"type\":\"string\",\"description\":${std.json.encode(field_help("", "mirror"))}},\"mirror_check\":{\"type\":\"string\",\"description\":${std.json.encode(field_help("", "mirror_check"))}}"
+    let old = TOOLS.replace("\n", "").replace("%MIRROR%", twin).replace("%BATCH%", batch_fields())
+    let new = std.text.join([(command(op) ?? continue).schema() for op in COMMANDS], ",")
+    "${old[0..old.len() - 2]},$new]}"
+}
+
+fn command_of_tool(tool: str) -> Option<Command> {
+    for op in COMMANDS { if command(op) is .Some(c) { if c.tool == tool { return .Some(c.clone()) } } }
+    .None
+}
+
+// ---- The command line
+
+fn flag_name(field: str) -> str { if field == "sha256" { "--check-sha256" } else { "--${field.replace("_", "-")}" } }
+
+/// Flags with a value, then flags without one.
+fn Command.flags(c: Command) -> (str, str) {
+    let valued: Vec<str> = ["--root", "--repo"]
+    let plain: Vec<str> = ["--dry-run", "--json", "--help"]
+    for (name, kind, _) in c.list() {
+        if has_word(c.places, name) { continue }
+        if kind == 'b' { plain.push(flag_name(name)) } else { valued.push(flag_name(name)) }
+    }
+    if c.op == "scratch" { plain.push("--stdin") } else { for name in ["--check-syntax", "--show-whitespace", "--outline"] { plain.push(name.clone()) } }
+    (std.text.join(valued, " "), std.text.join(plain, " "))
+}
+
+fn Command.help(c: Command) -> str {
+    let out: str = "${c.about}\n${examples(c.op)}\nUsage: bedit ${c.op}"
+    for place in c.places.split(" ") { out.push(" ${std.text.ascii_upper_str(place)}") }
+    if c.op == "scratch" { out.push(" [NAME]") }
+    out.push(" [OPTIONS]\n")
+    for (name, kind, required) in c.list() {
+        if has_word(c.places, name) || (c.op == "scratch" && name == "name") { continue }
+        let value = match kind { 'b' => "", 'n' => " N", 'l' => " A,B", 'x' => " N|TEXT", _ => " TEXT" }
+        let head = "  ${flag_name(name)}$value"
+        out.push("$head${std.text.repeat(" ", 28 - std.num.min(head.len(), 27))}${field_help(c.op, name)}${if required { ". Required" } else { "" }}\n")
+    }
+    if c.op == "scratch" { out.push("  --stdin                   Read the content for create from standard input\n") }
+    out.push("  --root DIR (or --repo)  --dry-run  --json    as in bedit replace --help\n")
+    if c.op != "scratch" { out.push("  --check-syntax  --show-whitespace  --outline\nSave the --json answer of an applied edit to reverse it with bedit undo.\n") }
+    out
+}
+
+fn examples(op: str) -> str {
+    match op {
+        "add-import" => "  bedit add-import app.py --module os.path --names 'join, split as cut'\n  bedit add-import app.ts --module ./api --names load --default Api\n  bedit add-import package.blood --module csv --source .Blood --caps .Fs",
+        "remove-import" => "  bedit remove-import app.py --module os.path --names join\n  bedit remove-import app.ts --module ./api",
+        "rename-symbol" => "  bedit rename-symbol loadUser fetchUser --dry-run\n  bedit rename-symbol Store.save persist --paths src --glob '*.py' --risky skip",
+        "propagate-param" => "  bedit propagate-param load --add 'limit: int' --value 10 --dry-run\n  bedit propagate-param load --rename limit --to max_rows",
+        "move-block" => "  bedit move-block app.py --symbol helper --to util.py --at-end\n  bedit move-block notes.md --start 4 --end 9 --after-line 20",
+        "edit-table-cell" => "  bedit edit-table-cell README.md --table Limits --row timeout --column Default --new '30 s'\n  bedit edit-table-cell README.md --table 2 --row 1 --column 3 --new yes --mirror AGENTS.md",
+        "split-string" => "  bedit split-string src/help.blood --line 12 --width 100 --dry-run",
+        _ => "  bedit scratch create notes.md --content '# Plan' --ttl 2h --json\n  bedit scratch list\n  bedit scratch move --handle scr-0123456789abcdef --to docs/notes.md\n  bedit scratch delete --handle scr-0123456789abcdef\n  bedit scratch clean",
+    }
+}
+
+fn check_places(a: Args, c: Command) fails { Refusal } {
+    let places = c.places.split(" ")
+    let most = if c.op == "scratch" && a.rest.len() > 0 && a.rest[0] == "create" { 2u64 } else { places.len() }
+    if a.rest.len() < places.len() { fail usage("bedit ${a.op} needs ${std.text.ascii_upper_str(std.text.join(places, " "))}") }
+    if a.rest.len() > most { fail usage("bedit ${a.op} takes ${std.text.ascii_upper_str(std.text.join(places, " "))}, so ${std.json.encode(shown(a.rest[most]))} is too much") }
+}
+
+/// The command line as the JSON that the MCP tool takes. Commas separate the items of a list.
+fn request_fields(a: Args, c: Command) -> Fields needs { std.sys.Stdio } fails { Refusal } {
+    let out: Vec<str> = []
+    let places = c.places.split(" ")
+    for i in 0..places.len() { out.push("\"${places[i]}\":${std.json.encode(a.rest[i])}") }
+    if c.op == "scratch" {
+        if a.rest.len() > 1 { if a.values.contains("--name") { fail usage("the name is there twice") }; out.push("\"name\":${std.json.encode(a.rest[1])}") }
+        if a.flags.contains("--stdin") {
+            if a.values.contains("--content") { fail usage("use one of --content TEXT and --stdin") }
+            out.push("\"content\":${std.json.encode(stdin_text()?)}")
+        }
+    }
+    for (name, kind, _) in c.list() {
+        let flag = flag_name(name)
+        if kind == 'b' { if a.flags.contains(flag) { out.push("\"$name\":true") }; continue }
+        let value = a.values.get(flag) ?? continue
+        if kind == 'n' { let n = number(a, flag)? ?? continue; out.push("\"$name\":$n"); continue }
+        if kind == 'l' { out.push("\"$name\":${std.json.encode([x.trim() for x in value.split(",")])}"); continue }
+        out.push("\"$name\":${std.json.encode(value)}")
+    }
+    let v = std.json.Value.parse("{${std.text.join(out, ",")}}") ?? fail usage("the arguments cannot be read")
+    Fields.of(v, "bedit ${c.op}", c.names())?
+}
+
+// ---- Fields to edits
+
+fn Fields.list(f: Fields, key: str) -> Vec<str> fails { Refusal } {
+    let v = f.value.get(key) ?? return []
+    if !v.is_array() || v.len() == 0 { fail usage("$key in ${f.what} is not a list with at least one text") }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let text = (v.at(i) ?? .Null).as_str() ?? ""
+        if text == "" { fail usage("$key in ${f.what} holds something that is not a text, or is empty") }
+        out.push(text)
+    }
+    out
+}
+
+/// A number, or a text. `=3` is the text `3`.
+fn Fields.place(f: Fields, key: str) -> str fails { Refusal } {
+    let v = f.value.get(key) ?? return ""
+    if v.as_u64() is .Some(n) { return "$n" }
+    let text = v.as_str() ?? fail usage("$key in ${f.what} is not a whole number or a text")
+    if text == "" || text == "=" { fail usage("$key must not be empty") }
+    text
+}
+
+/// A number that counts from 1, or 0 when it is left out.
+fn Fields.count(f: Fields, key: str) -> u64 fails { Refusal } {
+    let n = f.number(key)? ?? return 0
+    if n == 0 { fail usage("$key counts from 1") }
+    n
+}
+
+/// The edits that change one file. They also work in a batch.
+fn file_edit(op: str, f: Fields) -> Edit fails { Refusal } {
+    let e = Edit { file: f.need("file")?, op: .AddImport, sha256: f.guard()? }
+    match op {
+        "add-import" | "remove-import" => {
+            e.module = f.need("module")?
+            e.names = f.list("names")?
+            if op == "remove-import" {
+                e.op = .RemoveImport
+                e.all = f.flag("all")?
+                e.risky = f.optional_text("risky")?
+                if !(risky_of(e.risky)? is .Refuse | .Skip) { fail usage("risky takes refuse or skip here") }
+                return e
+            }
+            e.alias = f.optional_text("alias")?
+            e.default_name = f.optional_text("default")?
+            e.types = f.flag("type_only")?
+            e.source = f.optional_text("source")?
+            e.caps = f.list("caps")?
+            e.allow_ffi = f.flag("allow_ffi")?
+        },
+        "edit-table-cell" => {
+            e.op = .TableCell
+            e.table = f.place("table")?
+            e.row = f.place("row")?
+            e.column = f.place("column")?
+            e.text = f.need("new")?
+            e.old = f.optional_text("old")?
+        },
+        _ => {
+            e.op = .SplitString
+            e.line = f.count("line")?
+            e.width = f.number("width")? ?? 100
+        },
+    }
+    e
+}
+
+fn mirror_of(f: Fields) -> Mirror fails { Refusal } {
+    let path = f.optional_text("mirror")?
+    let check = f.optional_text("mirror_check")?
+    if path != "" && check != "" { fail usage("use mirror or mirror_check, never both") }
+    if check != "" { Mirror { path: check, check: true } } else { Mirror { path } }
+}
+
+/// What a caller gets: a text for people and the JSON.
+struct Reply { text: str, data: str }
+
+fn reply(o: Outcome) -> Reply { Reply { text: report(o, false), data: std.json.encode(o) } }
+
+fn rename_ask(f: Fields) -> RenameAsk fails { Refusal } {
+    RenameAsk {
+        old: f.need("old")?, new: f.need("new")?, paths: f.list("paths")?, globs: f.list("glob")?, risky: risky_of(f.optional_text("risky")?)?,
+        comments: f.flag("include_comments")?, index_dir: f.optional_text("index_dir")?,
+    }
+}
+
+fn param_ask(f: Fields) -> ParamAsk fails { Refusal } {
+    ParamAsk {
+        symbol: f.need("symbol")?, file: f.optional_text("file")?, line: f.count("line")?, add: f.optional_text("add")?, value: f.optional_text("value")?,
+        position: f.count("position")?, rename: f.optional_text("rename")?, to: f.optional_text("to")?, paths: f.list("paths")?, globs: f.list("glob")?,
+        risky: risky_of(f.optional_text("risky")?)?, index_dir: f.optional_text("index_dir")?,
+    }
+}
+
+fn move_ask(f: Fields) -> MoveAsk fails { Refusal } {
+    let sha256 = f.guard()?
+    if sha256 != "" && !hex_prefix(sha256) { fail usage("the sha256 needs 12 to 64 hex digits") }
+    MoveAsk {
+        file: f.need("file")?, symbol: f.optional_text("symbol")?, line: f.count("line")?, start: f.count("start")?, end: f.count("end")?, sha256,
+        to: f.optional_text("to")?, create: f.flag("create")?, mkdir: f.flag("mkdir")?, before_line: f.number("before_line")?, after_line: f.number("after_line")?,
+        before_symbol: f.optional_text("before_symbol")?, after_symbol: f.optional_text("after_symbol")?, at_end: f.flag("at_end")?,
+    }
+}
+
+fn scratch_ask(f: Fields) -> ScratchAsk fails { Refusal } {
+    ScratchAsk {
+        op: f.need("op")?, name: f.optional_text("name")?, content: f.text("content")?, handle: f.optional_text("handle")?, to: f.optional_text("to")?,
+        ttl: f.optional_text("ttl")?, dir: f.optional_text("scratch_dir")?, mkdir: f.flag("mkdir")?, overwrite: f.flag("overwrite")?,
+    }
+}
+
+/// The command line and MCP both end here.
+fn perform(a: Access, op: str, f: Fields, opt: Options) -> Reply needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    if op == "scratch" {
+        let ask = try { scratch_ask(f)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
+        let done = scratch(a, ask, opt)?
+        return Reply { text: scratch_text(done), data: std.json.encode(done) }
+    }
+    let plan = try {
+        match op {
+            "rename-symbol" => rename_symbol(a, rename_ask(f)?)?,
+            "propagate-param" => propagate_param(a, param_ask(f)?)?,
+            "move-block" => move_block(a, move_ask(f)?)?,
+            _ => Plan { edits: [file_edit(op, f)?] },
+        }
+    } catch { r => fail Rejected { errors: [r], checked: 1 } }
+    if (command(op) ?? fail Rejected { errors: [usage("unknown command")], checked: 0 }).edits_file {
+        let mirror = try { mirror_of(f)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
+        return reply(run_edits(a, plan.edits, mirror, opt)?)
+    }
+    let out = run_plan(a, move plan, opt)?
+    note_claims(a, mut out)
+    reply(out)
+}

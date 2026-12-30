@@ -62,6 +62,13 @@ fn matches(src: [u8], lo: u64, hi: u64, needle: [u8], apart: bool) -> Vec<u64> {
     out
 }
 
+/// `s` without the bytes `b` at its start.
+fn without_lead(s: str, b: u8) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == b { i += 1 }
+    s[i..].clone()
+}
+
 /// A line without any white space.
 fn squash(line: [u8]) -> Vec<u8> { [b for b in line if b != ' ' && b != '\t' && b != '\r' && b != '\n'] }
 

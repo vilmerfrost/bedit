@@ -1,0 +1,285 @@
+namespace bedit
+
+// Tests for the edits of 1.3.0. The pure planners first, then what needs a folder.
+
+fn add(file: str, module: str, names: str) -> Edit {
+    Edit { file: file.clone(), op: .AddImport, module: module.clone(), names: if names == "" { [] } else { [x.trim() for x in names.split(",")] } }
+}
+fn drop(file: str, module: str, names: str) -> Edit { Edit { op: .RemoveImport, ..add(file, module, names) } }
+
+test "Python imports: add, extend, repeat" {
+    let src = "\"\"\"Doc.\"\"\"\nimport os\nfrom a.b import c, d as e\n\nx = os.name\n"
+    assert planned(src, "m.pyi", add("m.pyi", "sys", "")) == src.replace("d as e\n", "d as e\nimport sys\n")
+    assert planned(src, "m.pyi", add("m.pyi", "a.b", "f")) == src.replace("d as e", "d as e, f")
+    for e in [add("m.pyi", "os", ""), add("m.pyi", "a.b", "c"), add("m.pyi", "a.b", "d as e, c")] { assert planned(src, "m.pyi", e) == src }
+    assert planned(src, "m.pyi", add("m.pyi", "z", "c")).starts_with("import_conflict")
+    assert planned(src, "m.pyi", add("m.pyi", "a.b", "g as os")).starts_with("import_conflict")
+    // Without an import: behind the shebang and the docstring.
+    assert planned("#!/usr/bin/env python3\n\"\"\"Doc.\"\"\"\nx = 1\n", "m.pyi", add("m.pyi", "sys", "")) == "#!/usr/bin/env python3\n\"\"\"Doc.\"\"\"\nimport sys\n\nx = 1\n"
+    assert planned("import os\n", "m.pyi", add("m.pyi", "__future__", "annotations")) == "from __future__ import annotations\nimport os\n"
+    assert planned("", "m.pyi", add("m.pyi", ".", "x")) == "from . import x\n"
+    // The style of a list in brackets, and CRLF.
+    let long = "from a import (\r\n    b,\r\n    c,\r\n)\r\n"
+    assert planned(long, "m.pyi", add("m.pyi", "a", "d")) == "from a import (\r\n    b,\r\n    c,\r\n    d,\r\n)\r\n"
+    // An import in a string, a comment or a function does not count.
+    let hidden = "S = '''\nimport json\n'''\ndef f():\n    import json\n"
+    assert planned(hidden, "m.pyi", add("m.pyi", "json", "")).starts_with("import json\n\nS = ")
+    // A class of the same name is another meaning.
+    assert planned("class Row:\n    pass\n", "m.pyi", add("m.pyi", "db", "Row")).contains("already declared in this file on line 1")
+    for bad in ["a b", "a;b", "1a", "a.", ""] { assert planned("", "m.pyi", add("m.pyi", bad, "")).starts_with("usage") }
+    assert planned("", "m.pyi", add("m.pyi", "a", "b c")).starts_with("usage")
+}
+
+test "Python imports: remove" {
+    let src = "import os, sys\nfrom a import (\n    b,\n    c as d,\n)\nfrom z import q\nprint(sys, q)\n"
+    assert planned(src, "m.pyi", drop("m.pyi", "os", "")) == src.replace("os, sys", "sys")
+    assert planned(src, "m.pyi", drop("m.pyi", "sys", "")).starts_with("import_in_use")
+    assert planned(src, "m.pyi", Edit { risky: "skip", ..drop("m.pyi", "sys", "") }) == src.replace("os, sys", "os")
+    assert planned(src, "m.pyi", drop("m.pyi", "a", "c as d")) == src.replace("    c as d,\n", "")
+    assert planned(src, "m.pyi", drop("m.pyi", "a", "b, d")) == src.replace("from a import (\n    b,\n    c as d,\n)\n", "")
+    assert planned(src, "m.pyi", drop("m.pyi", "a", "")).starts_with("usage")
+    assert planned(src, "m.pyi", Edit { all: true, ..drop("m.pyi", "a", "") }) == src.replace("from a import (\n    b,\n    c as d,\n)\n", "")
+    assert planned(src, "m.pyi", drop("m.pyi", "nothing", "")) == src
+    // Any choice of names leaves a list without a comma too many.
+    for (names, left) in [("a", "b, c, d"), ("d", "a, b, c"), ("c, d", "a, b"), ("b, c", "a, d"), ("a, c", "b, d"), ("b, d", "a, c"), ("a, b, d", "c"), ("b, c, d", "a")] {
+        assert planned("from m import a, b, c, d\n", "m.pyi", drop("m.pyi", "m", names)) == "from m import $left\n"
+        assert planned("import { a, b, c, d } from 'm'\n", "m.js", drop("m.js", "m", names)) == "import { $left } from 'm'\n"
+    }
+    // A name in a comment or behind a dot is no use.
+    assert planned("import os\n# os\nx.os = 1\n", "m.pyi", drop("m.pyi", "os", "")) == "# os\nx.os = 1\n"
+    assert planned("import os\nprint(f\"{os.name}\")\n", "m.pyi", drop("m.pyi", "os", "")).starts_with("import_in_use")
+}
+
+test "JavaScript and TypeScript imports" {
+    let src = "import D, { a, type T } from './a'\nimport * as fs from 'fs'\n\na(D, fs)\n"
+    assert planned(src, "m.ts", add("m.ts", "./a", "b as c")) == src.replace("type T }", "type T, b as c }")
+    assert planned(src, "m.ts", add("m.ts", "./a", "a")) == src
+    assert planned(src, "m.ts", add("m.ts", "./b", "a")).starts_with("import_conflict")
+    assert planned(src, "m.ts", add("m.ts", "./b", "x")) == src.replace("'fs'\n", "'fs'\nimport { x } from './b'\n")
+    assert planned(src, "m.ts", Edit { default_name: "R", ..add("m.ts", "react", "useState") }) == src.replace("'fs'\n", "'fs'\nimport R, { useState } from 'react'\n")
+    assert planned(src, "m.ts", Edit { alias: "fs", ..add("m.ts", "fs", "") }) == src
+    assert planned(src, "m.ts", Edit { types: true, ..add("m.ts", "./t", "U") }).contains("import type { U } from './t'\n")
+    assert planned("\"use client\";\nconst x = 1;\n", "m.tsx", add("m.tsx", "./b", "y")) == "\"use client\";\nimport { y } from \"./b\";\n\nconst x = 1;\n"
+    assert planned(src, "m.ts", drop("m.ts", "./a", "T")) == src.replace(", type T", "")
+    assert planned(src, "m.ts", drop("m.ts", "./a", "a")).starts_with("import_in_use")
+    assert planned(src, "m.ts", drop("m.ts", "fs", "")).starts_with("import_in_use")
+    assert planned("import './a.css'\nimport { b } from './b'\n", "m.ts", drop("m.ts", "./b", "b")) == "import './a.css'\n"
+    assert planned(src, "m.ts", add("m.ts", "a'b", "x")).starts_with("usage")
+    assert planned("fn main() {}\n", "m.rs", add("m.rs", "a", "b")).starts_with("no_symbols")
+}
+
+test "Blood packages" {
+    let src = "Package {\n    name: \"x\"\n    deps: [\n        Dep { name: \"a\", source: .Blood }\n    ]\n}\n"
+    let csv = Edit { caps: [".Fs", "Env"], ..add("package.blood", "csv", "") }
+    let with = src.replace(".Blood }\n", ".Blood }\n        Dep { name: \"csv\", source: .Blood, caps: [.Fs, .Env] }\n")
+    assert planned(src, "package.blood", csv) == with
+    assert planned(with, "package.blood", csv) == with
+    assert planned(with, "package.blood", add("package.blood", "csv", "")).starts_with("import_conflict")
+    assert planned(with, "package.blood", drop("package.blood", "csv", "")) == src
+    assert planned("Package {\n    name: \"x\"\n}\n", "package.blood", add("package.blood", "a", "")) == src
+    assert planned("fn f() {}\n", "a.blood", add("a.blood", "a", "")).contains("package.blood")
+    for bad in [".Git {", "Blood", ".Blood }", ".Blood, x: 1", ".Git\n{ }"] { assert planned(src, "package.blood", Edit { source: bad.clone(), ..add("package.blood", "b", "") }).starts_with("usage") }
+}
+
+fn risks(src: str, lang: Lang, name: str, member: bool) -> str {
+    let decls = symbols(src, lang) ?? []
+    let declared: Vec<u64> = []
+    for d in decls { if d.name == name || d.name.ends_with(".$name") { declared.push(std.bytes.find(src, d.from, src.len(), name)) } }
+    std.text.join([if u.risk == "" { if u.call { "call" } else { "ok" } } else { u.risk.clone() } for u in uses_of(src, lang, Target { name: name.clone(), member, declared, owners: if member { ["A"] } else { [] } }, decls)], " ")
+}
+
+test "uses of a name" {
+    assert risks("def old(): pass\nold()\nx.old()\nolder()\nf(old=1)\n# old\ns = 'old'\ns = 'an old one'\n", .Python, "old", false) == "ok call member other comment string text"
+    // A local of the same name makes its whole function uncertain, and nothing else.
+    assert risks("def old(): pass\ndef f(old):\n    return old()\ndef g():\n    return old()\n", .Python, "old", false) == "ok shadow shadow call"
+    assert risks("def old(): pass\nprint(f\"{old()} old {x:>{old()}}\")\n", .Python, "old", false).starts_with("ok call")
+    assert risks("function old() {}\nconst o = { old: 1, b: old };\nconst { old } = x;\n", .Script, "old", false).contains("other")
+    // A method needs its dot.
+    assert risks("class A:\n    def old(self): pass\n    alias = old\ndef f(a, old):\n    a.old()\n    old()\n", .Python, "old", true) == "ok bare other receiver other"
+    assert risks("fn A.old(a: A) {}\nfn f(a: A) { let old = 1; a.old(); g(old) }\n", .Blood, "old", true) == "ok other call other"
+    assert risks("const s = `old $${old()}`\nfunction old() {}\n", .Script, "old", false).contains("ok")
+}
+
+test "a member needs a dot behind its own type" {
+    // The type is known from the parameter, the value, the class around it or the name itself.
+    let py = "class A:\n    def old(self): pass\n    def f(self): self.old()\nclass B(A):\n    def g(self): self.old()\nclass C:\n    def h(self): self.old()\n"
+    assert risks(py, .Python, "old", true) == "ok call call receiver"
+    let calls = "class A:\n    def old(self): pass\ndef f(a: A, b: dict, c):\n    a.old(); b.old(); c.old(); A.old(a); A().old()\n    c = A(1)\n    c.old(); print(f'{a.old()}')\ndef g(a):\n    a.old()\n"
+    assert risks(calls, .Python, "old", true) == "ok call receiver receiver call call call call receiver"
+    assert risks("fn A.old(a: A) {}\nfn f(mut x: A, y: B) { x.old(); y.old(); let z = A.new(); z.old(); let w = b.A { n: 1 }; w.old(); q.old() }\n", .Blood, "old", true) == "ok call receiver call call receiver"
+    assert risks("class A { old() {} run() { this.old(); this.a.old(); this.b.old() } a: A = new A(); b = make() }\n", .Script, "old", true) == "ok call call receiver"
+    assert risks("type A struct{}\nfunc (a *A) old() {}\nfunc f(x *A, y B) { x.old(); y.old(); z := &A{}; z.old() }\n", .Go, "old", true) == "ok call receiver call"
+    // The field of a struct is not the function.
+    assert risks("func old() {}\ntype S struct{ old int }\ntype T struct {\n\told, b int\n}\n", .Go, "old", false) == "ok other other"
+}
+
+test "table cells" {
+    let src = "# A\n\n| k | v |\n|---|--:|\n| x | 1 |\n| y | 2 |\n\n## B\n\n```\n| k | v |\n|---|---|\n| z | 9 |\n```\n\nk | v\n:-:|---\nx | `a\\|b`\n"
+    let e = Edit { file: "a.md", op: .TableCell, table: "1", row: "x", column: "v", text: "7" }
+    assert planned(src, "a.md", e) == src.replace("| x | 1 |", "| x | 7 |")
+    assert planned(src, "a.md", Edit { row: "2", column: "2", ..e.clone() }) == src.replace("| y | 2 |", "| y | 7 |")
+    assert planned(src, "a.md", Edit { table: "B", ..e.clone() }) == src.replace("x | `a\\|b`", "x | 7")
+    assert planned(src, "a.md", Edit { text: "a|b", ..e.clone() }) == src.replace("| x | 1 |", "| x | a\\|b |")
+    // Several tables, a missing row, a stale value and text that would break the row.
+    assert planned(src, "a.md", Edit { table: "", ..e.clone() }).contains("2")
+    assert planned(src, "a.md", Edit { row: "q", ..e.clone() }).contains("\"x\", \"y\"")
+    assert planned(src, "a.md", Edit { old: "2", ..e.clone() }) == "not_found: the cell on line 5 holds \"1\", not \"2\""
+    assert planned(src, "a.md", Edit { text: "a\nb", ..e.clone() }).starts_with("usage")
+    assert planned(src, "a.md", Edit { text: "a\\", ..e.clone() }).starts_with("usage")
+    // A table in a code block is text.
+    assert planned(src, "a.md", Edit { table: "3", ..e.clone() }).starts_with("not_found")
+    assert planned(src, "a.md", Edit { table: "2", row: "z", ..e }).starts_with("not_found")
+}
+
+/// The value of the only string in a Python or Blood source, by the reader of `split.blood`.
+fn split_of(src: str, path: str, width: u64) -> str { planned(src, path, Edit { file: path.clone(), op: .SplitString, line: 1, width }) }
+
+test "strings split at safe places" {
+    let py = split_of("x = 'aaaa bbbb \\n\\x41 cccc \\\\ dddd eeee ffff'\n", "a.pyi", 16)
+    assert py.starts_with("x = (\n    'aaaa bbbb ") && py.replace("'\n    '", "") == "x = (\n    'aaaa bbbb \\n\\x41 cccc \\\\ dddd eeee ffff'\n)\n"
+    // An argument needs no brackets of its own, and the parts keep the prefix.
+    let arg = split_of("f(rb'aaaa bbbb cccc dddd eeee ffff')\n", "a.pyi", 16)
+    assert arg.contains("rb'aaaa bbbb ") && arg.split("rb'").len() > 2
+    let blood = split_of("const H: str = \"aaaa bbbb \\n cccc dddd eeee ffff\"\n", "a.blood", 16)
+    assert blood == "const H: str = std.text.join([\n    \"aaaa bbbb \\n \",\n    \"cccc dddd eeee \",\n    \"ffff\",\n], \"\")\n"
+    // `$$` stands for a value in Blood.
+    assert split_of("const H: str = \"aaaa bbbb $$x cccc dddd eeee ffff\"\n", "a.blood", 16).starts_with("usage")
+    // Raw text that holds its own quote signs keeps enough of them.
+    assert split_of("const H: str = r##\"aaaa \"# bbbb cccc dddd eeee ffff\"##\n", "a.blood", 16).contains("r##\"")
+    for (src, path) in [("x = f'aaaa bbbb {y} cccc dddd eeee'\n", "a.pyi"), ("const s = `aaaa bbbb $${y} cccc dddd eeee`;\n", "a.ts"), ("x = 'short'\n", "a.pyi"), ("x = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'b'\n", "a.txt")] {
+        assert !split_of(src, path, 16).starts_with("x =") && !split_of(src, path, 16).starts_with("const")
+    }
+    assert split_of("x = 'aaaa bbbb cccc dddd'\n", "a.pyi", 8).starts_with("usage")
+}
+
+test "mirrored changes" {
+    let old = "# A\n\none\ntwo\nthree\n\nend\n"
+    let other = "# B\n\nzero\none\ntwo\nthree\n\nother\n"
+    let new = old.replace("two\n", "2\n2b\n")
+    let (spans, missing) = mirror_spans(old, new, other)
+    assert missing.is_empty() && std.text.from_utf8_lossy(rebuild(other, spans)) == other.replace("two\n", "2\n2b\n")
+    // Not there, or there twice: no guess.
+    assert mirror_spans(old, new, "# B\n").1 == [4]
+    assert mirror_spans(old, new, "one\ntwo\nthree\n--\none\ntwo\nthree\n").1.len() == 1
+}
+
+/// An unknown name gives an empty command, which no assertion below accepts.
+fn known(op: str) -> Command { command(op) ?? Command { op: "", tool: "", about: "", places: "", fields: "" } }
+
+test "one table makes flags, fields and schemas" {
+    let tools = std.json.Value.parse(all_tools())?.get("tools")?
+    for op in COMMANDS {
+        let c = known(op)
+        let (valued, plain) = flags_of(op)
+        let schema = std.json.Value.parse(c.schema())?
+        let props = schema.get("inputSchema")?.get("properties")?
+        for (name, kind, required) in c.list() {
+            assert field_help(op, name) != "" && (props.get(name)?.get("description")?.as_str() ?? "") != ""
+            if !has_word(c.places, name) { assert has_word(if kind == 'b' { plain } else { valued }, flag_name(name)) }
+            if required { assert schema.get("inputSchema")?.get("required")?.encode().contains("\"$name\"") }
+        }
+        assert is_command(op) && c.help().contains("Usage: bedit $op") && tool_label(c.tool) == "mcp-$op"
+        let listed = false
+        for i in 0..tools.len() { if (tools.at(i)?.get("name")?.as_str() ?? "") == c.tool { listed = true } }
+        assert listed
+    }
+    assert command("rm").is_none() && command_of_tool("bedit_rm").is_none()
+    assert !all_tools().contains("%")
+}
+
+test "arguments of the command line become the fields of the tool" {
+    provide { std.sys.Host, std.os.Libc } {
+        let a = parse(["add-import", "a.pyi", "--module", "m", "--names", "x, y as z", "--check-sha256", "0123456789ab"])?
+        check_shape(a)?
+        let e = file_edit("add-import", request_fields(a, known("add-import"))?)?
+        assert e.names == ["x", "y as z"] && e.module == "m" && e.sha256 == "0123456789ab"
+        let cell = parse(["edit-table-cell", "a.md", "--row", "3", "--column", "=3", "--new", "x"])?
+        let c = file_edit("edit-table-cell", request_fields(cell, known("edit-table-cell"))?)?
+        assert c.row == "3" && c.column == "=3" && c.table == ""
+        for bad in ["rename-symbol a", "rename-symbol a b c", "scratch", "scratch list x", "add-import"] {
+            let words: Vec<str> = [w.clone() for w in bad.split(" ")]
+            let refused = try { check_shape(parse(words)?)?; false } catch { r => r.code == "usage" }
+            assert refused
+        }
+    }
+    let both = r#"[{"file":"a.pyi","op":"add-import","module":"m","mirror":"b.pyi"}]"#
+    assert batch_code(both).contains("unknown field")
+    assert batch_code(r#"[{"file":"a.md","op":"edit-table-cell","row":0.5,"column":1,"new":"x"}]"#).contains("row")
+}
+
+test "time to live" {
+    for (text, ms) in [("", DAY_MS), ("5ms", 5u64), ("90s", 90_000), ("30m", 1_800_000), ("7d", 604_800_000)] { assert read_ttl(text)? == ms }
+    for bad in ["0m", "5", "m", "31d", "-1h", "1 h", "99999999999999999999d"] { assert (try { let _ = read_ttl(bad)?; "" } catch { r => r.code.clone() }) == "usage" }
+}
+
+fn tree(c: Case) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.put("lib.pyi", "def old(a, b=1):\n    return a + b\n")?
+    c.put("app.pyi", "from lib import old\nprint(old(1), old(2, b=3))\n")?
+}
+
+fn rename_plan(c: Case, dir: str) -> Plan needs { std.sys.Fs } fails { Refusal } {
+    rename_symbol(Access.open([c.dir.clone()], true)?, RenameAsk { old: "old", new: "fresh", index_dir: dir.clone() })?
+}
+
+test "a snapshot saves work and an old one hides nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let c = Case { exe: "", dir: std.sys.Fs.resolve(tmp.path())? }
+        tree(c)?
+        std.sys.Fs.make_dir_all("${c.dir}/.git")?
+        let facts: Vec<bsafe.index.FileFacts> = []
+        for name in ["lib.pyi", "app.pyi"] { let text = c.see(name)?; facts.push(bsafe.index.extract_file_facts(name, text, text.len(), 0) ?? continue) }
+        let dir = "${c.dir}/.git/$INDEX_FOLDER"
+        std.sys.Fs.make_dir_all(dir)?
+        let .Some(none) = rename_plan(c, "")?.found else { assert false; return }
+        assert none.from_index == 0 && none.extracted == 2
+        bsafe.index.write_snapshot(dir, bsafe.index.CodeSnapshot.from_facts(std.text.repeat("a", 40), std.text.repeat("b", 40), 1, move facts))?
+        let first = rename_plan(c, "")?
+        let .Some(seen) = first.found else { assert false; return }
+        assert seen.from_index == 2 && seen.extracted == 0 && first.edits.len() == 2
+        // One file changes and one is new. Neither is in the snapshot as it is now.
+        c.put("app.pyi", "from lib import old\n\nold(4)\nold(5)\n")?
+        c.put("new.pyi", "import lib\nlib.old(6)\n")?
+        let next = rename_plan(c, "")?
+        let .Some(now) = next.found else { assert false; return }
+        assert now.from_index == 1 && now.extracted == 2 && next.edits.len() == 3
+    }
+}
+
+test "a claim of another checkout is a notice" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let c = Case { exe: "", dir: std.sys.Fs.resolve(tmp.path())? }
+        c.put("src/a", "1\n")?
+        let a = Access.open([c.dir.clone()], true)?
+        let lease = "{\"owner\":\"x\",\"branch\":\"lane\",\"paths\":[\"src/\"],\"expires\":UNTIL}"
+        let e = Edit { file: "src/a", op: .Lines, start: 1, end: 1, text: "2" }
+        c.put(".git/bdiff-live-claims/other.json", lease.replace("UNTIL", "${now_ms() + 100_000}"))?
+        let held = run_edits(a, [e.clone()], Mirror {}, Options { dry: true })?
+        assert held.warnings.len() == 1 && held.warnings[0].code == "claim_overlap" && report(held, false).contains("branch lane")
+        c.put(".git/bdiff-live-claims/other.json", lease.replace("UNTIL", "1"))?
+        assert run_edits(a, [e.clone()], Mirror {}, Options { dry: true })?.warnings.is_empty()
+        c.put(".git/bdiff-live-claims/other.json", "broken")?
+        assert run_edits(a, [e], Mirror {}, Options { dry: true })?.warnings.is_empty()
+    }
+}
+
+test "a write that fails rolls a rename back in every file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let c = Case { exe: "", dir: std.sys.Fs.resolve(tmp.path())? }
+        tree(c)?
+        let before = [c.see("lib.pyi")?, c.see("app.pyi")?]
+        let a = Access.open([c.dir.clone()], true)?
+        let plan = rename_plan(c, "")?
+        assert plan.edits.len() == 2 && failed_index(a, plan.edits, std.sync.Atomic.new(0u64)) == 1
+        assert c.see("lib.pyi")? == before[0] && c.see("app.pyi")? == before[1]
+        // The plan is bound to the versions that it read.
+        c.put("app.pyi", "from lib import old\n")?
+        let code = try { let _ = execute(a, plan.edits, Options {})?; "" } catch { r => r.errors[0].code.clone() }
+        assert code == "sha256_mismatch" && c.see("lib.pyi")? == before[0]
+    }
+}

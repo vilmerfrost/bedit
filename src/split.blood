@@ -1,0 +1,144 @@
+namespace bedit
+
+// Splits one long string literal into parts that join to the same bytes. The new source is read back, and nothing is
+// written unless the parts hold exactly what the literal held. Pure.
+
+/// `head` stands before the body and `tail` behind it, for the literal and for each part.
+struct Literal { from: u64, to: u64, head: str, tail: str, body: u64, end: u64, raw: bool }
+
+fn literal_of(src: [u8], c: Code, i: u64) -> Literal fails { Refusal } {
+    let t = c.toks[i]
+    let from = t.at
+    // The letters of a prefix are a token of their own, except in Blood.
+    if i > 0 && c.toks[i - 1].end == t.at && c.toks[i - 1].kind == 'a' {
+        from = c.toks[i - 1].at
+        if c.lang is .Script {
+            if !says(c, i - 1, "raw") || near_kind(c, i, 2) != '.' || !near_says(c, i, 3, "String") { fail usage("the string has a tag, so its value is not known") }
+            from = c.toks[i - 3].at
+        }
+    }
+    let prefix = std.text.from_utf8_lossy(src[from..t.at])
+    let k = t.at
+    let raw = c.lang is .Script && prefix != ""
+    if c.lang is .Python {
+        let low = std.text.ascii_lower_str(prefix)
+        raw = low.contains("r")
+        if low.contains("f") || low.contains("t") { fail usage("an f-string holds code") }
+    }
+    if c.lang is .Blood {
+        if prefix != "" { fail usage("only text literals can be split") }
+        if src[k] == 'r' { raw = true; k += 1; while src[k] == '#' { k += 1 } }
+    }
+    let quote = src[k]
+    let marks: u64 = if c.lang is .Python && k + 2 < t.end && src[k + 1] == quote && src[k + 2] == quote && t.end - k >= 6 { 3 } else { 1 }
+    let head = std.text.from_utf8_lossy(src[from..k + marks])
+    let hashes = if c.lang is .Blood && raw { k - t.at - 1 } else { 0u64 }
+    let tail = "${std.text.repeat(std.text.from_utf8_lossy([quote]), marks)}${std.text.repeat("#", hashes)}"
+    if t.end < k + marks + tail.len() || !has(src, t.end - tail.len(), tail) { fail Refusal.new("symbols_unclear", "cannot tell where the string ends") }
+    let end = t.end - tail.len()
+    let l = Literal { from, to: t.end, head, tail, body: k + marks, end, raw }
+    let body = src[l.body..l.end]
+    if !raw && c.lang is .Blood && has_byte(body, '$') { fail usage("the string holds $$, so its value is not fixed") }
+    if quote == '`' && std.bytes.find(body, 0, body.len(), "$${") < body.len() { fail usage("the template holds code") }
+    l
+}
+
+/// The bytes that must stay together at `i`: a character or an escape.
+fn unit_len(body: [u8], i: u64, lang: Lang, raw: bool) -> u64 {
+    let n: u64 = 1
+    if body[i] == '\\' && !(raw && lang is .Blood) && i + 1 < body.len() {
+        let b = body[i + 1]
+        n = 2
+        if !raw {
+            if b == 'x' { n = 4 }
+            if b == 'u' { n = 6 }
+            if b == 'U' { n = 10 }
+            if (b == 'u' || b == 'N') && i + 2 < body.len() && body[i + 2] == '{' { n = std.bytes.find_byte(body, i, body.len(), '}') + 1 - i }
+            if b >= '0' && b <= '7' { while n < 4 && i + n < body.len() && body[i + n] >= '0' && body[i + n] <= '7' { n += 1 } }
+        }
+    }
+    if body[i] == '\r' && i + 1 < body.len() && body[i + 1] == '\n' { n = 2 }
+    let end = std.num.min(i + n, body.len())
+    while end < body.len() && (body[end] & 192) == 128 { end += 1 }
+    end - i
+}
+
+/// Ranges of the body, each at most `width` bytes unless one unit is longer. Cuts after a line end, else after a space.
+fn cut_body(body: [u8], lang: Lang, l: Literal, width: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    let line: u64 = 0
+    let space: u64 = 0
+    let last: u64 = 0
+    while i < body.len() {
+        let n = unit_len(body, i, lang, l.raw)
+        if i + n - from > width && last > from {
+            let at = if line > from { line } else if space > from { space } else { last }
+            out.push((from, at))
+            from = at
+            i = at
+            last = at
+            continue
+        }
+        i += n
+        // A quote before the closing quotes, or an octal escape before a digit, would read as something else.
+        let quote = l.tail.len() == 3 && lang is .Python && body[i - 1] == l.tail.byte(0)
+        if !quote { last = i; if body[i - 1] == ' ' { space = i }; if body[i - 1] == '\n' { line = i } }
+    }
+    if from < body.len() { out.push((from, body.len())) }
+    out
+}
+
+fn same_parts(text: [u8], lang: Lang, body: [u8]) -> bool {
+    let c = read_code(text, lang)
+    if c.broken != "" { return false }
+    let got = std.bytes.Bytes.new()
+    for i in 0..c.toks.len() {
+        if c.toks[i].kind != '"' || c.toks[i].end - c.toks[i].at <= 2 { continue }
+        let l = literal_of(text, c, i) ?? return false
+        let k = l.body
+        while k < l.end { k += unit_len(text[0..l.end], k, lang, l.raw) }
+        if k != l.end { return false }
+        got.push_bytes(text[l.body..l.end])
+    }
+    std.bytes.cmp(got, body) is .Equal
+}
+
+fn plan_split(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails { Refusal } {
+    let lang = source_language(path, src) ?? Lang.Toml
+    if !(lang is .Blood | .Python | .Script) { fail Refusal.new("no_symbols", "split-string reads Blood, Python, JavaScript and TypeScript") }
+    if e.width < 16 { fail usage("width must be at least 16") }
+    if e.line == 0 || e.line > lines.count() { fail Refusal.new("no_such_line", "line ${e.line} does not exist: the file has ${plural(lines.count(), "line")}") }
+    let c = read_code(src, lang)
+    if c.broken != "" { fail Refusal.new("symbols_unclear", "cannot read the file: ${c.broken}") }
+    let hits = [i for i in 0..c.toks.len() if c.toks[i].kind == '"' && c.toks[i].at < lines.end(e.line) && c.toks[i].end > lines.begin(e.line) && c.toks[i].end - c.toks[i].at > e.width]
+    if hits.is_empty() { fail Refusal.new("not_found", "no string on line ${e.line} is longer than ${e.width} bytes") }
+    if hits.len() > 1 { fail Refusal.new("ambiguous", "${hits.len()} long strings are on line ${e.line}. Raise width or split the line first") }
+    let i = hits[0]
+    let l = literal_of(src, c, i)?
+    let body = src[l.body..l.end]
+    let first = i
+    while first > 0 && c.toks[first].at > l.from { first -= 1 }
+    if near_says(c, first, 1, "from import test describe it case") || kind_at(c, i + 1) == ':' || is_arrow(c, i + 2) { fail usage("this string has to stay one literal here") }
+    if lang is .Script && (c.toks[first].first && kind_at(c, i + 1) == ';' && first == i || (near_kind(c, first, 1) == '=' && c.toks[first - 1].end == c.toks[first].at)) { fail usage("a directive or a JSX attribute has to stay one literal") }
+    let parts = cut_body(body, lang, l, e.width)
+    if parts.len() < 2 { fail Refusal.new("no_change", "the string cannot be cut into parts of ${e.width} bytes") }
+    let at = lines.at(l.from)
+    let nl = if crlf_at(src, lines, at) { "\r\n" } else { "\n" }
+    let edge = lines.begin(at)
+    while edge < src.len() && (src[edge] == ' ' || src[edge] == '\t') { edge += 1 }
+    let indent = std.text.from_utf8_lossy(src[lines.begin(at)..edge])
+    let out = std.bytes.Bytes.new()
+    out.push_str(if lang is .Blood { "std.text.join([" } else { "(" })
+    for k in 0..parts.len() {
+        out.push_str("$nl$indent    ${l.head}")
+        out.push_bytes(body[parts[k].0..parts[k].1])
+        out.push_str(l.tail)
+        if lang is .Blood { out.push_byte(',') }
+        if lang is .Script && k + 1 < parts.len() { out.push_str(" +") }
+    }
+    out.push_str("$nl$indent${if lang is .Blood { "], \"\")" } else { ")" }}")
+    if !same_parts(out, lang, body) { fail Refusal.new("byte_proof", "the parts do not read back as the same bytes") }
+    [Span { from: l.from, to: l.to, text: out.into_vec() }]
+}

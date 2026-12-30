@@ -1,0 +1,214 @@
+namespace bedit
+
+// Finds the files of a repository that hold a name, and what `bsafe.index` knows about them. Every file is searched:
+// an index can be old, and a missed reference would break the code. Facts from the shared snapshot are used only when
+// the hash of the file still agrees, else they are read from the file again.
+
+const SCRATCH: str = ".bedit-scratch"
+/// Where `bbrain index` puts the shared index: in the Git directory that all worktrees use, else below the folder itself.
+const INDEX_FOLDER: str = "blood-index/v1"
+/// Larger files that are no source are not searched for mentions.
+const MAX_PROSE: u64 = 1_048_576
+
+struct Scope { root: str, paths: Vec<str> = [], globs: Vec<walk.Glob> = [] }
+
+struct Source {
+    rel: str, path: str, bytes: Vec<u8>, sha256: str, lang: Lang, scoped: bool,
+    decls: Vec<Symbol> = [], symbols: Vec<bsafe.index.SymbolEntry> = [], imports: Vec<bsafe.index.ImportEdge> = [],
+    /// Why the file cannot be read as code.
+    broken: str = "",
+}
+
+struct Scan {
+    scope: Scope, sources: Vec<Source> = [],
+    /// Files that are no source and hold the name: path and line.
+    mentions: Vec<(str, u64)> = [],
+    scanned: u64 = 0, from_index: u64 = 0, extracted: u64 = 0, calls: u64 = 0,
+    /// Files that could not be searched.
+    unread: Vec<str> = [],
+}
+
+fn Scope.holds(s: Scope, rel: str) -> bool {
+    let inside = s.paths.is_empty()
+    for p in s.paths { if p == "" || rel == p || under(p, rel).is_some() { inside = true } }
+    inside && walk.allowed(s.globs, rel, .File)
+}
+
+fn scope_of(a: Access, paths: Vec<str>, globs: Vec<str>) -> Scope needs { std.sys.Fs } fails { Refusal } {
+    let root = a.roots[0].real.clone()
+    let out = Scope { root, globs: [walk.Glob.parse(g) for g in globs] }
+    for p in paths {
+        let full = mac_alias(std.path.normalize(if p.starts_with("/") { p.clone() } else { child_path(a.base, p) }))
+        if full == out.root { out.paths.push(""); continue }
+        let start = under(out.root, full) ?? fail Refusal { file: p.clone(), ..Refusal.new("outside", "paths must lie inside ${out.root}") }
+        if entry(full)?.is_none() { fail Refusal { file: p.clone(), ..Refusal.new("no_such_file", "no such file or folder") } }
+        out.paths.push(full[start..].clone())
+    }
+    out
+}
+
+/// Whether `name` stands in `src` as a word of its own. Answers the offset of the first.
+fn first_word(src: [u8], name: str) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        let hit = std.bytes.find(src, at, src.len(), name)
+        if hit + name.len() > src.len() { return .None }
+        let end = hit + name.len()
+        if (hit == 0 || !word_byte(src[hit - 1])) && (end == src.len() || !word_byte(src[end])) { return .Some(hit) }
+        at = hit + 1
+    }
+}
+
+fn read_index(root: str, dir: str) -> Option<bsafe.index.MergedIndexView> needs { std.sys.Fs } {
+    let folder = dir.clone()
+    if folder == "" {
+        let common = common_dir(repository(root))
+        folder = if common == "" { child_path(root, ".$INDEX_FOLDER") } else { child_path(common, INDEX_FOLDER) }
+    }
+    // The index names files from the top of the repository.
+    if repository(root) != root { return .None }
+    let snap = bsafe.index.read_snapshot(folder) ?? return .None
+    let tree = bsafe.index.worktree_hash(root)
+    let overlay = bsafe.index.read_overlay(folder, tree) ?? bsafe.index.WorktreeOverlay.empty(tree, snap.commit_sha)
+    if overlay.base_commit_sha != snap.commit_sha { overlay = bsafe.index.WorktreeOverlay.empty(tree, snap.commit_sha) }
+    // Without a sound index every file is read, so nothing is lost.
+    .Some(bsafe.index.merge_snapshot_and_overlay(move snap, move overlay) ?? return .None)
+}
+
+/// Files that Git ignores, other checkouts inside this one, scratch files, links and everything behind the fence stay out.
+fn scan_repo(a: Access, scope: Scope, name: str, index_dir: str) -> Scan needs { std.sys.Fs } {
+    let root = scope.root.clone()
+    let out = Scan { scope: scope.clone() }
+    let w = walk.Walk.new(walk.Options { roots: [std.path.OsPath.from_str(root)], hidden: true })
+    let skip: str = ""
+    while w.next() is .Some(e) {
+        let rel = e.rel.to_str_lossy()
+        if skip != "" && rel.starts_with(skip) { continue }
+        let path = child_path(root, rel)
+        if e.kind is .Dir {
+            if e.name.to_str_lossy() == SCRATCH || (std.sys.Fs.exists("$path/.git") ?? false) { skip = "$rel/" }
+            continue
+        }
+        if !(e.kind is .File) || !a.policy.check_path(path).is_allowed() { continue }
+        let known = language(rel).is_some()
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, if known { MAX_FILE } else { MAX_PROSE })? } catch {
+            std.sys.IoError { .. } => { if known { out.unread.push(rel.clone()) }; continue }
+        }
+        out.scanned += 1
+        let hit = first_word(bytes, name) ?? continue
+        if has_byte(bytes, 0) { continue }
+        let lang = source_language(rel, bytes) ?? {
+            out.mentions.push((rel.clone(), std.bytes.count_byte(bytes.view_range(0, hit), '\n') + 1))
+            continue
+        }
+        out.sources.push(Source { rel: rel.clone(), path, sha256: digest(bytes), lang, scoped: scope.holds(rel), bytes: std.bytes.Bytes.into_vec(move bytes) })
+    }
+    add_facts(mut out, read_index(root, index_dir), name)
+    out
+}
+
+fn add_facts(mut out: Scan, index: Option<bsafe.index.MergedIndexView>, name: str) {
+    let places: Map<str, u64> = Map.new()
+    let sources = std.mem.take(mut out.sources)
+    if index is .Some(view) {
+        for i in 0..sources.len() {
+            let known = view.file(sources[i].rel) ?? continue
+            if known.content_hash != sources[i].sha256[0..32] { continue }
+            let facts = [x.to_owned() for x in view.file_symbols(sources[i].rel)]
+            places.insert(sources[i].rel.clone(), i)
+            sources[i].symbols = facts
+        }
+        for m in view.imports() { if places.get_view(m.file_path) is .Some(i) { sources[i].imports.push(m.clone()) } }
+        for c in view.find_callers(name) { if places.contains(c.file_path) { out.calls += 1 } }
+        out.from_index = places.len()
+    }
+    for s in mut sources {
+        let (decls, broken) = try { (symbols(s.bytes, s.lang)?, "") } catch { r => (Vec.new<Symbol>(), r.message.clone()) }
+        s.decls = decls
+        s.broken = broken
+        if places.contains(s.rel) || bsafe.index.language_of(s.rel) == .Other { continue }
+        let facts = bsafe.index.extract_file_facts(s.rel, s.bytes, s.bytes.len(), 0) ?? continue
+        out.extracted += 1
+        for c in facts.calls { if c.callee_name == name || c.callee_name.ends_with(".$name") { out.calls += 1 } }
+        s.symbols = facts.symbols.clone()
+        s.imports = facts.imports.clone()
+    }
+    out.sources = sources
+}
+
+/// One place that declares the name.
+struct Declared { source: u64, at: u64, line: u64, full: str, member: bool, body: bool }
+
+fn kind_is_code(kind: str) -> bool { kind != "test" && kind != "describe" && kind != "it" }
+
+/// All declarations of `name` in one file. A prototype has no body and does not count as a second definition.
+fn declared_in(s: Source, index: u64, name: str) -> Vec<Declared> {
+    let out: Vec<Declared> = []
+    let c = read_code(s.bytes, s.lang)
+    let lines = Lines.of(s.bytes)
+    let tail = ".$name"
+    let at: u64 = 0
+    for k in 0..s.decls.len() {
+        let d = s.decls[k]
+        if d.hidden || !kind_is_code(d.kind) || (d.name != name && !d.name.ends_with(tail)) { continue }
+        while at > 0 && at < c.toks.len() && c.toks[at].at > d.from { at -= 1 }
+        while at < c.toks.len() && c.toks[at].at < d.from { at += 1 }
+        let i = at
+        while i < c.toks.len() && c.toks[i].at < d.to && !says(c, i, name) { i += 1 }
+        if i >= c.toks.len() || c.toks[i].at >= d.to { continue }
+        // The declaration around it decides: a function inside a function is no member.
+        let member = d.name.ends_with(tail)
+        for back in 1..=k {
+            let p = s.decls[k - back]
+            if p.from <= d.from && p.to >= d.to { member = member && p.kind != "function" && p.kind != "method" && p.kind != "fn" && p.kind != "func" && kind_is_code(p.kind); break }
+        }
+        out.push(Declared { source: index, at: c.toks[i].at, line: lines.at(c.toks[i].at), full: d.name.clone(), member, body: d.body })
+    }
+    // The index knows constants of Python that the symbol reader leaves out.
+    for d in s.symbols {
+        if d.name != name || !(d.kind == .Const) { continue }
+        let i: u64 = 0
+        while i < c.toks.len() && !(says(c, i, name) && lines.at(c.toks[i].at) >= d.start_line) { i += 1 }
+        if i == c.toks.len() || lines.at(c.toks[i].at) > d.end_line { continue }
+        let known = false
+        for x in out { if x.at == c.toks[i].at { known = true } }
+        if !known { out.push(Declared { source: index, at: c.toks[i].at, line: lines.at(c.toks[i].at), full: name.clone(), member: false, body: true }) }
+    }
+    out
+}
+
+/// Names that lead to the module of a file: its stem, its folder and, in Blood, its namespace.
+fn module_names(s: Source) -> Vec<str> {
+    let out: Vec<str> = []
+    let file = std.path.file_name(s.rel) ?? ""
+    let stem = file[0..std.bytes.rfind_byte(file, '.') ?? file.len()].clone()
+    let folder = std.path.file_name(std.path.parent(s.rel) ?? "") ?? ""
+    if stem != "" && stem != "index" && stem != "__init__" && stem != "mod" { out.push(stem) }
+    if folder != "" && (out.is_empty() || s.lang is .Go) { out.push(folder) }
+    if s.lang is .Script { out.push("exports") }
+    if s.lang is .Blood {
+        let c = read_code(s.bytes, .Blood)
+        for i in 0..c.toks.len() {
+            if c.toks[i].first && says(c, i, "namespace") && is_name(c, i + 1) { let (name, _) = dotted(c, i + 1); out.push(name[if std.bytes.rfind_byte(name, '.') is .Some(dot) { dot + 1 } else { 0 }..].clone()) }
+        }
+    }
+    out
+}
+
+/// What an importing file calls that module.
+fn aliases_in(s: Source, modules: Vec<str>) -> Vec<str> {
+    let out = modules.clone()
+    for m in s.imports {
+        let cut = 0u64
+        for i in 0..m.target.len() { if m.target.byte(i) == '.' || m.target.byte(i) == '/' { cut = i + 1 } }
+        if modules.contains(m.target[cut..].clone()) && m.alias != "" && m.alias != "*" { out.push(m.alias.clone()) }
+    }
+    out
+}
+
+fn found_of(scan: Scan, all: Vec<Declared>) -> Found {
+    Found {
+        scanned: scan.scanned, candidates: scan.sources.len() + scan.mentions.len(), from_index: scan.from_index, extracted: scan.extracted, calls: scan.calls,
+        declarations: ["${scan.sources[d.source].rel}:${d.line} ${d.full}" for d in all if d.body],
+    }
+}
