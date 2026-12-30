@@ -81,7 +81,7 @@ fn field_help(op: str, name: str) -> str {
         "value" => "Expression that calls pass for the new parameter",
         "position" => "Place among the parameters as written, from 1. Default: the end",
         "rename" => "Parameter to rename",
-        "to" => match op { "propagate-param" => "New name of the parameter", "move-block" => "Target file. Default: the same file", _ => "Target file for move" },
+        "to" => match op { "propagate-param" => "New name of the parameter", "move-block" => "Target file. Default: the same file", _ => "Target file for move, from the working directory or the selected root" },
         "line" => match op { "split-string" => "A line of the string", _ => "Line of the declaration, when several share the name" },
         "width" => "Most bytes in one part, 16 or more. Default 100",
         "start" => "First line of the block", "end" => "Last line of the block. Default: start",
@@ -101,7 +101,7 @@ fn field_help(op: str, name: str) -> str {
         "ttl" => "Time until the file expires, such as 30m, 24h (default) or 7d",
         "handle" => "Handle from create or list, for move and delete",
         "overwrite" => "Allow move to replace an existing regular file",
-        "scratch_dir" => "Scratch folder. Default: .bedit-scratch in the root",
+        "scratch_dir" => "Scratch folder, from the working directory or the selected root. Default: .bedit-scratch in the root",
         "root" => "Per-call folder, including registered worktree subfolders",
         "dry_run" => if op == "scratch" { "Check and answer without writing, SHA-256 digests included" } else { "Preview numbered diff and SHA-256 digests without writing" },
         "show_whitespace" => "Display spaces, tabs and CR on changed lines",
@@ -111,14 +111,14 @@ fn field_help(op: str, name: str) -> str {
     }
 }
 
-fn schema_type(kind: u8, name: str) -> str {
+fn schema_type(op: str, kind: u8, name: str) -> str {
     match kind {
         'n' => if name == "after_line" { "\"type\":\"integer\",\"minimum\":0" } else if name == "width" { "\"type\":\"integer\",\"minimum\":16" } else { "\"type\":\"integer\",\"minimum\":1" },
         'b' => "\"type\":\"boolean\"",
         'l' => "\"type\":\"array\",\"items\":{\"type\":\"string\"}",
         'x' => "\"type\":[\"integer\",\"string\"]",
         _ => match name {
-            "risky" => "\"type\":\"string\",\"enum\":[\"refuse\",\"skip\",\"members\",\"rename\"]",
+            "risky" => if op == "remove-import" { "\"type\":\"string\",\"enum\":[\"refuse\",\"skip\"]" } else { "\"type\":\"string\",\"enum\":[\"refuse\",\"skip\",\"members\",\"rename\"]" },
             "op" => "\"type\":\"string\",\"enum\":[\"create\",\"list\",\"move\",\"clean\",\"delete\"]",
             _ => "\"type\":\"string\"",
         },
@@ -129,12 +129,11 @@ fn Command.schema(c: Command) -> str {
     let props: Vec<str> = []
     let needed: Vec<str> = []
     for (name, kind, required) in c.list() {
-        let type = if c.op == "remove-import" && name == "risky" { "\"type\":\"string\",\"enum\":[\"refuse\",\"skip\"]" } else { schema_type(kind, name) }
-        props.push("\"$name\":{$type,\"description\":${std.json.encode(field_help(c.op, name))}}")
+        props.push("\"$name\":{${schema_type(c.op, kind, name)},\"description\":${std.json.encode(field_help(c.op, name))}}")
         if required { needed.push("\"$name\"") }
     }
     let common = if c.op == "scratch" { "root dry_run" } else { "root $OPTION_FIELDS" }
-    for name in common.split(" ") { props.push("\"$name\":{${schema_type(if name == "root" { 's' } else { 'b' }, name)},\"description\":${std.json.encode(field_help(c.op, name))}}") }
+    for name in common.split(" ") { props.push("\"$name\":{${schema_type(c.op, if name == "root" { 's' } else { 'b' }, name)},\"description\":${std.json.encode(field_help(c.op, name))}}") }
     "{\"name\":\"${c.tool}\",\"description\":${std.json.encode(c.about)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(props, ",")}},\"required\":[${std.text.join(needed, ",")}]}}"
 }
 
@@ -148,7 +147,7 @@ fn batch_fields() -> str {
         for (name, kind, _) in c.list() {
             if seen.contains(name) { continue }
             seen.push(name.clone())
-            props.push("\"$name\":{${schema_type(kind, name)},\"description\":${std.json.encode(field_help(op, name))}}")
+            props.push("\"$name\":{${schema_type(op, kind, name)},\"description\":${std.json.encode(field_help(op, name))}}")
         }
     }
     std.text.join(props, ",")

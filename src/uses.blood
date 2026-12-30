@@ -29,6 +29,8 @@ struct Target {
     /// Names that may stand before the dot: the types that declare a member, else the module of the function.
     owners: Vec<str> = [],
     jsx: bool = false,
+    /// Only this range counts. A binding outside it cannot make a use inside it uncertain.
+    from: u64 = 0, to: u64 = NONE,
 }
 
 fn near_kind(c: Code, i: u64, back: u64) -> u8 { if i >= back { kind_at(c, i - back) } else { 0 } }
@@ -164,6 +166,8 @@ fn holds_params(c: Code, k: u64) -> bool {
     if c.lang is .Blood && near_kind(c, k, 1) == '{' && (is_arrow(c, after + 1) || (kind_at(c, after) == '-' && kind_at(c, after + 1) == '>')) { return true }
     if k == 0 { return false }
     let b = k - 1
+    // `x => (old)` is a value.
+    if is_arrow(c, b) { return false }
     if c.toks[b].kind == '>' {
         let level: u64 = 0
         loop {
@@ -254,16 +258,23 @@ fn is_jsx_text(c: Code, i: u64) -> bool {
     left == '}' && closes
 }
 
+/// Whether the `{` at `k` lists what a module imports or exports: `import A, { old }`, `export type { old }`. The `{` in
+/// `export const a = { old }` and `export default { old }` opens an object.
+fn is_specifiers(c: Code, k: u64) -> bool {
+    if near_kind(c, k, 1) == ',' && k >= 2 && is_name(c, k - 2) { return near_says(c, k, 3, "import") || (near_says(c, k, 3, "type") && near_says(c, k, 4, "import")) }
+    near_says(c, k, 1, "import export") || (near_says(c, k, 1, "type") && near_says(c, k, 2, "import export"))
+}
+
 /// What `{ old }` is: a field and its value, or a block that ends in `old`.
 fn is_shorthand(c: Code, k: u64, alone: bool) -> bool {
     if k == 0 { return false }
     let p = c.toks[k - 1].kind
     if c.lang is .Script {
-        if near_says(c, line_start(c, k), 0, "import export") { return false }
+        if is_specifiers(c, k) { return false }
         if !alone { return true }
         // `<A b={old}>` holds an expression. `x = {old}` holds a field.
         if p == '=' { return !(c.toks[k - 1].end == c.toks[k].at && k > 1 && c.toks[k - 2].end == c.toks[k - 1].at) }
-        return p == '(' || p == ',' || p == ':' || p == '[' || p == '?' || p == '|' || p == '&' || says(c, k - 1, "return")
+        return p == '(' || p == ',' || p == ':' || p == '[' || p == '?' || p == '|' || p == '&' || says_any(c, k - 1, "return default yield await throw")
     }
     if !(c.lang is .Blood | .Rust) || !is_name(c, k - 1) { return false }
     let first = spell(c, k - 1).byte(0)
@@ -305,10 +316,12 @@ fn judge(c: Code, i: u64, base: u64, t: Target) -> Use {
     let kind = if k == NONE { 0u8 } else { c.toks[k].kind }
     // `struct { old int }` declares a field.
     if c.lang is .Go && kind == '{' && near_says(c, k, 1, "struct interface") && (p == '{' || p == ';' || p == ',' || c.toks[i].first) && (i + 1 < c.toks.len() && !c.toks[i + 1].first && n != '}') { u.risk = "key"; return u }
+    // `enum E { old }` declares a member.
+    if c.lang is .Script && kind == '{' && (p == '{' || p == ',') && near_says(c, k, 2, "enum") { u.risk = "key"; return u }
     if is_binding(c, i) {
         u.risk = "shadow"
         // `let { old } = x` reads the field `old`.
-        u.short = c.lang is .Script && kind == '{' && (p == '{' || p == ',') && (n == ',' || n == '}') && !near_says(c, line_start(c, k), 0, "import export")
+        u.short = c.lang is .Script && kind == '{' && (p == '{' || p == ',') && (n == ',' || n == '}') && !is_specifiers(c, k)
         return u
     }
     if c.lang is .Python {
@@ -318,7 +331,7 @@ fn judge(c: Code, i: u64, base: u64, t: Target) -> Use {
         let double = kind_at(c, i + 2) == ':' && c.lang is .Rust
         if colon == ':' && !double && (p == '{' || p == ',' || p == '(' || p == ';' || c.toks[i].first) && !says(c, i - 1, "case") { u.risk = "key"; return u }
         if kind == '{' && (p == '{' || p == ',') && (n == ',' || n == '}') {
-            if c.lang is .Blood | .Rust && is_pattern(c, k) && is_name(c, k - 1) { u.risk = "shadow"; u.short = true; return u }
+            if c.lang is .Blood | .Rust && is_pattern(c, k) && k > 0 && is_name(c, k - 1) { u.risk = "shadow"; u.short = true; return u }
             if is_shorthand(c, k, p == '{' && n == '}') { u.short = true }
         }
     }
@@ -351,6 +364,7 @@ fn collect_uses(src: [u8], lang: Lang, base: u64, t: Target, mut out: Vec<Use>) 
 fn uses_of(src: [u8], lang: Lang, t: Target, decls: Vec<Symbol>) -> Vec<Use> {
     let out: Vec<Use> = []
     let c = collect_uses(src, lang, 0, t, mut out)
+    out.retain { u => u.at >= t.from && u.end <= t.to }
     out.sort_by { (a: Use, b: Use) -> Ordering => a.at.cmp(b.at) }
     let scopes: Vec<(u64, u64)> = []
     for u in out {

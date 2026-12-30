@@ -16,7 +16,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 - `bedit propagate-param NAME --add 'x: T' --value V` or `--rename OLD --to NEW` follows a parameter to the calls. `bedit move-block` moves lines or a declaration. Neither updates imports.
 - `add-import`, `remove-import`, `edit-table-cell` and `split-string` also work in a batch. An import that is there already is no change.
 - Pass `--mirror CLAUDE.md` when you change text that AGENTS.md and CLAUDE.md share. `claim_overlap` means that another checkout works on the file.
-- `bedit scratch create NAME` in place of files in `/tmp`. Keep the handle for `move` and `delete`. `clean` removes only expired files.
+- `bedit scratch create NAME` in place of files in `/tmp`. Keep the handle for `move` and `delete`. Relative `--to` and `--scratch-dir` start where the path of `create` does. `clean` removes only expired files.
 - Use `bedit symbol --op` or the named commands. MCP requires `op` in `bedit_symbol`. Both accept Python shebangs and `Class.method`, Blood test names and `NAME:signature`, and Jest/Vitest titles.
 - `before-symbol` precedes attached docs. `append-to-symbol` inserts indented body lines. `after-symbol` adds a sibling. `replace-symbol` keeps leading documentation unless `--include-doc-comment` or `include_doc_comment: true` selects it.
 - Create writes exact bytes. Line slices preserve missing EOF newlines unless supplied. Appending there first adds a separator. MCP uses inline text. CLI also takes files or stdin where help lists them.
@@ -53,7 +53,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 | `src/commit.blood` | Parent creation, temporary files, folder locks, publication, exchange and rollback. The only production code that writes edits |
 | `src/refusal.blood`, `src/report.blood` | Errors, exit status, text and JSON answers |
 | `src/syntax.blood` | Language selection and opt-in structural checks |
-| `src/torture.blood`, `src/torture_v120.blood`, `src/torture_v130.blood` | The torture suite. Checks 52 to 57 cover 1.3.0 |
+| `src/torture.blood`, `src/torture_v120.blood`, `src/torture_v130.blood` | The torture suite. Checks 52 to 58 cover 1.3.0 |
 
 ## Rules for changes
 
@@ -73,6 +73,8 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 - **A new command is a row in `request.blood`**, never a list of flags of its own. A test compares flags, fields and schemas, and check 57 compares the bytes that CLI and MCP write.
 - **Plans never write.** `rename-symbol`, `propagate-param` and `move-block` give byte ranges bound to the full hash of each file (`Op.Spans`) to `execute`.
 - **An index is only a shortcut.** Search every file, and use a fact only when the hash of the file agrees.
+- `spell` needs a token that is there. Guard it with `is_name`, and guard `k - 1` with `k > 0`: a file can end or begin anywhere. Check 58 holds such sources.
+- A parameter is judged only inside its own function (`Target.from` and `to`). `export` before an object does not make it a list of names (`is_specifiers`).
 - An uncertain use gets a risk in `uses.blood`. A risk blocks by default. Only `other` is silent, for places that cannot mean the declaration.
 - `scratch` touches a file only when its handle, path hash and SHA-256 agree. `clean` needs an expired handle too.
 - **Doubt is a refusal.** No fuzzy match is ever applied; it only becomes a hint. Unclear brackets fail `--symbol`.
@@ -87,8 +89,8 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 85/85
-blood build --release -o ./bedit && ./bedit torture-check --all    # 57/57, Git needed for the worktree fixture
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 90/90
+blood build --release -o ./bedit && ./bedit torture-check --all    # 58/58, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings
 blint check --repo . --pack docs                                   # 0 findings

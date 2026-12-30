@@ -68,6 +68,68 @@ test "JavaScript and TypeScript imports" {
     assert planned("fn main() {}\n", "m.rs", add("m.rs", "a", "b")).starts_with("no_symbols")
 }
 
+test "imports without a named binding and unfinished imports" {
+    let state = add("a.ts", "react", "useState")
+    for braces in ["{}", "{ }", "{\n}"] { assert planned("import React, $braces from 'react'\n", "a.ts", state) == "import React, { useState } from 'react'\n" }
+    assert planned("import {} from 'react'\n", "a.ts", state) == "import { useState } from 'react'\n"
+    assert planned("import React, {/* none */} from 'react'\n", "a.ts", state) == "import React, { useState /* none */} from 'react'\n"
+    // The file ends, or goes on with something else, where the alias belongs.
+    for src in ["import * as\n", "import * as", "import *", "import", "import type", "import * as 'x'\n", "import {} from\n", "import A,\n"] {
+        assert planned(src, "a.ts", add("a.ts", "foo", "bar")).contains("import { bar } from ")
+        assert planned(src, "a.ts", drop("a.ts", "foo", "")) == src
+    }
+    for src in ["import", "from", "from a", "from a import", "from a import b as", "import a as", "from . import ("] { let _ = planned(src, "a.pyi", add("a.pyi", "foo", "bar")) }
+}
+
+test "a Blood package on one line" {
+    let csv = Edit { source: ".Blood", caps: [".Fs"], ..add("package.blood", "csv", "") }
+    let dep = "deps: [Dep { name: \"csv\", source: .Blood, caps: [.Fs] }]"
+    let one = "Package { name: \"x\" }\n"
+    let with = "Package { name: \"x\", $dep }\n"
+    assert planned(one, "package.blood", csv) == with && planned(with, "package.blood", csv) == with
+    assert planned("Package { name: \"x\", }", "package.blood", csv) == "Package { name: \"x\", $dep }"
+    assert planned("Package {}", "package.blood", csv) == "Package { $dep }"
+    assert planned("// a\nPackage {\n    name: \"x\" }\n", "package.blood", csv) == "// a\nPackage {\n    name: \"x\", $dep }\n"
+    // A list that does not end, or is none, is refused.
+    for bad in ["Package { deps: [ }", "Package { deps: y }", "Package { deps: }"] { assert planned(bad, "package.blood", csv).starts_with("symbols_unclear") }
+    // Names as `blood` takes them.
+    for name in ["bdiff-live", "a-b.c_d"] { assert planned(one, "package.blood", add("package.blood", name, "")).contains("Dep { name: \"$name\", source") }
+    for name in ["-a", "a.-b", "1a", "a b", "a\"b", "a..b", "-"] { assert planned(one, "package.blood", add("package.blood", name, "")).starts_with("usage") }
+}
+
+/// The source after a certain rename of `old` to `new`, with uncertain places left alone.
+fn certain(src: str, lang: Lang) -> str {
+    let decls = symbols(src, lang) ?? []
+    let declared: Vec<u64> = []
+    for d in decls { if d.name == "old" { declared.push(std.bytes.find(src, d.from, src.len(), "old")) } }
+    std.text.from_utf8_lossy(rebuild(src, [u.renamed("old", "new") for u in uses_of(src, lang, Target { name: "old", declared }, decls) if u.risk == ""]))
+}
+
+test "object shorthands and lists of exported names" {
+    let head = "function old() {}\n"
+    for (before, after) in [
+        ("const a = { old };", "const a = { old: new };"), ("export const b = { old };", "export const b = { old: new };"),
+        ("export const b = { x, old };", "export const b = { x, old: new };"), ("export default { old };", "export default { old: new };"),
+        ("export default { old, x };", "export default { old: new, x };"), ("export const f = () => ({ old });", "export const f = () => ({ old: new });"),
+        ("export { old };", "export { new };"), ("export { x, old };", "export { x, new };"), ("export {\n  x,\n  old,\n};", "export {\n  x,\n  new,\n};"),
+        ("export type { old };", "export type { new };"), ("export { old } from './a';", "export { new } from './a';"),
+        ("import { old } from './a';", "import { new } from './a';"), ("import type { old } from './a';", "import type { new } from './a';"),
+        ("import A, { old } from './a';", "import A, { new } from './a';"), ("export enum E { old, x }", "export enum E { old, x }"),
+    ] { assert certain("$head$before\n", .Script) == "${head.replace("old", "new")}$after\n" }
+    // Taking an object apart reads its field.
+    let apart = "export const { old } = x;\n"
+    let uses = uses_of(apart, .Script, Target { name: "old" }, [])
+    assert uses.len() == 1 && uses[0].risk == "shadow" && uses[0].short
+}
+
+test "brackets at the first token and arrows behind a comparison" {
+    for lang in [Lang.Blood, .Rust, .Script, .Go, .C, .Python] {
+        for src in ["{ old } => 1\nfn old() {}\n", "(old)\n", "[old]\n", "old", "{ old }", "{ old, a } = x\n"] { let _ = risks(src, lang, "old", false) }
+    }
+    assert risks("{ old } => 1\nfn old() {}\n", .Blood, "old", false).ends_with("ok")
+    assert risks("function old() {}\nif (a < b) {}\nconst f = x => (old);\n", .Script, "old", false) == "ok ok"
+}
+
 test "Blood packages" {
     let src = "Package {\n    name: \"x\"\n    deps: [\n        Dep { name: \"a\", source: .Blood }\n    ]\n}\n"
     let csv = Edit { caps: [".Fs", "Env"], ..add("package.blood", "csv", "") }
@@ -183,6 +245,10 @@ test "one table makes flags, fields and schemas" {
         for i in 0..tools.len() { if (tools.at(i)?.get("name")?.as_str() ?? "") == c.tool { listed = true } }
         assert listed
     }
+    // An edit in a batch takes the values of its own command.
+    let batch = std.json.Value.parse("{${batch_fields()}}")?
+    assert batch.get("risky")?.get("enum")?.encode() == "[\"refuse\",\"skip\"]"
+    assert known("rename-symbol").schema().contains("\"members\",\"rename\"") && !known("remove-import").schema().contains("\"members\"")
     assert command("rm").is_none() && command_of_tool("bedit_rm").is_none()
     assert !all_tools().contains("%")
 }
@@ -219,6 +285,37 @@ fn tree(c: Case) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 fn rename_plan(c: Case, dir: str) -> Plan needs { std.sys.Fs } fails { Refusal } {
     rename_symbol(Access.open([c.dir.clone()], true)?, RenameAsk { old: "old", new: "fresh", index_dir: dir.clone() })?
+}
+
+/// The file after `load` gets `max_rows` for `limit`, or the code of the refusal.
+fn renamed_param(c: Case, name: str, src: str) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let dir = "${c.dir}/$name"
+    c.put("$name/$name", src)?
+    let code = try {
+        let a = Access.open([dir], true)?
+        let _ = run_plan(a, propagate_param(a, ParamAsk { symbol: "load", rename: "limit", to: "max_rows" })?, Options {})?
+        ""
+    } catch { Refusal { code, .. } => code.clone(), Rejected { errors, .. } => errors[0].code.clone() }
+    if code != "" { code } else { c.see("$name/$name")? }
+}
+
+test "a parameter of a sibling does not stop a rename" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let c = Case { exe: "", dir: std.sys.Fs.resolve(tmp.path())? }
+        let py = "limit = 3\n\ndef load(key, limit):\n    return key + limit\n"
+        let other = "\ndef other(limit=5):\n    return limit\n"
+        assert renamed_param(c, "a.pyi", "$py$other")? == "${py.replace(", limit", ", max_rows").replace("+ limit", "+ max_rows")}$other"
+        // The default comes from the module, so it keeps its name.
+        assert renamed_param(c, "d.pyi", "limit = 3\ndef load(limit=limit):\n    return limit\n")? == "limit = 3\ndef load(max_rows=limit):\n    return max_rows\n"
+        let ts = "function load(key, limit) { return key + limit; }\nfunction other(limit = 5) { const f = (limit) => limit; return limit; }\n"
+        assert renamed_param(c, "a.ts", ts)? == ts.replace("(key, limit)", "(key, max_rows)").replace("key + limit", "key + max_rows")
+        let blood = "fn other(limit: u64) -> u64 { limit }\nfn load(key: u64, limit: u64) -> u64 { key + limit }\nfn last() -> u64 { let limit = 1; limit }\n"
+        assert renamed_param(c, "a.blood", blood)? == blood.replace("key: u64, limit", "key: u64, max_rows").replace("key + limit", "key + max_rows")
+        // A second binding inside the function is still uncertain.
+        assert renamed_param(c, "b.pyi", "def load(limit):\n    f = lambda limit: limit\n    return limit\n")? == "risky"
+    }
 }
 
 test "a snapshot saves work and an old one hides nothing" {

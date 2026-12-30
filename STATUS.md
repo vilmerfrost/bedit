@@ -5,11 +5,13 @@
 - **1.3.0** adds eight commands, each also an MCP tool: `add-import`, `remove-import`, `rename-symbol`, `propagate-param`,
   `move-block`, `edit-table-cell`, `split-string` and `scratch`. It adds `--mirror`, `--mirror-check` and notes about claims of
   other checkouts. Twenty creators of one file now always give the losers exit 2. Before, a loser could get exit 3 for a moment.
+  A review of 1.3.0 then found wrong edits and crashes, now fixed under the same version: a parameter name that a second function
+  shares, object shorthands behind `export`, `import A, {}`, a package on one line and sources that stopped or hung the process.
 - **1.2.0** added receipts and `undo`, declaration edits, exact match counts, syntax checks and per-call MCP roots.
 
 ## Gate
 
-The same commands on macOS arm64 and Linux x86_64: 85 unit tests, 57 torture checks, no findings from `blood lint`, `bsynth` or
+The same commands on macOS arm64 and Linux x86_64: 90 unit tests, 58 torture checks, no findings from `blood lint`, `bsynth` or
 `blint`. [AGENTS.md](AGENTS.md) lists them.
 
 ## Known limits

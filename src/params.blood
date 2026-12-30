@@ -238,13 +238,16 @@ fn rename_param(s: Source, f: Function, ask: ParamAsk, traced: Vec<Traced>, scan
     for x in params { let n = param_name(c, x); if n != NONE { names.push(spell(c, n)); if says(c, n, ask.rename) { at = c.toks[n].at } } }
     if at == NONE { fail Refusal.new("not_found", "${f.decl.full} has no parameter ${ask.rename}. It has: ${std.text.join(names, ", ")}") }
     let open_at = c.toks[f.open].at
+    let close_at = c.toks[c.toks[f.open].mate].at
     for u in uses_of(s.bytes, s.lang, Target { name: ask.to.clone() }, []) {
         if u.at >= f.from && u.end <= f.to && (u.risk == "" || u.risk == "shadow") { fail Refusal.new("rename_collision", "${ask.to} already occurs inside ${f.decl.full} on line ${lines.at(u.at)}") }
     }
     let inner = [d.clone() for d in s.decls if d.from > f.from && d.to <= f.to]
     let nested = false
-    for u in uses_of(s.bytes, s.lang, Target { name: ask.rename.clone(), declared: [at] }, inner) {
-        if u.at < open_at || u.end > f.to { continue }
+    // A parameter or a local of a function beside this one says nothing about the uses in here.
+    for u in uses_of(s.bytes, s.lang, Target { name: ask.rename.clone(), declared: [at], from: open_at, to: f.to }, inner) {
+        // Python works out defaults and annotations outside the function: `def f(old=old)`.
+        if s.lang is .Python && u.at != at && u.at < close_at { continue }
         let line = lines.at(u.at)
         // Fields and keyword arguments of other calls keep their name.
         if u.risk == "member" || u.risk == "key" || u.risk == "other" { continue }
@@ -302,7 +305,11 @@ fn add_param(s: Source, f: Function, ask: ParamAsk, traced: Vec<Traced>, scan: S
     for i in 0..at { if is_star(c, params[i]) { star = true } }
     for i in 0..params.len() {
         if star || is_spread(c, params[i]) { continue }
-        if i < at && !optional && is_optional(c, params[i]) { fail usage("$title has no default and would follow ${spell(c, param_name(c, params[i]))}, which has one. Give it a default or an earlier position") }
+        if i < at && !optional && is_optional(c, params[i]) {
+            // A pattern such as `{ a }: Options = {}` has no name.
+            let n = param_name(c, params[i])
+            fail usage("$title has no default and would follow ${if n != NONE { "${spell(c, n)}, which has one" } else { "an earlier optional parameter" }}. Give it a default or an earlier position")
+        }
         if i >= at && optional && !is_optional(c, params[i]) && c.lang is .Python { fail usage("$title has a default and would stand before a parameter without one") }
     }
     spans[f.source].push(insert_part(c, s.bytes, 0, f.open, params, at, ask.add))

@@ -96,7 +96,7 @@ fn script_imports(c: Code, src: [u8]) -> Vec<Import> {
         if says(c, j, "type") && !says(c, j + 1, "from") && kind_at(c, j + 1) != ',' { s.types = true; j += 1 }
         while j < c.toks.len() && c.toks[j].kind != '"' && c.toks[j].kind != ';' {
             if says(c, j, "from") && kind_at(c, j + 1) == '"' { j += 1; break }
-            if c.toks[j].kind == '*' && says(c, j + 1, "as") { s.names.push(Bound { name: "*", alias: spell(c, j + 2), kind: '*', from: j, last: j + 2 }); j += 3; continue }
+            if c.toks[j].kind == '*' && says(c, j + 1, "as") && is_name(c, j + 2) { s.names.push(Bound { name: "*", alias: spell(c, j + 2), kind: '*', from: j, last: j + 2 }); j += 3; continue }
             if c.toks[j].kind == '{' {
                 s.open = j
                 let k = j + 1
@@ -154,9 +154,15 @@ fn insert_line(src: [u8], lines: Lines, at: u64, text: str, gap: bool) -> Span {
 
 /// Adds names to a list in its own style: on the last line, or one for each line.
 fn extend_list(c: Code, src: [u8], lines: Lines, s: Import, text: str) -> Span {
-    if s.names.is_empty() { let at = c.toks[s.open].end; return Span { from: at, to: at, text: std.bytes.of_str(" $text ") } }
-    let last = s.names[0].clone()
+    let last = Bound { name: "", kind: 0 }
     for b in s.names { if b.kind == 'n' { last = b.clone() } }
+    if last.kind != 'n' {
+        // `{}`, also behind a default: the names go between the braces, in place of the space there.
+        let from = c.toks[s.open].end
+        let to = c.toks[c.toks[s.open].mate].at
+        let empty = std.bytes.trim_ascii(src[from..to]).is_empty()
+        return Span { from, to: if empty { to } else { from }, text: std.bytes.of_str(" $text ") }
+    }
     let at = c.toks[last.last].end
     let start = last.from
     // `type A` in a TypeScript list.
@@ -388,6 +394,9 @@ fn join_spans(mut spans: Vec<Span>) {
 
 // ---- package.blood
 
+/// A name as `blood` takes it: letters, digits, `_`, `-` and `.`, and each part starts with a letter or `_`.
+fn package_name(name: str) -> bool { name.len() <= 128 && dotted_name(name.replace("-", "_")) && !name.starts_with("-") && !name.contains(".-") }
+
 /// The value of `field` in the braces at `open`: its first token, or `NONE`.
 fn field_at(c: Code, open: u64, field: str) -> u64 {
     if c.toks[open].mate == NONE { return NONE }
@@ -420,11 +429,12 @@ fn flat(text: [u8]) -> str {
 fn plan_blood(c: Code, src: [u8], lines: Lines, path: str, e: Edit) -> Vec<Span> fails { Refusal } {
     if (std.path.file_name(path) ?? "") != "package.blood" { fail usage("Blood source has no imports. Name the package.blood that lists the Dep") }
     if !e.names.is_empty() || e.alias != "" || e.default_name != "" || e.types { fail usage("a Blood Dep takes module, source, caps and allow_ffi") }
-    if !dotted_name(e.module) { fail usage("module must be a package name") }
+    if !package_name(e.module) { fail usage("module must be a package name") }
     let top: u64 = 1
     if !says(c, 0, "Package") || kind_at(c, 1) != '{' || c.toks[1].mate == NONE { fail Refusal.new("symbols_unclear", "cannot find Package { .. }") }
     let list = field_at(c, top, "deps")
-    let deps = if list == NONE || kind_at(c, list) != '[' { [] } else { blood_deps(c, src, list) }
+    if list != NONE && (kind_at(c, list) != '[' || c.toks[list].mate == NONE) { fail Refusal.new("symbols_unclear", "deps is not a complete list") }
+    let deps = if list == NONE { [] } else { blood_deps(c, src, list) }
     if e.op is .RemoveImport {
         for d in deps { if d.name == e.module { return [drop_item(c, src, d.from, d.last)] } }
         return []
@@ -450,8 +460,11 @@ fn plan_blood(c: Code, src: [u8], lines: Lines, path: str, e: Edit) -> Vec<Span>
         fail r
     }
     if list == NONE {
-        let close = lines.at(c.toks[c.toks[top].mate].at)
-        return [insert_line(src, lines, lines.begin(close), "    deps: [\n        $line\n    ]", false)]
+        let end = c.toks[top].mate
+        if c.toks[end].first { return [insert_line(src, lines, lines.begin(lines.at(c.toks[end].at)), "    deps: [\n        $line\n    ]", false)] }
+        // The brace closes a line with fields on it, and a line needs commas.
+        let comma = if end == top + 1 || c.toks[end - 1].kind == ',' { "" } else { "," }
+        return [Span { from: c.toks[end - 1].end, to: c.toks[end].at, text: std.bytes.of_str("$comma deps: [$line] ") }]
     }
     if deps.is_empty() || !c.toks[deps[deps.len() - 1].from].first {
         let close = c.toks[c.toks[list].mate].at

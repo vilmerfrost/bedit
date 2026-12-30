@@ -169,7 +169,8 @@ bedit rename-symbol Store.save persist --paths src --glob '*.py' --risky skip
 
 Rename a function, type or constant in its declaration and in every file of its language that uses it, in one
 transaction. The command needs no list of files. Code inside f-strings and templates counts. Strings, comments, longer
-names, object keys and keyword arguments stay as they are. `{ old }` becomes `{ old: new }` where it stands for a field.
+names, object keys, enum members and keyword arguments stay as they are. `{ old }` becomes `{ old: new }` where it stands for a
+field, also in `export const a = { old }` and `export default { old }`. The list in `export { old }` takes the new name.
 
 No type checker runs, so some places are uncertain:
 
@@ -210,6 +211,7 @@ bedit propagate-param load --rename limit --to max_rows
 `--add` puts a parameter into the declaration and `--value` into each call, at `--position N` or at the end. Without
 `--value` the new parameter needs a default. Python calls that name their arguments get
 `name=value`. `--rename` and `--to` change the parameter, its uses in the body and the keyword arguments of Python calls.
+Other functions in the file may use the same name. Python defaults such as `limit=limit` keep the outer name.
 Calls are found as in `rename-symbol`, with the same `--paths`, `--glob` and `--risky`. A call that spreads its
 arguments and a function that is passed on without a call are uncertain too.
 
@@ -236,7 +238,8 @@ bedit remove-import app.py --module os.path --names join
 Names join an existing import of the module, in its style. An import that is there already is no change, and so is
 removing one that is not. A name that already means something else in the file is refused. `remove-import` refuses
 while the name is still used, unless you pass `--risky skip`. JavaScript also takes `--alias` for `import * as` and `--type-only`.
-In `package.blood` the command edits the `Dep` list. Run `blood pkg update` after it.
+In `package.blood` the command edits the `Dep` list, also when the package stands on one line. A name may hold dashes, as in `my-lib`. A `deps`
+field that is not a complete list is refused. Run `blood pkg update` after it.
 
 ## edit-table-cell
 
@@ -273,7 +276,8 @@ bedit scratch delete --handle scr-0123456789abcdef
 bedit scratch clean
 ```
 
-Scratch files stand in `.bedit-scratch` in the root, or in `--scratch-dir`. The folder ignores itself in Git. Each file belongs to
+Scratch files stand in `.bedit-scratch` in the root, or in `--scratch-dir`. Relative paths in `--scratch-dir` and `--to` start
+at the working directory, or at `--root`, as in `create`. The folder ignores itself in Git. Each file belongs to
 a handle, a `bsafe.handle` envelope with `handle_id`, `sha256`, `path_hash` and `expires_epoch_ms`. The time to live is 24 hours, or `--ttl`
 from `1ms` to `30d`.
 
@@ -479,7 +483,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (85 tests), then `./bedit torture-check --all` (57 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (90 tests), then `./bedit torture-check --all` (58 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

@@ -61,11 +61,12 @@ fn handle_name(id: str) -> bool {
 
 fn hash_text(label: str, text: str) -> str { digest("$label\0$text") }
 
-/// Finds the scratch folder. A folder outside the repository has to exist, and MCP allows it only inside its roots.
+/// Finds the scratch folder. A relative `dir` starts where every other path of the call does. A folder outside the
+/// repository has to exist, and MCP allows it only inside its roots.
 fn open_bench(a: Access, dir: str) -> Bench needs { std.sys.Fs } fails { Refusal } {
     let root = a.roots[0].clone()
     let strict = Access { selected: true, ..a.clone() }
-    let place = if dir == "" { child_path(root.real, SCRATCH) } else { mac_alias(std.path.normalize(if dir.starts_with("/") { dir.clone() } else { child_path(root.real, dir) })) }
+    let place = if dir == "" { child_path(root.real, SCRATCH) } else { mac_alias(std.path.normalize(if dir.starts_with("/") { dir.clone() } else { child_path(a.base, dir) })) }
     if place == root.real { fail usage("the scratch folder cannot be the root itself") }
     no_secret(a, place)?
     let inside = false
@@ -203,7 +204,7 @@ fn scratch_take(b: Bench, ask: ScratchAsk, mut out: ScratchReport, mut edits: Ve
     if f.state != "ok" { fail state_refusal(f) }
     if ask.op == "move" {
         if ask.to == "" { fail usage("to is missing: the new place of the file") }
-        let d = destination(b.access, if ask.to.starts_with("/") { ask.to.clone() } else { child_path(b.access.roots[0].real, ask.to) })?
+        let d = destination(b.access, ask.to)?
         let target = child_path(d.dir, d.name)
         if target == b.dir || under(b.dir, target).is_some() { fail usage("to has to lie outside the scratch folder") }
         let data = load(b.access, f.path)?

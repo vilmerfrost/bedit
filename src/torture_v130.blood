@@ -1,6 +1,6 @@
 namespace bedit
 
-// Checks 52 to 57: the edits of 1.3.0, run against this binary.
+// Checks 52 to 58: the edits of 1.3.0, run against this binary.
 
 /// The JSON of a call that has to work, or `Null`.
 fn Case.data(mut c: Case, args: Vec<str>) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError } {
@@ -275,6 +275,50 @@ fn scratch_life(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.s
     // A scratch folder that is a link is no scratch folder.
     let _ = c.want(3, "", ["scratch", "create", "x", "--content", "x", "--scratch-dir", "far"])?
     c.clean(".bedit-scratch")?
+}
+
+/// Sources that once made a wrong edit or stopped the process, through the command line. A trap would exit with 101.
+fn odd_sources(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${c.dir}/.git")?
+    let param: Vec<str> = ["propagate-param", "load", "--rename", "limit", "--to", "max_rows", "--file"]
+    for (name, src) in [
+        ("p.pyi", "def load(key, limit):\n    return key + limit\n\ndef other(limit=5):\n    return limit\n"),
+        ("p.ts", "function load(key, limit) { return key + limit }\nfunction other(limit = 5) { return limit }\n"),
+        ("p.blood", "fn load(key: u64, limit: u64) -> u64 { key + limit }\nfn other(limit: u64) -> u64 { limit }\n"),
+    ] {
+        c.put(name, src)?
+        let _ = c.want(0, "$name: line 1, ", plus(param, [name.clone(), "--paths", name.clone()]))?
+        c.same(name, src.replace("key, limit", "key, max_rows").replace("key: u64, limit", "key: u64, max_rows").replace("key + limit", "key + max_rows"))?
+        std.sys.Fs.remove("${c.dir}/$name")?
+    }
+    c.put("s.ts", "function foo() {}\nconst a = { foo };\nexport const b = { foo };\nexport default { foo };\nexport { foo };\n")?
+    let _ = c.want(0, "s.ts: line 1, ", ["rename-symbol", "foo", "bar"])?
+    c.same("s.ts", "function bar() {}\nconst a = { foo: bar };\nexport const b = { foo: bar };\nexport default { foo: bar };\nexport { bar };\n")?
+    c.put("o.ts", "function f({ a }: Opts = {}) { return a; }\nf({});\n")?
+    let _ = c.want(2, "would follow an earlier optional parameter", ["propagate-param", "f", "--add", "b: number", "--value", "1", "--dry-run"])?
+    for name in ["k.blood", "k.rs"] {
+        c.put(name, "{ old } => 1\nfn old() {}\n")?
+        let _ = c.want(0, "+fn fresh() {}", ["rename-symbol", "old", "fresh", "--dry-run"])?
+        std.sys.Fs.remove("${c.dir}/$name")?
+    }
+    c.put("i.ts", "import * as\n")?
+    let _ = c.want(0, "+import { bar } from", ["add-import", "i.ts", "--module", "foo", "--names", "bar", "--dry-run"])?
+    c.put("i.ts", "import React, {} from 'react'\n")?
+    let _ = c.want(0, "+import React, { useState } from 'react'", ["add-import", "i.ts", "--module", "react", "--names", "useState", "--dry-run"])?
+    c.put("package.blood", "Package { name: \"x\" }\n")?
+    let _ = c.want(0, "", ["add-import", "package.blood", "--module", "csv", "--source", ".Blood", "--caps", ".Fs"])?
+    c.same("package.blood", "Package { name: \"x\", deps: [Dep { name: \"csv\", source: .Blood, caps: [.Fs] }] }\n")?
+    let _ = c.want(0, "bdiff-live", ["add-import", "package.blood", "--module", "bdiff-live", "--dry-run"])?
+
+    // Relative paths of scratch start in the working folder, as those of create do.
+    c.put("sub/x", "x")?
+    let sub = Case { exe: c.exe.clone(), dir: "${c.dir}/sub" }
+    let id = text_at(first_of(sub.data(["scratch", "create", "n", "--content", "n", "--scratch-dir", "pad"])?, "files"), "handle_id")
+    c.same("sub/pad/$id-n", "n")?
+    let _ = sub.want(0, "moved", ["scratch", "move", "--handle", id, "--scratch-dir", "pad", "--to", "n.txt"])?
+    c.same("sub/n.txt", "n")?
+    let _ = sub.want(2, "is not a folder", ["scratch", "create", "n", "--content", "n", "--scratch-dir", "../../none"])?
+    c.expect(sub.wrong == "", sub.wrong)
 }
 
 fn rpc_call(id: u64, tool: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}" }

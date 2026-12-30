@@ -921,7 +921,7 @@ fn identical_metadata(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.os.Lib
 /// Its place in `CHECKS`. The numbers of the checks behind it are in the documents.
 const SPEED: u64 = 50
 
-const CHECKS: [str; 57] = [
+const CHECKS: [str; 58] = [
     "exact replace", "ambiguous text is refused", "near-match hint", "symbols in Blood", "symbols in Python", "symbols in TypeScript",
     "symbols in C", "symbols in Go, Rust and shell", "unclear symbols are refused", "lines: replace, insert, delete", "batch over three files",
     "batch refuses as a whole", "rollback: disk error", "rollback: another writer", "rollback without exchange", "rollback: closed folder",
@@ -935,6 +935,7 @@ const CHECKS: [str; 57] = [
     "minimal diffs and visible whitespace", "guarded batches and undo", "doc-aware insertions", "titles, headers and shebangs", "MCP receipt parity",
     "speed", "imports in Python, TypeScript and Blood packages", "repository rename with undo and guards", "parameters and moved blocks",
     "table cells, split strings and mirrors", "scratch files and their handles", "new MCP tools match the command line",
+    "sources that broke an edit or the process",
 ]
 
 fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
@@ -950,7 +951,7 @@ fn run_check(i: u64, mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Pro
         37 => generic_members(mut c)?, 38 => large_edits(mut c)?, 39 => mcp_previews(mut c)?, 40 => bare_worktrees(mut c)?,
         41 => whole_symbols(mut c)?, 42 => rename_files(mut c)?, 43 => pinned_batch(mut c)?, 44 => identical_metadata(mut c)?,
         45 => minimal_diff(mut c)?, 46 => mixed_undo(mut c)?, 47 => doc_edits(mut c)?, 48 => title_edits(mut c)?, 49 => receipt_mcp(mut c)?,
-        51 => import_edits(mut c)?, 52 => { repository_rename(mut c)?; wide_rename(mut c)? }, 53 => parameters_and_moves(mut c)?, 54 => tables_strings_mirrors(mut c)?, 55 => scratch_life(mut c)?, 56 => new_tools(mut c)?, _ => {},
+        51 => import_edits(mut c)?, 52 => { repository_rename(mut c)?; wide_rename(mut c)? }, 53 => parameters_and_moves(mut c)?, 54 => tables_strings_mirrors(mut c)?, 55 => scratch_life(mut c)?, 56 => new_tools(mut c)?, 57 => odd_sources(mut c)?, _ => {},
     }
 }
 
