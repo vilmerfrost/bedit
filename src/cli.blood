@@ -163,7 +163,8 @@ Every edit refers to the files as they are now, so line numbers do not shift ins
 Edits are numbered from 0 in errors. Lines count from 1. Omit unused line, symbol and sha256 fields.
 New text cannot contain NUL. expected_sha256 takes a full digest instead of sha256.
 By default all edits are checked before the first write, all failures are reported at once with
-ok_indices and failed_indices, and a write error rolls every file back.
+ok_indices and failed_indices, and a write error restores every unmodified file (reporting
+not_restored and preserving displaced originals in .tmp if an external writer or permission fault intervenes).
 "#
 
 const MCP_HELP: str = r#"Serve the edits over MCP on standard input and output, as 14 tools: bedit_create, bedit_replace, bedit_lines,
@@ -441,20 +442,24 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
             let f = try { request_fields(a, c)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
             let answer = perform(access, op, f, opt)?
             std.sys.Stdio.write_out(if json { "${answer.data}\n" } else { answer.text })?
+            if answer.err != "" { std.sys.Stdio.write_err_bytes(answer.err)? }
             return 0
         }
         if op == "batch" {
             let text = try { if a.rest[0] == "-" { stdin_text()? } else { read_input(a.rest[0])? } } catch { r => fail Rejected { errors: [r], checked: 0 } }
             let done = execute_batch(access, parse_batch_items(text)?, opt)?
+            let cw = report_cleanup_warnings(done)
             if done.partial == Option.Some(true) && !done.ok {
                 if json { std.sys.Stdio.write_out(report(done, true))? }
                 else {
                     std.sys.Stdio.write_out(report(done, false))?
                     std.sys.Stdio.write_err_bytes(report_partial_errors(done))?
                 }
+                if cw != "" { std.sys.Stdio.write_err_bytes(cw)? }
                 return done.exit ?? 2
             }
             std.sys.Stdio.write_out(report(done, json))?
+            if cw != "" { std.sys.Stdio.write_err_bytes(cw)? }
             return 0
         }
         let done = if op == "undo" {
@@ -470,6 +475,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
             run_edits(access, edits_from(a)?, mirror, opt)?
         }
         std.sys.Stdio.write_out(report(done, json))?
+        let cw = report_cleanup_warnings(done)
+        if cw != "" { std.sys.Stdio.write_err_bytes(cw)? }
         0
     } catch {
         Rejected { errors, checked, ok_indices, failed_indices } => {

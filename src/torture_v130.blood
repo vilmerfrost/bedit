@@ -2401,4 +2401,177 @@ priv fn partial_batch_stress9_regressions(mut c: Case) needs { std.sys.Fs, std.s
     for ent in std.sys.Fs.list(c.dir)? {
         if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/${ent.name}")? }
     }
+    partial_batch_stress10_regressions(mut c)?
+}
+
+fn chmod_test_file(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+/// Fault-injection layer that applies `chmod(target_path, new_mode)` on exchange call `at_call`,
+/// and optionally fails exchange call `fail_at` with `EIO` (pass `99` to never fail).
+layer ChmodOnExchange(target_path: str, new_mode: u32, at_call: u64, fail_at: u64,
+                      calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        if n == at_call { chmod_test_file(target_path, new_mode)? }
+        if n == fail_at { fail std.sys.io_of(std.os.EIO, to) }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+/// Fault-injection layer that applies `chmod(target_path, new_mode)` when staging opens temp file
+/// `at_open` (modeling an external `chmod` racing during staging after initial `load`).
+layer ChmodOnStage(target_path: str, new_mode: u32, at_open: u64,
+                   calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if calls.fetch_add(1, .Relaxed) == at_open { chmod_test_file(target_path, new_mode)? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// Fault-injection layer that fails post-commit `.bedit-` temp unlink `fail_at` with `EACCES`.
+layer FailCleanupRemove(fail_at: u64, calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.contains(".bedit-") && calls.fetch_add(1, .Relaxed) == fail_at {
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Check 59 Cold Stress #10 regressions (CLI + MCP):
+/// 30) Permission bits (`st_mode & 0o7777`) checked in CAS (atomic/partial/undo) and rollback:
+///     racing `chmod 0600` before or right before exchange exits 4 (`changed`) preserving `0600`;
+///     racing `chmod 0600` on an already-exchanged file before rollback reports `not_restored` (exit 5)
+///     preserving `0600` and the displaced original in `.bedit-*.tmp`.
+/// 31) Post-commit cleanup `unlink` failure (`chmod 0555` dir after exchange) surfaces `cleanup_failed`
+///     in JSON `warnings` and on CLI stderr while clean commits stay warning-free.
+priv fn partial_batch_stress10_regressions(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "cs10 access"); return }
+    let spec = r#"[{"op":"replace","file":"cs10_a/f","old":"old","new":"new"},{"op":"replace","file":"cs10_z/f","old":"old","new":"new"}]"#
+
+    // 30a. Atomic + partial + MCP `mode` CAS race (pre-exchange and right-before-exchange).
+    for (at_call, partial) in [(0u64, false), (1u64, false), (0u64, true), (1u64, true)] {
+        c.put("cs10_a/f", "old\n")?
+        c.put("cs10_z/f", "old\n")?
+        chmod_test_file("${c.dir}/cs10_a/f", 420u32)?
+        chmod_test_file("${c.dir}/cs10_z/f", 420u32)?
+        if !partial {
+            let code = provide { ChmodOnExchange("${c.dir}/cs10_z/f", 384u32, at_call, 99, std.sync.Atomic.new(0u64)) } {
+                try { let _ = execute_batch(a, parse_batch_items(spec) ?? [], Options {})?; "ok" } catch { r => if r.exit() == 4 { r.errors[0].code.clone() } else { "bad" } }
+            }
+            c.expect(code == "changed", "cs10 mode atomic at=$at_call: $code")
+        } else {
+            let out_opt: Option<Outcome> = provide { ChmodOnExchange("${c.dir}/cs10_z/f", 384u32, at_call, 99, std.sync.Atomic.new(0u64)) } {
+                try { .Some(execute_batch(a, parse_batch_items(spec) ?? [], Options { partial: true })?) } catch { Rejected { .. } => .None }
+            }
+            let .Some(out) = out_opt else { c.expect(false, "cs10 mode partial failed"); return }
+            c.expect(out.exit == Option.Some(4u8) && out.edits[0].code == "rolled_back" && out.edits[1].code == "changed", "cs10 mode partial at=$at_call")
+        }
+        c.same("cs10_a/f", "old\n")?
+        c.same("cs10_z/f", "old\n")?
+        c.expect((std.sys.Fs.lstat("${c.dir}/cs10_z/f")?.mode & 4095) == 384u16, "cs10 z/f lost 0600")
+    }
+
+    // 30b. Undo mode race (CLI reverse_receipt + MCP bedit_undo).
+    c.put("cs10_a/f", "old\n")?
+    c.put("cs10_z/f", "old\n")?
+    chmod_test_file("${c.dir}/cs10_a/f", 420u32)?
+    chmod_test_file("${c.dir}/cs10_z/f", 420u32)?
+    let applied_opt: Option<Outcome> = try { .Some(execute_batch(a, parse_batch_items(spec) ?? [], Options {})?) } catch { Rejected { .. } => .None }
+    let .Some(applied) = applied_opt else { c.expect(false, "cs10 undo setup"); return }
+    let receipt = std.json.encode(applied)
+    let undo_code = provide { ChmodOnStage("${c.dir}/cs10_z/f", 384u32, 0, std.sync.Atomic.new(0u64)) } {
+        try { let _ = reverse_receipt(a, receipt, Options {})?; "ok" } catch { r => if r.exit() == 4 { r.errors[0].code.clone() } else { "bad" } }
+    }
+    c.expect(undo_code == "changed", "cs10 undo mode: $undo_code")
+    c.same("cs10_a/f", "new\n")?
+    c.same("cs10_z/f", "new\n")?
+    c.expect((std.sys.Fs.lstat("${c.dir}/cs10_z/f")?.mode & 4095) == 384u16, "cs10 undo lost 0600")
+
+    chmod_test_file("${c.dir}/cs10_z/f", 420u32)?
+    let mundo = provide { ChmodOnStage("${c.dir}/cs10_z/f", 384u32, 0, std.sync.Atomic.new(0u64)) } {
+        respond(a, "{\"jsonrpc\":\"2.0\",\"id\":96,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_undo\",\"arguments\":{\"receipt\":$receipt}}}")
+    }
+    c.expect(mundo.failed && mundo.text.contains("\"exit\":4") && mundo.text.contains("\"code\":\"changed\""), "cs10 mcp undo mode: ${mundo.text}")
+    c.expect((std.sys.Fs.lstat("${c.dir}/cs10_z/f")?.mode & 4095) == 384u16, "cs10 mcp undo lost 0600")
+
+    // 30c. Rollback mode race (partial + MCP): externally chmodded a/f stays 0600 as `not_restored`.
+    c.put("cs10_a/f", "old\n")?
+    c.put("cs10_z/f", "old\n")?
+    chmod_test_file("${c.dir}/cs10_a/f", 420u32)?
+    chmod_test_file("${c.dir}/cs10_z/f", 420u32)?
+    let mrb = provide { ChmodOnExchange("${c.dir}/cs10_a/f", 384u32, 1, 1, std.sync.Atomic.new(0u64)) } {
+        respond(a, r#"{"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"replace","file":"cs10_a/f","old":"old","new":"new"},{"op":"replace","file":"cs10_z/f","old":"old","new":"new"}]}}}"#)
+    }
+    let mrb_sc = ((std.json.Value.parse(mrb.text) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect(mrb.failed && (mrb_sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64), "cs10 mcp rb exit: ${mrb.text}")
+    c.expect((((mrb_sc.get("edits") ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored"), "cs10 mcp rb edit0")
+    c.same("cs10_a/f", "new\n")?
+    c.expect((std.sys.Fs.lstat("${c.dir}/cs10_a/f")?.mode & 4095) == 384u16, "cs10 mcp rb lost 0600")
+    for ent in std.sys.Fs.list("${c.dir}/cs10_a")? {
+        if ent.name.starts_with(".bedit-") {
+            c.same("cs10_a/${ent.name}", "old\n")?
+            std.sys.Fs.remove("${c.dir}/cs10_a/${ent.name}")?
+        }
+    }
+
+    // 31. Post-commit cleanup unlink failure (MCP + CLI + real subprocess chmod 0555 when non-root).
+    c.put("cs10_a/f", "old\n")?
+    c.put("cs10_z/f", "old\n")?
+    let mcl = provide { FailCleanupRemove(0, std.sync.Atomic.new(0u64)) } {
+        respond(a, r#"{"jsonrpc":"2.0","id":98,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"op":"replace","file":"cs10_a/f","old":"old","new":"new"},{"op":"replace","file":"cs10_z/f","old":"old","new":"new"}]}}}"#)
+    }
+    let mcl_sc = ((std.json.Value.parse(mcl.text) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mcl_w = mcl_sc.get("warnings") ?? .Null
+    c.expect(!mcl.failed && mcl_w.len() == 1 && ((mcl_w.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("cleanup_failed"), "cs10 mcp cleanup: ${mcl.text}")
+    c.expect(mcl.text.contains("Leftover displaced original (commit succeeded, remove failed):"), "cs10 mcp cleanup msg")
+    for ent in std.sys.Fs.list("${c.dir}/cs10_a")? {
+        if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/cs10_a/${ent.name}")? }
+    }
+
+    // Real non-root subprocess chmod 0555 after first exchange verifies JSON `warnings` AND stderr warning line.
+    let is_root = c.command(["/usr/bin/id", "-u"], [])?.out.trim() == "0"
+    if !is_root {
+        let line = "${std.text.repeat("a", 1023)}\n"
+        let chunk = std.text.repeat(line, 1024)
+        let mid_buf = std.bytes.Bytes.new()
+        for _ in 0..8 { mid_buf.push_str(chunk) }
+        mid_buf.push_str("OLD_Z\n")
+        c.put("cs10_a/f", "old\n")?
+        std.sys.Fs.write_atomic("${c.dir}/cs10_z/big", mid_buf)?
+        c.put("cs10_cl.json", r#"[{"op":"replace","file":"cs10_a/f","old":"old","new":"new"},{"op":"replace","file":"cs10_z/big","old":"OLD_Z","new":"NEW_Z"}]"#)?
+        let cmd = std.sys.argv_command([c.exe.clone(), "batch", "cs10_cl.json", "--json"])
+        cmd.cwd = c.dir.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        child.close_stdin()
+        let locked_a = for _ in 0..4000 {
+            if (std.sys.Fs.read_text("${c.dir}/cs10_a/f") ?? "") == "new\n" {
+                let _ = try { let _ = c.command(["/bin/chmod", "555", "cs10_a"], [])?; true } catch { std.sys.IoError { .. } => false }
+                break true
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else { false }
+        let o = child.close()?
+        let _ = c.command(["/bin/chmod", "755", "cs10_a"], [])?
+        let has_leftover = for ent in std.sys.Fs.list("${c.dir}/cs10_a")? {
+            if ent.name.starts_with(".bedit-") { break true }
+        } else { false }
+        if locked_a && has_leftover {
+            c.expect(o.status is .Code { code } && code == 0, "cs10 chmod cleanup exit")
+            c.expect(o.stdout.contains("\"cleanup_failed\"") && o.stdout.contains("Leftover displaced original (commit succeeded, remove failed):"), "cs10 chmod cleanup json: ${o.stdout}")
+            c.expect(o.stderr.contains("bedit: warning: cs10_a/f: Leftover displaced original (commit succeeded, remove failed):"), "cs10 chmod cleanup stderr: ${o.stderr}")
+        }
+        for ent in std.sys.Fs.list("${c.dir}/cs10_a")? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/cs10_a/${ent.name}")? }
+        }
+        let _ = remove_quiet("${c.dir}/cs10_z/big")
+    }
 }

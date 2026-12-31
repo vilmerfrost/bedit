@@ -13,7 +13,7 @@ bedit rename-symbol loadUser fetchUser --dry-run
 
 - **A miss tells you what to fix.** It prints the closest lines and how they differ, so the second try works.
 - **`--symbol` replaces context.** The search stays inside one function, class, struct or method.
-- **All or nothing.** A batch is checked in full before the first write. A failed write puts every file back.
+- **All or nothing.** A batch is checked in full before the first write. On a write error, rollback restores every unmodified file and reports `not_restored` (preserving displaced originals in `.bedit-*.tmp`) if an external writer or permission fault intervenes.
 - **No lost work.** A file that changed after it was read is not overwritten.
 - **Doubt is a refusal.** A place that may mean something else stops a rename and is listed. It is never changed in silence.
 - **Secrets are off limits**, for reading and for writing.
@@ -428,11 +428,14 @@ A mixed batch stages creates alongside existing files. Publication starts only a
 2. Open each folder once in file identity order. Keep the same handles through staging, exchange,
    rollback and cleanup. Use exclusive `flock` where supported.
 3. Stage each new version in its target folder with `O_EXCL` and the original mode. Recheck folder identity
-   before exchange. Under an exclusive lock, matching device, inode, size, mtime and ctime allow the
-   pre-exchange read to be skipped. Without a lock, compare the original bytes before exchange too.
-4. Exchange the names with `renameatx_np` or `renameat2`. Always verify the displaced file byte for byte,
-   even when its metadata matched. A mismatch triggers rollback.
-5. On success remove staging names. On failure roll back in reverse order, including published new files.
+   before exchange. Under an exclusive lock, matching device, inode, size, mtime, permission bits (`st_mode & 0o7777`) and ctime allow the
+   pre-exchange read to be skipped. Without a lock, compare the original bytes and permission bits before exchange too.
+4. Exchange the names with `renameatx_np` or `renameat2`. Always verify the displaced file byte for byte
+   and by permission bits, even when its metadata matched. A mismatch triggers rollback.
+5. On success remove staging names; if removal of a displaced original `.bedit-*.tmp` fails, commit still
+   succeeds and reports a `cleanup_failed` warning in JSON `warnings` and on stderr. On failure roll back
+   in reverse order, restoring unmodified files (including published new files) and reporting `not_restored`
+   if an external write, permission change, or disk fault intervenes.
 
 A file system without this exchange gets a hard link and a rename. That is as safe against a failed write, but leaves a
 moment in which another writer's new file could be replaced.
@@ -494,7 +497,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (134 tests), then `./bedit torture-check --all` (59 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (138 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

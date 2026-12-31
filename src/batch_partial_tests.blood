@@ -3374,3 +3374,239 @@ test "incomplete rollback reports not_restored and preserves earlier commit erro
         assert std.sys.Fs.read_text(tmp.join("mc.txt")?)? == "old c\n"
     }
 }
+
+test "mode bits are checked before and after exchange in atomic and partial batch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-mode-cas")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.make_dir_all(tmp.join("a")?)?
+        std.sys.Fs.make_dir_all(tmp.join("z")?)?
+        let spec = r#"[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"}]"#
+
+        // 1. Pre-exchange chmod 0600 on z/f after staging begins (atomic + partial + MCP).
+        for partial in [false, true] {
+            std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+            std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+            chmod_test_file(tmp.join("a/f")?, 420u32)?
+            chmod_test_file(tmp.join("z/f")?, 420u32)?
+            if !partial {
+                let rej = provide { ChmodOnExchange(tmp.join("z/f")?, 384u32, 0, 99, std.sync.Atomic.new(0u64)) } {
+                    try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+                }
+                assert rej.exit() == 4 && rej.errors[0].code == "changed"
+            } else {
+                let out = provide { ChmodOnExchange(tmp.join("z/f")?, 384u32, 0, 99, std.sync.Atomic.new(0u64)) } {
+                    execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+                }
+                assert !out.ok && out.exit == Option.Some(4u8) && out.applied == Option.Some(0u64)
+                assert out.edits[0].code == "rolled_back" && out.edits[1].code == "changed"
+            }
+            assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "old\n"
+            assert std.sys.Fs.read_text(tmp.join("z/f")?)? == "old\n"
+            assert (std.sys.Fs.lstat(tmp.join("a/f")?)?.mode & 4095) == 420u16
+            assert (std.sys.Fs.lstat(tmp.join("z/f")?)?.mode & 4095) == 384u16
+            assert std.sys.Fs.list(tmp.join("a")?)?.len() == 1 && std.sys.Fs.list(tmp.join("z")?)?.len() == 1
+        }
+
+        // 2. Right-before-exchange chmod 0600 on z/f (caught by post-exchange `is_original`, restored to 0600).
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        chmod_test_file(tmp.join("a/f")?, 420u32)?
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+        let post_rej = provide { ChmodOnExchange(tmp.join("z/f")?, 384u32, 1, 99, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert post_rej.exit() == 4 && post_rej.errors[0].code == "changed"
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "old\n"
+        assert std.sys.Fs.read_text(tmp.join("z/f")?)? == "old\n"
+        assert (std.sys.Fs.lstat(tmp.join("a/f")?)?.mode & 4095) == 420u16
+        assert (std.sys.Fs.lstat(tmp.join("z/f")?)?.mode & 4095) == 384u16
+        assert std.sys.Fs.list(tmp.join("a")?)?.len() == 1 && std.sys.Fs.list(tmp.join("z")?)?.len() == 1
+
+        // 3. MCP bedit_batch (partial: true) also refuses racing chmod 0600 with exit 4 and preserves 0600.
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        chmod_test_file(tmp.join("a/f")?, 420u32)?
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+        let m_ans = provide { ChmodOnExchange(tmp.join("z/f")?, 384u32, 1, 99, std.sync.Atomic.new(0u64)) } {
+            respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"}]}}}"#)
+        }
+        assert m_ans.failed
+        let m_sc = ((std.json.Value.parse(m_ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (m_sc.get("exit") ?? .Null).as_u64() == Option.Some(4u64)
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "old\n" && std.sys.Fs.read_text(tmp.join("z/f")?)? == "old\n"
+        assert (std.sys.Fs.lstat(tmp.join("z/f")?)?.mode & 4095) == 384u16
+    }
+}
+
+test "undo refuses racing chmod during staging for edits and created files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-undo-mode")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.make_dir_all(tmp.join("a")?)?
+        std.sys.Fs.make_dir_all(tmp.join("z")?)?
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        chmod_test_file(tmp.join("a/f")?, 420u32)?
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+
+        // Edit a/f and z/f, create c/new, save receipt.
+        let spec = r#"[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"},{"op":"create","file":"created.txt","content":"fresh\n"}]"#
+        let done = execute_batch(a, parse_batch_items(spec)?, Options {})?
+        let receipt = std.json.encode(done)
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "new\n"
+        assert std.sys.Fs.read_text(tmp.join("z/f")?)? == "new\n"
+        assert (std.sys.Fs.lstat(tmp.join("z/f")?)?.mode & 4095) == 420u16
+
+        // 1. CLI undo: racing chmod 0600 on z/f during staging refuses with exit 4 (`changed`) and keeps 0600.
+        let u_rej = provide { ChmodOnStage(tmp.join("z/f")?, 384u32, 0, std.sync.Atomic.new(0u64)) } {
+            try { let _ = reverse_receipt(a, receipt, Options {})?; assert false; return } catch { r => r }
+        }
+        assert u_rej.exit() == 4 && u_rej.errors[0].code == "changed"
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "new\n"
+        assert std.sys.Fs.read_text(tmp.join("z/f")?)? == "new\n"
+        assert (std.sys.Fs.lstat(tmp.join("a/f")?)?.mode & 4095) == 420u16
+        assert (std.sys.Fs.lstat(tmp.join("z/f")?)?.mode & 4095) == 384u16
+        assert std.sys.Fs.read_text(tmp.join("created.txt")?)? == "fresh\n"
+
+        // 2. MCP bedit_undo: racing chmod 0644 on created.txt during staging refuses with exit 4 (`changed`).
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+        let mu = provide { ChmodOnStage(tmp.join("created.txt")?, 420u32, 0, std.sync.Atomic.new(0u64)) } {
+            respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_undo\",\"arguments\":{\"receipt\":$receipt}}}")
+        }
+        assert mu.failed && mu.text.contains("\"exit\":4") && mu.text.contains("\"code\":\"changed\"")
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "new\n"
+        assert std.sys.Fs.read_text(tmp.join("z/f")?)? == "new\n"
+        assert (std.sys.Fs.lstat(tmp.join("created.txt")?)?.mode & 4095) == 420u16
+    }
+}
+
+test "rollback preserves externally chmodded file as not_restored" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-rollback-mode")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.make_dir_all(tmp.join("a")?)?
+        std.sys.Fs.make_dir_all(tmp.join("z")?)?
+        let spec = r#"[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"}]"#
+
+        // 1. Atomic batch: a/f exchanges at 0644, external chmod 0600 a/f occurs, z/f fails with EIO.
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        chmod_test_file(tmp.join("a/f")?, 420u32)?
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+        let arej = provide { ChmodOnExchange(tmp.join("a/f")?, 384u32, 1, 1, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert arej.exit() == 5 && arej.errors[0].code == "io"
+        assert arej.errors[0].message.contains("Not restored: a/f (original in ")
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "new\n"
+        assert (std.sys.Fs.lstat(tmp.join("a/f")?)?.mode & 4095) == 384u16
+        assert std.sys.Fs.read_text(tmp.join("z/f")?)? == "old\n"
+        let kept_orig = false
+        for ent in std.sys.Fs.list(tmp.join("a")?)? {
+            if ent.name.starts_with(".bedit-") {
+                kept_orig = true
+                assert std.sys.Fs.read_text("${tmp.join("a")?}/${ent.name}")? == "old\n"
+                assert (std.sys.Fs.lstat("${tmp.join("a")?}/${ent.name}")?.mode & 4095) == 420u16
+                std.sys.Fs.remove("${tmp.join("a")?}/${ent.name}")?
+            }
+        }
+        assert kept_orig
+
+        // 2. Partial batch (CLI & MCP): a/f reports `not_restored` (exit 5), preserving 0600 and displaced original.
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        chmod_test_file(tmp.join("a/f")?, 420u32)?
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+        let pout = provide { ChmodOnExchange(tmp.join("a/f")?, 384u32, 1, 1, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert !pout.ok && pout.exit == Option.Some(5u8)
+        assert pout.edits[0].code == "not_restored" && pout.errors[0].code == "not_restored" && pout.errors[0].exit == 5
+        assert pout.errors[0].message.contains("a/f (original in ")
+        assert (std.sys.Fs.lstat(tmp.join("a/f")?)?.mode & 4095) == 384u16
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "new\n"
+        for ent in std.sys.Fs.list(tmp.join("a")?)? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.join("a")?}/${ent.name}")? }
+        }
+
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        chmod_test_file(tmp.join("a/f")?, 420u32)?
+        chmod_test_file(tmp.join("z/f")?, 420u32)?
+        let mans = provide { ChmodOnExchange(tmp.join("a/f")?, 384u32, 1, 1, std.sync.Atomic.new(0u64)) } {
+            respond(a, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"}]}}}"#)
+        }
+        assert mans.failed
+        let msc = ((std.json.Value.parse(mans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (msc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+        assert (((msc.get("edits") ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+        assert (std.sys.Fs.lstat(tmp.join("a/f")?)?.mode & 4095) == 384u16
+        for ent in std.sys.Fs.list(tmp.join("a")?)? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.join("a")?}/${ent.name}")? }
+        }
+    }
+}
+
+test "post-commit cleanup unlink failure surfaces cleanup_failed warning in JSON and stderr" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-cleanup-warn")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.make_dir_all(tmp.join("a")?)?
+        std.sys.Fs.make_dir_all(tmp.join("z")?)?
+        let spec = r#"[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"}]"#
+
+        // 1. Clean commit omits `warnings` completely and emits empty stderr warning string.
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        let clean = execute_batch(a, parse_batch_items(spec)?, Options {})?
+        assert clean.ok && clean.warnings.is_empty()
+        assert !report(clean, true).contains("\"warnings\"")
+        assert report_cleanup_warnings(clean) == ""
+
+        // 2. Atomic batch with failed post-commit unlink on a/.bedit-*.tmp surfaces warning in JSON, text, and stderr.
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        let out = provide { FailCleanupRemove(0, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options {})?
+        }
+        assert out.ok && out.warnings.len() == 1
+        assert out.warnings[0].code == "cleanup_failed" && out.warnings[0].file == "a/f"
+        assert out.warnings[0].message.contains("Leftover displaced original (commit succeeded, remove failed):")
+        assert out.warnings[0].message.contains(".bedit-")
+        let json_out = report(out, true)
+        assert json_out.contains("\"warnings\"") && json_out.contains("cleanup_failed")
+        let err_out = report_cleanup_warnings(out)
+        assert err_out.contains("bedit: warning: a/f: Leftover displaced original (commit succeeded, remove failed):")
+        assert report(out, false).contains("Leftover displaced original (commit succeeded, remove failed):")
+        assert std.sys.Fs.read_text(tmp.join("a/f")?)? == "new\n" && std.sys.Fs.read_text(tmp.join("z/f")?)? == "new\n"
+        // Undo still accepts a receipt that carries cleanup warnings.
+        let undone = reverse_receipt(a, json_out, Options {})?
+        assert undone.ok && std.sys.Fs.read_text(tmp.join("a/f")?)? == "old\n" && std.sys.Fs.read_text(tmp.join("z/f")?)? == "old\n"
+        for ent in std.sys.Fs.list(tmp.join("a")?)? {
+            if ent.name.starts_with(".bedit-") {
+                assert std.sys.Fs.read_text("${tmp.join("a")?}/${ent.name}")? == "old\n"
+                std.sys.Fs.remove("${tmp.join("a")?}/${ent.name}")?
+            }
+        }
+
+        // 3. Partial batch + MCP bedit_batch also surface cleanup_failed warning in structuredContent & content text.
+        std.sys.Fs.write_atomic(tmp.join("a/f")?, "old\n")?
+        std.sys.Fs.write_atomic(tmp.join("z/f")?, "old\n")?
+        let m_ans = provide { FailCleanupRemove(0, std.sync.Atomic.new(0u64)) } {
+            respond(a, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"replace","file":"a/f","old":"old","new":"new"},{"op":"replace","file":"z/f","old":"old","new":"new"}]}}}"#)
+        }
+        assert !m_ans.failed
+        assert m_ans.text.contains("cleanup_failed") && m_ans.text.contains("Leftover displaced original (commit succeeded, remove failed):")
+        let m_sc = ((std.json.Value.parse(m_ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m_warns = m_sc.get("warnings") ?? .Null
+        assert m_warns.len() == 1 && ((m_warns.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("cleanup_failed")
+        for ent in std.sys.Fs.list(tmp.join("a")?)? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.join("a")?}/${ent.name}")? }
+        }
+    }
+}

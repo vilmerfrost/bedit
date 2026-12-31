@@ -318,14 +318,14 @@ fn mirror_of(f: Fields) -> Mirror fails { Refusal } {
     if check != "" { Mirror { path: check, check: true } } else { Mirror { path } }
 }
 
-/// What a caller gets: a text for people and the JSON.
-struct Reply { text: str, data: str, ok: bool = true }
+/// What a caller gets: a text for people, the JSON, and any CLI stderr warnings.
+struct Reply { text: str, data: str, ok: bool = true, err: str = "" }
 
-fn reply(o: Outcome) -> Reply { Reply { text: report(o, false), data: std.json.encode(o), ok: o.ok } }
+fn reply(o: Outcome) -> Reply { Reply { text: report(o, false), data: std.json.encode(o), ok: o.ok, err: report_cleanup_warnings(o) } }
 
 fn reply_outcome(o: Outcome) -> Reply {
     if o.partial == Option.Some(true) && !o.ok {
-        return Reply { text: "${report_partial_errors(o)}${report(o, false)}", data: std.json.encode(o), ok: false }
+        return Reply { text: "${report_partial_errors(o)}${report(o, false)}", data: std.json.encode(o), ok: false, err: report_cleanup_warnings(o) }
     }
     reply(o)
 }

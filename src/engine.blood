@@ -156,7 +156,7 @@ fn finish_with_files(move tx: Transaction, move errors: Vec<Refusal>, checked: u
     }
     let at: u64 = 0
     if !tx.out.dry_run {
-        try { commit_all(mut tx.changes, mut at)? } catch { r => {
+        try { commit_all(mut tx.changes, mut at, mut tx.out.warnings)? } catch { r => {
             if at < tx.changes.len() {
                 r.file = tx.changes[at].file.rel.clone()
                 r.edit = tx.changes[at].first_edit
@@ -1816,7 +1816,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let commit_failed: Option<Refusal> = .None
     if !tx.out.dry_run && !tx.changes.is_empty() {
         commit_failed = try {
-            commit_partial(mut tx.changes, mut at, mut skipped_changes, mut skipped_edits, mut commit_errors, mut not_restored)?
+            commit_partial(mut tx.changes, mut at, mut skipped_changes, mut skipped_edits, mut commit_errors, mut not_restored, mut tx.out.warnings)?
             .None
         } catch { r => {
             if at < tx.changes.len() {

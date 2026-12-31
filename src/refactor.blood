@@ -46,6 +46,7 @@ fn run_plan(a: Access, move p: Plan, opt: Options) -> Outcome needs { std.sys.Fs
         warnings.truncate(MAX_WARNINGS)
         warnings.push(Warning { code: "clipped", message: "${total - MAX_WARNINGS} more warnings" })
     }
+    for w in move out.warnings { warnings.push(move w) }
     out.warnings = warnings
     out.found = found
     out

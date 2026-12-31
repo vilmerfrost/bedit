@@ -93,6 +93,16 @@ fn report(o: Outcome, json: bool) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+fn report_cleanup_warnings(o: Outcome) -> str {
+    let out: str = ""
+    for w in o.warnings {
+        if w.code != "cleanup_failed" { continue }
+        let at = if w.file != "" { "${w.file}: " } else { "" }
+        out.push("bedit: warning: $at${w.message}\n")
+    }
+    out
+}
+
 fn report_partial_errors(o: Outcome) -> str {
     let out: str = ""
     let checked = o.checked ?? o.edits.len()

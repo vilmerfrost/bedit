@@ -116,8 +116,12 @@ fn withdraw(f: Folder, mut s: Staged, file: Loaded) needs { std.sys.Fs } fails {
     if !single_file(temp, s.old) || !is_original(temp, s, file) { fail Refusal.new("changed", "the created file changed during undo") }
 }
 
-/// Same file with the same content, as far as size and time tell. A rename moves `changed`, so it stays out.
-fn same_content(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified }
+const MODE_BITS: u16 = 4095 // 0o7777
+
+/// Same file with the same content and permission bits, as far as metadata tells. A rename moves `changed`, so it stays out.
+fn same_content(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified && (a.mode & MODE_BITS) == (b.mode & MODE_BITS)
+}
 
 fn stands(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
     let now = std.sys.Fs.lstat(path) ?? return false
@@ -151,7 +155,7 @@ fn write_temp(f: Folder, temp: str, bytes: [u8], mode: u16) -> std.sys.Stat need
     defer std.sys.Fs.close_quiet(move fd)
     errdefer { std.sys.Fs.remove(path) ?? () }
     std.sys.Fs.write_all(fd, bytes)?
-    if mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), (mode & 4095).to_u32())? }
+    if mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), (mode & MODE_BITS).to_u32())? }
     std.sys.Fs.stat_fd(fd)?
 }
 
@@ -348,8 +352,34 @@ fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusa
     }
 }
 
+/// Removes post-commit staging/displaced-original temp files, recording a non-blocking warning
+/// whenever an unlink fails so committed leftover `.tmp` files are never dropped silently.
+fn cleanup_staged(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut warnings: Vec<Warning>) needs { std.sys.Fs } {
+    for i in 0..staged.len() {
+        let s = staged[i]
+        if s.stage is .Skipped { continue }
+        let suffix = if s.stage is .Linked { ".old" } else { "" }
+        let pinned = "${held[slots[i]].path}/${s.temp}$suffix"
+        if !remove_quiet(pinned) {
+            let leftover = "${s.dir}/${s.temp}$suffix"
+            let what = if s.stage is .Published { "Leftover staging link" } else { "Leftover displaced original" }
+            warnings.push(Warning {
+                code: "cleanup_failed",
+                message: "$what (commit succeeded, remove failed): $leftover",
+                file: s.shown.clone(),
+            })
+        }
+    }
+}
+
 /// Writes every change, or fails with the disk as it was. `at` tells which change failed.
 pub fn commit(changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    let warnings: Vec<Warning> = []
+    commit_with_warnings(changes, mut at, mut warnings)?
+}
+
+fn commit_with_warnings(changes: Vec<Change>, mut at: u64, mut warnings: Vec<Warning>)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
     let slots = Vec.filled<u64>(changes.len(), 0)
     let held = lock_folders(changes, mut slots, mut at)?
     defer release(move held)
@@ -370,13 +400,10 @@ pub fn commit(changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clo
             else { swap_in(held[k], mut staged[i], c.file, c.strict)? }
         }
     } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, mut e, mut nr); fail e } }
-    for i in 0..staged.len() {
-        let s = staged[i]
-        let _ = remove_quiet("${held[slots[i]].path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
-    }
+    cleanup_staged(held, slots, staged, mut warnings)
 }
 
-fn commit_all(mut changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+fn commit_all(mut changes: Vec<Change>, mut at: u64, mut warnings: Vec<Warning>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
     let made: Vec<Made> = []
     errdefer {
         for back in 1..=made.len() {
@@ -393,7 +420,7 @@ fn commit_all(mut changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys
             changes[i].file.folder = id
         }
     }
-    commit(changes, mut at)?
+    commit_with_warnings(changes, mut at, mut warnings)?
 }
 
 /// Partial-mode commit: uses the OS kernel `(dev, ino)` `FileId` as the ground-truth oracle for
@@ -402,7 +429,7 @@ fn commit_all(mut changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys
 /// back earlier valid commits. Non-collision errors still roll back every change atomically.
 fn commit_partial(mut changes: Vec<Change>, mut at: u64,
                   mut skipped: Set<u64>, mut skipped_edits: Set<u64>, mut errors: Vec<Refusal>,
-                  mut not_restored: Map<u64, str>)
+                  mut not_restored: Map<u64, str>, mut warnings: Vec<Warning>)
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
     let made: Vec<Made> = []
     errdefer {
@@ -488,11 +515,7 @@ fn commit_partial(mut changes: Vec<Change>, mut at: u64,
             }
         }
     } catch { e => { undo(held, slots, staged, mut e, mut not_restored); fail e } }
-    for i in 0..staged.len() {
-        let s = staged[i]
-        if s.stage is .Skipped { continue }
-        let _ = remove_quiet("${held[slots[i]].path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
-    }
+    cleanup_staged(held, slots, staged, mut warnings)
     if !skipped.is_empty() && !made.is_empty() {
         for back in 1..=made.len() {
             let item = made[made.len() - back]
