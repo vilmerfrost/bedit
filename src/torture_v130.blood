@@ -504,7 +504,8 @@ fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails 
 }
 
 /// Check 59 edge-case safety: overlapping deletes never delete surviving lines on retry,
-/// malformed edits still shift coordinates, and --dry-run never shifts or refreshes hashes.
+/// malformed edits still shift coordinates, and --dry-run --partial preserves simulated
+/// post-image coordinate shift and SHA-256 guard parity with live --partial.
 fn partial_batch_retry_safety(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let orig3 = "[\n1,\n2,\n3\n]\n"
     let pre3 = digest(orig3)
@@ -1366,7 +1367,7 @@ fn partial_batch_retry_apfs_unicode_and_ancestor(mut c: Case, case_insensitive: 
         c.same("m/${e_nfd}", "b")?
     }
 
-    partial_batch_dry_run_and_mcp_dup_envelope(mut c)?
+    partial_batch_dry_run_and_mcp_dup_envelope(mut c, unicode_case_alias, nfd_alias)?
 }
 
 /// Check 59 Cold Stress #3 regressions (CLI + MCP):
@@ -1375,7 +1376,7 @@ fn partial_batch_retry_apfs_unicode_and_ancestor(mut c: Case, case_insensitive: 
 ///     files created externally in between.
 /// 18) MCP JSON-RPC rejects duplicate keys anywhere in the request envelope (`params`, `params.name`,
 ///     `method`, `arguments`, `id`, Unicode-escaped keys) with `-32600` and zero file mutations.
-fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case, unicode_case_alias: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     // 17a. Exact Sol 6.1 Finding 1 repro (CLI): q.json preview vs live parity + replay before/after/external.
     let orig = "[\n1,\n2,\n3\n]\n"
     let after_ins = "[\n0,\n1,\n2,\n3\n]\n"
@@ -1457,4 +1458,121 @@ fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case) needs { std.sys.Fs, s
     let clean_rows = mcp_calls(c, "m", rpc_call(58, "bedit_replace", r#"{"file":"dup_env.txt","old":"old","new":"CLEAN"}"#))?
     c.expect(clean_rows.len() == 1 && clean_rows[0].contains("\"isError\":false"), "mcp clean after dup: ${std.text.join(clean_rows, "\n")}")
     c.same("m/dup_env.txt", "CLEAN\n")?
+
+    partial_batch_dry_run_unicode_parity(mut c, unicode_case_alias, nfd_alias)?
+}
+
+/// Check 59 Cold Stress #4 regressions (CLI + MCP):
+/// 19) `--dry-run --partial` APFS Unicode NFD & Unicode case-folding preview grouping matches live
+///     `--partial` byte-for-byte on `å`/`a\u030a`, `ñ`/`Ñ`, `å`/`Å`, `é`/`e\u0301`/`É`, `sub/å`/`SUB/a\u030a`,
+///     Cyrillic `П`/`п`, and Greek `Ω`/`ω`, while preserving case-sensitive behavior on Linux ext4.
+priv fn partial_batch_dry_run_unicode_parity(mut c: Case, unicode_case_alias: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let aa_lo = std.text.from_utf8_lossy([195u8, 165u8]) // "å"
+    let n_lo = std.text.from_utf8_lossy([195u8, 177u8])  // "ñ"
+    let n_hi = std.text.from_utf8_lossy([195u8, 145u8])  // "Ñ"
+    let sha_a = digest("a")
+
+    // 19a. Exact Astra Stress #4 Defect 1 (CLI): create \u00e5 + lines a\u030a preview == live with sha256.
+    c.put("cs4_d1.json", r#"[{"op":"create","file":"cs4_\u00e5","content":"a"},{"op":"lines","file":"cs4_a\u030a","start":1,"end":1,"new":"A"}]"#)?
+    let d1_dry = c.want(2, "\"retry_spec\"", ["batch", "cs4_d1.json", "--partial", "--dry-run", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs4_${aa_lo}")?), "cs4 d1 dry wrote file")
+    let d1_live = c.want(2, "\"retry_spec\"", ["batch", "cs4_d1.json", "--partial", "--json"])?
+    let d1_dry_v = std.json.Value.parse(d1_dry.out) ?? .Null
+    let d1_live_v = std.json.Value.parse(d1_live.out) ?? .Null
+    let d1_dry_retry = (d1_dry_v.get("retry_spec") ?? .Null).encode()
+    c.expect(d1_dry_retry == (d1_live_v.get("retry_spec") ?? .Null).encode(), "cs4 d1 dry==live retry_spec: $d1_dry_retry")
+    if nfd_alias {
+        c.expect(d1_dry_retry.contains(sha_a), "cs4 d1 preview sha256: $d1_dry_retry")
+        c.put("cs4_d1_retry.json", d1_dry_retry)?
+        c.put("cs4_${aa_lo}", "external")?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "cs4_d1_retry.json", "--partial", "--json"])?
+        c.same("cs4_${aa_lo}", "external")?
+        c.put("cs4_${aa_lo}", "a")?
+        let _ = c.want(0, "", ["batch", "cs4_d1_retry.json", "--partial", "--json"])?
+        c.same("cs4_${aa_lo}", "A")?
+    }
+
+    // 19b. Exact Astra Stress #4 Defect 1 via MCP bedit_batch.
+    let md1_dry = rpc_call(59, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"cs4_\u00e5","content":"a"},{"op":"lines","file":"cs4_a\u030a","start":1,"end":1,"new":"A"}]}"#)
+    let md1_dry_rows = mcp_calls(c, "m", md1_dry)?
+    c.expect(md1_dry_rows.len() == 1 && md1_dry_rows[0].contains("\"isError\":true"), "mcp cs4 d1 dry: ${std.text.join(md1_dry_rows, "\n")}")
+    if c.wrong != "" { return }
+    c.expect(!(std.sys.Fs.exists("${c.dir}/m/cs4_${aa_lo}")?), "mcp cs4 d1 dry wrote file")
+    let md1_live = rpc_call(60, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"cs4_\u00e5","content":"a"},{"op":"lines","file":"cs4_a\u030a","start":1,"end":1,"new":"A"}]}"#)
+    let md1_live_rows = mcp_calls(c, "m", md1_live)?
+    let md1_dry_sc = ((std.json.Value.parse(md1_dry_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let md1_live_sc = ((std.json.Value.parse(md1_live_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let md1_retry = (md1_dry_sc.get("retry_spec") ?? .Null).encode()
+    c.expect(md1_retry == (md1_live_sc.get("retry_spec") ?? .Null).encode(), "mcp cs4 d1 dry==live: $md1_retry")
+    if nfd_alias {
+        c.expect(md1_retry.contains(sha_a), "mcp cs4 d1 sha256: $md1_retry")
+        c.put("m/cs4_${aa_lo}", "external")?
+        let md1_ext = rpc_call(61, "bedit_batch", "{\"partial\":true,\"edits\":$md1_retry}")
+        let md1_ext_rows = mcp_calls(c, "m", md1_ext)?
+        c.expect(md1_ext_rows.len() == 1 && md1_ext_rows[0].contains("sha256_mismatch"), "mcp cs4 d1 ext: ${std.text.join(md1_ext_rows, "\n")}")
+        c.same("m/cs4_${aa_lo}", "external")?
+    }
+
+    // 19c. Exact Astra Stress #4 Defect 2 (CLI): create ñ + create Ñ overwrite:true preview == live.
+    c.put("cs4_d2.json", r#"[{"op":"create","file":"cs4_\u00f1","content":"a"},{"op":"create","file":"cs4_\u00d1","content":"b","overwrite":true}]"#)?
+    if unicode_case_alias {
+        let d2_dry = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs4_d2.json", "--partial", "--dry-run", "--json"])?
+        c.expect(!(std.sys.Fs.exists("${c.dir}/cs4_${n_lo}")?), "cs4 d2 dry wrote file")
+        let d2_live = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs4_d2.json", "--partial", "--json"])?
+        let d2_dry_v = std.json.Value.parse(d2_dry.out) ?? .Null
+        let d2_live_v = std.json.Value.parse(d2_live.out) ?? .Null
+        c.expect((d2_dry_v.get("applied") ?? .Null).as_u64() == Option.Some(1u64) && (d2_dry_v.get("failed") ?? .Null).as_u64() == Option.Some(1u64), "cs4 d2 dry counts: ${d2_dry.out}")
+        let d2_retry = (d2_dry_v.get("retry_spec") ?? .Null).encode()
+        c.expect(d2_retry == (d2_live_v.get("retry_spec") ?? .Null).encode(), "cs4 d2 dry==live: $d2_retry")
+        c.same("cs4_${n_lo}", "a")?
+        c.put("cs4_d2_retry.json", d2_retry)?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "cs4_d2_retry.json", "--json"])?
+        c.same("cs4_${n_lo}", "a")?
+    } else {
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs4_d2.json", "--partial", "--dry-run", "--json"])?
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs4_d2.json", "--partial", "--json"])?
+        c.same("cs4_${n_lo}", "a")?
+        c.same("cs4_${n_hi}", "b")?
+    }
+
+    // 19d. Exact Astra Stress #4 Defect 2 via MCP bedit_batch.
+    let md2_dry = rpc_call(62, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"cs4_\u00f1","content":"a"},{"op":"create","file":"cs4_\u00d1","content":"b","overwrite":true}]}"#)
+    let md2_dry_rows = mcp_calls(c, "m", md2_dry)?
+    let md2_live = rpc_call(63, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"cs4_\u00f1","content":"a"},{"op":"create","file":"cs4_\u00d1","content":"b","overwrite":true}]}"#)
+    let md2_live_rows = mcp_calls(c, "m", md2_live)?
+    if unicode_case_alias {
+        c.expect(md2_dry_rows.len() == 1 && md2_dry_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp cs4 d2 dry: ${std.text.join(md2_dry_rows, "\n")}")
+        c.expect(md2_live_rows.len() == 1 && md2_live_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp cs4 d2 live: ${std.text.join(md2_live_rows, "\n")}")
+        c.same("m/cs4_${n_lo}", "a")?
+    } else {
+        c.expect(md2_dry_rows.len() == 1 && md2_dry_rows[0].contains("\"isError\":false"), "mcp cs4 d2 dry cs: ${std.text.join(md2_dry_rows, "\n")}")
+        c.expect(md2_live_rows.len() == 1 && md2_live_rows[0].contains("\"isError\":false"), "mcp cs4 d2 live cs: ${std.text.join(md2_live_rows, "\n")}")
+        c.same("m/cs4_${n_lo}", "a")?
+        c.same("m/cs4_${n_hi}", "b")?
+    }
+
+    // 19e. Additional Unicode + multi-segment pairs preview == live parity (CLI):
+    //      sub/å vs SUB/a\u030a, é/e\u0301/É, Cyrillic П/п, Greek Ω/ω.
+    c.put("cs4_sub.json", r#"[{"op":"create","file":"cs4_sub/\u00e5","content":"a","mkdir":true},{"op":"lines","file":"CS4_SUB/a\u030a","start":1,"end":1,"new":"A"}]"#)?
+    let dsub = c.want(2, "\"retry_spec\"", ["batch", "cs4_sub.json", "--partial", "--dry-run", "--json"])?
+    let lsub = c.want(2, "\"retry_spec\"", ["batch", "cs4_sub.json", "--partial", "--json"])?
+    let dsub_v = std.json.Value.parse(dsub.out) ?? .Null
+    let lsub_v = std.json.Value.parse(lsub.out) ?? .Null
+    c.expect((dsub_v.get("retry_spec") ?? .Null).encode() == (lsub_v.get("retry_spec") ?? .Null).encode(), "cs4 sub dry==live")
+    if nfd_alias {
+        c.expect((dsub_v.get("retry_spec") ?? .Null).encode().contains(sha_a), "cs4 sub sha256")
+    }
+
+    c.put("cs4_cg.json", r#"[{"op":"create","file":"cs4_\u041f","content":"a"},{"op":"create","file":"cs4_\u043f","content":"b","overwrite":true},{"op":"create","file":"cs4_\u03a9","content":"a"},{"op":"create","file":"cs4_\u03c9","content":"b","overwrite":true}]"#)?
+    if unicode_case_alias {
+        let dcg = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs4_cg.json", "--partial", "--dry-run", "--json"])?
+        let lcg = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs4_cg.json", "--partial", "--json"])?
+        let dcg_v = std.json.Value.parse(dcg.out) ?? .Null
+        let lcg_v = std.json.Value.parse(lcg.out) ?? .Null
+        c.expect((dcg_v.get("applied") ?? .Null).as_u64() == Option.Some(2u64) && (dcg_v.get("failed") ?? .Null).as_u64() == Option.Some(2u64), "cs4 cyr/grk dry counts")
+        c.expect((dcg_v.get("retry_spec") ?? .Null).encode() == (lcg_v.get("retry_spec") ?? .Null).encode(), "cs4 cyr/grk dry==live")
+    } else {
+        let _ = c.want(0, "\"applied\":4", ["batch", "cs4_cg.json", "--partial", "--dry-run", "--json"])?
+        let _ = c.want(0, "\"applied\":4", ["batch", "cs4_cg.json", "--partial", "--json"])?
+    }
 }

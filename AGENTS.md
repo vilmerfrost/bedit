@@ -43,6 +43,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 | `src/scratch.blood` | Scratch files and their handles |
 | `src/mcp.blood` | JSON-RPC over standard input and output; telemetry of each tool call |
 | `src/engine.blood` | Shared planning, validation, receipts and undo |
+| `src/unicode_fold.blood` | Pure Unicode NFD and full case-folding path key for case-insensitive volumes |
 | `src/access.blood` | Roots, the fence, reading |
 | `src/worktree.blood` | Per-call MCP scope and reciprocal Git worktree registration |
 | `src/plan.blood` | Edits to byte ranges. Pure |
@@ -89,7 +90,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 119/119
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 121/121
 blood build --release -o ./bedit && ./bedit torture-check --all    # 59/59, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings

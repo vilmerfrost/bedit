@@ -1,0 +1,81 @@
+namespace bedit
+
+// Pure Unicode canonical decomposition (NFD) + full case-folding key for
+// case-insensitive, normalization-insensitive filesystems (macOS APFS/HFS+).
+// Used only when `dir_case_insensitive` confirms the target volume folds names;
+// case-sensitive filesystems (Linux ext4) keep exact byte keys.
+
+fn decompose_nfd(c: std.text.Char, mut out: Vec<std.text.Char>) {
+    match std.text.decompose(c) {
+        .Some(.Single(a)) => decompose_nfd(a, mut out),
+        .Some(.Pair(a, b)) => {
+            decompose_nfd(a, mut out)
+            decompose_nfd(b, mut out)
+        }
+        .None => out.push(c),
+    }
+}
+
+fn fold_scalar_nfd(c: std.text.Char, mut out: Vec<std.text.Char>) {
+    let u: u32 = c
+    match u {
+        0x00DF | 0x1E9E => { out.push(std.text.Char(0x73u32)); out.push(std.text.Char(0x73u32)) }
+        0x0149 => { out.push(std.text.Char(0x02BCu32)); out.push(std.text.Char(0x6Eu32)) }
+        0x0587 => { out.push(std.text.Char(0x0565u32)); out.push(std.text.Char(0x0582u32)) }
+        0x1E9A => { out.push(std.text.Char(0x61u32)); out.push(std.text.Char(0x02BEu32)) }
+        0xFB00 => { out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x66u32)) }
+        0xFB01 => { out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x69u32)) }
+        0xFB02 => { out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x6Cu32)) }
+        0xFB03 => { out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x69u32)) }
+        0xFB04 => { out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x66u32)); out.push(std.text.Char(0x6Cu32)) }
+        0xFB05 | 0xFB06 => { out.push(std.text.Char(0x73u32)); out.push(std.text.Char(0x74u32)) }
+        0xFB13 => { out.push(std.text.Char(0x0574u32)); out.push(std.text.Char(0x0576u32)) }
+        0xFB14 => { out.push(std.text.Char(0x0574u32)); out.push(std.text.Char(0x0565u32)) }
+        0xFB15 => { out.push(std.text.Char(0x0574u32)); out.push(std.text.Char(0x056Bu32)) }
+        0xFB16 => { out.push(std.text.Char(0x057Eu32)); out.push(std.text.Char(0x0576u32)) }
+        0xFB17 => { out.push(std.text.Char(0x0574u32)); out.push(std.text.Char(0x056Du32)) }
+        _ => decompose_nfd(std.text.fold_char(c), mut out),
+    }
+}
+
+/// Computes `NFD(CaseFold(NFD(s)))` with UAX #15 canonical combining class ordering.
+/// Fast-paths pure ASCII to `std.text.ascii_lower_str`.
+fn unicode_ci_nfd_key(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    let raw: Vec<std.text.Char> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char_bounded(s, at, s.len())
+        let step = if d.len > 0 { d.len } else { 1 }
+        decompose_nfd(d.c, mut raw)
+        at += step
+    }
+    let folded: Vec<std.text.Char> = []
+    for c in raw { fold_scalar_nfd(c, mut folded) }
+    // UAX #15 Canonical Ordering Algorithm: stable sort of contiguous non-starter runs.
+    let n = folded.len()
+    let i: u64 = 0
+    while i < n {
+        if std.text.combining_class(folded[i]) == 0 {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && std.text.combining_class(folded[i]) > 0 { i += 1 }
+        let k = start + 1
+        while k < i {
+            let cur = folded[k]
+            let cur_cc = std.text.combining_class(cur)
+            let j = k
+            while j > start && std.text.combining_class(folded[j - 1]) > cur_cc {
+                folded[j] = folded[j - 1]
+                j -= 1
+            }
+            folded[j] = cur
+            k += 1
+        }
+    }
+    let out = std.text.Builder.new()
+    for c in folded { out.push_char(c) }
+    out.finish()
+}

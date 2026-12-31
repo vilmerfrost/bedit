@@ -875,7 +875,7 @@ fn ci_path_key(path: str, mut ci_cache: Map<str, bool>) -> Option<str> needs { s
     let anc_real = resolve_opt(anc) ?? anc.clone()
     if !dir_case_insensitive(anc_real, mut ci_cache) { return .None }
     let start = under(anc, path) ?? return .None
-    let suffix = std.text.ascii_lower_str(path[start..].clone())
+    let suffix = unicode_ci_nfd_key(path[start..].clone())
     if st.file_id() is .Some(fid) {
         return .Some("id:${fid.dev}:${fid.low}:${fid.high}/$suffix")
     }
