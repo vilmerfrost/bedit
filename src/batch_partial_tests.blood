@@ -1678,3 +1678,198 @@ test "partial batch case-equivalent fresh creates group on case-insensitive fs" 
         }
     }
 }
+
+test "partial batch existing ancestor case-equivalent fresh creates" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-anc-ci")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        std.sys.Fs.write_atomic(tmp.join("ci_probe")?, "x")?
+        let case_insensitive = stat_file_id(tmp.join("ci_probe")?).is_some() &&
+            stat_file_id(tmp.join("ci_probe")?) == stat_file_id(tmp.join("CI_PROBE")?)
+
+        // 1a. Exact Astra Re-Check #7 repro #1 (CLI): existing `sub` + g + sub/f + SUB/F.
+        std.sys.Fs.make_dir_all(tmp.join("sub")?)?
+        let spec = r#"[{"op":"create","file":"g","content":"g"},{"op":"create","file":"sub/f","content":"a"},{"op":"create","file":"SUB/F","content":"b"}]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        if case_insensitive {
+            assert !out.ok && out.exit == Option.Some(2u8)
+            assert out.applied == Option.Some(2u64) && out.failed == Option.Some(1u64) && out.files == 2
+            assert out.ok_indices == Option.Some([0u64, 1u64]) && out.failed_indices == Option.Some([2u64])
+            assert out.edits[2].code == "overlap" && out.edits[2].reason.contains("conflict sentinel sha256")
+            assert std.sys.Fs.read_text(tmp.join("g")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("sub/f")?)? == "a"
+            let .Some(retry) = out.retry_spec else { assert false; return }
+            assert retry.len() == 1
+            assert (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            let r_ow_json = std.json.encode(retry).replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+            let r_ow = try { let _ = execute_batch(a, parse_batch_items(r_ow_json)?, Options {})?; assert false; return } catch { r => r }
+            assert r_ow.exit() == 4 && r_ow.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("sub/f")?)? == "a"
+        } else {
+            // On case-sensitive FS, `SUB` does not exist so index 2 fails no_such_file while g and sub/f commit.
+            assert !out.ok && out.applied == Option.Some(2u64) && out.failed == Option.Some(1u64)
+            assert std.sys.Fs.read_text(tmp.join("g")?)? == "g" && std.sys.Fs.read_text(tmp.join("sub/f")?)? == "a"
+            std.sys.Fs.make_dir_all(tmp.join("SUB")?)?
+            let out2 = execute_batch(a, parse_batch_items(r#"[{"op":"create","file":"g2","content":"g"},{"op":"create","file":"sub/f2","content":"a"},{"op":"create","file":"SUB/F2","content":"b"}]"#)?, Options { partial: true })?
+            assert out2.ok && out2.applied == Option.Some(3u64) && out2.files == 3
+            assert std.sys.Fs.read_text(tmp.join("sub/f2")?)? == "a" && std.sys.Fs.read_text(tmp.join("SUB/F2")?)? == "b"
+        }
+
+        // 1b. Exact Astra repro #1 via MCP bedit_batch.
+        std.sys.Fs.make_dir_all(tmp.join("msub")?)?
+        let m1 = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"mg","content":"g"},{"op":"create","file":"msub/f","content":"a"},{"op":"create","file":"MSUB/F","content":"b"}]}}}"#)
+        if case_insensitive {
+            assert m1.failed && m1.text.contains(CONFLICT_SENTINEL_SHA)
+            assert std.sys.Fs.read_text(tmp.join("mg")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("msub/f")?)? == "a"
+        } else {
+            assert m1.failed && m1.text.contains("no_such_file")
+            assert std.sys.Fs.read_text(tmp.join("mg")?)? == "g" && std.sys.Fs.read_text(tmp.join("msub/f")?)? == "a"
+        }
+
+        // 2. Atomic mode with existing `asub`: refuses cleanly before writing on APFS.
+        std.sys.Fs.make_dir_all(tmp.join("asub")?)?
+        if case_insensitive {
+            let at_rej = try {
+                let _ = execute_batch(a, parse_batch_items(r#"[{"op":"create","file":"ag","content":"g"},{"op":"create","file":"asub/f","content":"a"},{"op":"create","file":"ASUB/F","content":"b"}]"#)?, Options {})?
+                assert false; return
+            } catch { r => r }
+            assert at_rej.exit() == 2 && at_rej.errors[0].code == "overlap"
+            assert !(std.sys.Fs.exists(tmp.join("ag")?)?) && !(std.sys.Fs.exists(tmp.join("asub/f")?)?)
+        }
+    }
+}
+
+test "partial batch unicode case and nfd fresh create kernel oracle" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-unicode-oracle")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        let aa_lo = std.text.from_utf8_lossy([195u8, 165u8])       // "å" (U+00E5)
+        let aa_hi = std.text.from_utf8_lossy([195u8, 133u8])       // "Å" (U+00C5)
+        let e_nfc = std.text.from_utf8_lossy([195u8, 169u8])       // "é" (U+00E9)
+        let e_nfd = std.text.from_utf8_lossy([101u8, 204u8, 129u8]) // "e\u0301" (NFD)
+
+        std.sys.Fs.write_atomic(tmp.join("p_${aa_lo}")?, "x")?
+        let unicode_case_alias = stat_file_id(tmp.join("p_${aa_lo}")?).is_some() &&
+            stat_file_id(tmp.join("p_${aa_lo}")?) == stat_file_id(tmp.join("p_${aa_hi}")?)
+        std.sys.Fs.write_atomic(tmp.join("p_${e_nfc}")?, "x")?
+        let nfd_alias = stat_file_id(tmp.join("p_${e_nfc}")?).is_some() &&
+            stat_file_id(tmp.join("p_${e_nfc}")?) == stat_file_id(tmp.join("p_${e_nfd}")?)
+
+        // 1a. Exact Astra Re-Check #7 repro #2 (CLI): g + å + Å.
+        let s2 = r#"[{"op":"create","file":"g2","content":"g"},{"op":"create","file":"\u00e5","content":"a"},{"op":"create","file":"\u00c5","content":"b"}]"#
+        let o2 = execute_batch(a, parse_batch_items(s2)?, Options { partial: true })?
+        if unicode_case_alias {
+            assert !o2.ok && o2.exit == Option.Some(2u8)
+            assert o2.applied == Option.Some(2u64) && o2.failed == Option.Some(1u64) && o2.files == 2
+            assert o2.ok_indices == Option.Some([0u64, 1u64]) && o2.failed_indices == Option.Some([2u64])
+            assert o2.results.len() == 2
+            assert o2.edits[2].code == "overlap" && o2.edits[2].reason.contains("conflict sentinel sha256")
+            assert std.sys.Fs.read_text(tmp.join("g2")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join(aa_lo)?)? == "a"
+            let .Some(r2) = o2.retry_spec else { assert false; return }
+            assert r2.len() == 1 && (r2[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            let r2_ow = std.json.encode(r2).replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+            let rej2 = try { let _ = execute_batch(a, parse_batch_items(r2_ow)?, Options {})?; assert false; return } catch { r => r }
+            assert rej2.exit() == 4 && rej2.errors[0].code == "sha256_mismatch"
+            assert std.sys.Fs.read_text(tmp.join(aa_lo)?)? == "a"
+            // Undo partial receipt cleanly removes only committed g2 and å.
+            let undone = reverse_receipt(a, std.json.encode(o2), Options {})?
+            assert undone.ok && !(std.sys.Fs.exists(tmp.join("g2")?)?) && !(std.sys.Fs.exists(tmp.join(aa_lo)?)?)
+        } else {
+            assert o2.ok && o2.applied == Option.Some(3u64) && o2.files == 3
+            assert std.sys.Fs.read_text(tmp.join("g2")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join(aa_lo)?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join(aa_hi)?)? == "b"
+        }
+
+        // 1b. Exact Astra repro #2 via MCP bedit_batch.
+        let m2 = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"mg2","content":"g"},{"op":"create","file":"m\u00e5","content":"a"},{"op":"create","file":"m\u00c5","content":"b"}]}}}"#)
+        if unicode_case_alias {
+            assert m2.failed && m2.text.contains(CONFLICT_SENTINEL_SHA)
+            assert std.sys.Fs.read_text(tmp.join("mg2")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("m${aa_lo}")?)? == "a"
+        } else {
+            assert !m2.failed
+            assert std.sys.Fs.read_text(tmp.join("mg2")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("m${aa_lo}")?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join("m${aa_hi}")?)? == "b"
+        }
+
+        // 2a. Exact Astra Re-Check #7 repro #3 (CLI): g + é + e\u0301.
+        let s3 = r#"[{"op":"create","file":"g3","content":"g"},{"op":"create","file":"\u00e9","content":"a"},{"op":"create","file":"e\u0301","content":"b"}]"#
+        let o3 = execute_batch(a, parse_batch_items(s3)?, Options { partial: true })?
+        if nfd_alias {
+            assert !o3.ok && o3.exit == Option.Some(2u8)
+            assert o3.applied == Option.Some(2u64) && o3.failed == Option.Some(1u64) && o3.files == 2
+            assert o3.ok_indices == Option.Some([0u64, 1u64]) && o3.failed_indices == Option.Some([2u64])
+            assert o3.results.len() == 2
+            assert o3.edits[2].code == "overlap" && o3.edits[2].reason.contains("conflict sentinel sha256")
+            assert std.sys.Fs.read_text(tmp.join("g3")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join(e_nfc)?)? == "a"
+            let .Some(r3) = o3.retry_spec else { assert false; return }
+            assert r3.len() == 1 && (r3[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        } else {
+            assert o3.ok && o3.applied == Option.Some(3u64) && o3.files == 3
+            assert std.sys.Fs.read_text(tmp.join("g3")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join(e_nfc)?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join(e_nfd)?)? == "b"
+        }
+
+        // 2b. Exact Astra repro #3 via MCP bedit_batch.
+        let m3 = respond(a, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"mg3","content":"g"},{"op":"create","file":"m\u00e9","content":"a"},{"op":"create","file":"me\u0301","content":"b"}]}}}"#)
+        if nfd_alias {
+            assert m3.failed && m3.text.contains(CONFLICT_SENTINEL_SHA)
+            assert std.sys.Fs.read_text(tmp.join("mg3")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("m${e_nfc}")?)? == "a"
+        } else {
+            assert !m3.failed
+            assert std.sys.Fs.read_text(tmp.join("mg3")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("m${e_nfc}")?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join("m${e_nfd}")?)? == "b"
+        }
+
+        // 3. Same-batch overwrite: true on Å after fresh create å MUST NOT clobber å, AND sibling lines Å pins sha("a").
+        let s4 = r#"[{"op":"create","file":"g4","content":"g"},{"op":"create","file":"ow_\u00e5","content":"a"},{"op":"create","file":"ow_\u00c5","content":"b","overwrite":true},{"op":"lines","file":"ow_\u00c5","start":1,"end":1,"new":"B"}]"#
+        let o4 = execute_batch(a, parse_batch_items(s4)?, Options { partial: true })?
+        if unicode_case_alias {
+            assert !o4.ok && o4.exit == Option.Some(2u8)
+            assert o4.applied == Option.Some(2u64) && o4.failed == Option.Some(2u64) && o4.files == 2
+            assert std.sys.Fs.read_text(tmp.join("g4")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("ow_${aa_lo}")?)? == "a"
+            let .Some(r4) = o4.retry_spec else { assert false; return }
+            assert r4.len() == 2
+            assert (r4[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            assert (r4[1].get("sha256") ?? .Null).as_str() == Option.Some(digest("a"))
+            // Replaying index 2 (which already has overwrite: true) exits 4 and leaves ow_å untouched.
+            let r4_0 = "[${r4[0].encode()}]"
+            let rej4 = try { let _ = execute_batch(a, parse_batch_items(r4_0)?, Options {})?; assert false; return } catch { r => r }
+            assert rej4.exit() == 4 && rej4.errors[0].code == "sha256_mismatch"
+            assert std.sys.Fs.read_text(tmp.join("ow_${aa_lo}")?)? == "a"
+        } else {
+            assert !o4.ok && o4.applied == Option.Some(3u64) && o4.failed == Option.Some(1u64)
+            assert std.sys.Fs.read_text(tmp.join("g4")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("ow_${aa_lo}")?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join("ow_${aa_hi}")?)? == "b"
+        }
+
+        // 4. Atomic mode (partial: false) on å/Å and é/e\u0301 rolls back every file cleanly on APFS.
+        if unicode_case_alias {
+            let at_u = try {
+                let _ = execute_batch(a, parse_batch_items(r#"[{"op":"create","file":"ag_u","content":"g"},{"op":"create","file":"at_\u00e5","content":"a"},{"op":"create","file":"at_\u00c5","content":"b","overwrite":true}]"#)?, Options {})?
+                assert false; return
+            } catch { r => r }
+            assert at_u.exit() == 2 && !(std.sys.Fs.exists(tmp.join("ag_u")?)?) && !(std.sys.Fs.exists(tmp.join("at_${aa_lo}")?)?)
+        }
+        if nfd_alias {
+            let at_n = try {
+                let _ = execute_batch(a, parse_batch_items(r#"[{"op":"create","file":"ag_n","content":"g"},{"op":"create","file":"at_\u00e9","content":"a"},{"op":"create","file":"at_e\u0301","content":"b"}]"#)?, Options {})?
+                assert false; return
+            } catch { r => r }
+            assert at_n.exit() == 2 && !(std.sys.Fs.exists(tmp.join("ag_n")?)?) && !(std.sys.Fs.exists(tmp.join("at_${e_nfc}")?)?)
+        }
+    }
+}

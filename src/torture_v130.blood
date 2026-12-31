@@ -1174,4 +1174,153 @@ fn partial_batch_retry_noop_and_ci_create(mut c: Case, case_insensitive: bool) n
         c.same("m/mcic_f", "a")?
         c.same("m/MCIC_F", "b")?
     }
+
+    partial_batch_retry_apfs_unicode_and_ancestor(mut c, case_insensitive)?
+}
+
+/// Check 59 QA Re-Check #7 regressions (CLI + MCP):
+/// 16) Existing `sub` + `sub/f`/`SUB/F`, Unicode case `å`/`Å` (including `overwrite: true` on `Å`),
+///     and NFC/NFD `é`/`e\u0301` under `--partial`: on APFS commits both valid files with sentinel-guarded
+///     `retry_spec` for index 2 without clobbering; on ext4 commits all 3 distinct files cleanly.
+fn partial_batch_retry_apfs_unicode_and_ancestor(mut c: Case, case_insensitive: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let aa_lo = std.text.from_utf8_lossy([195u8, 165u8])       // "å"
+    let aa_hi = std.text.from_utf8_lossy([195u8, 133u8])       // "Å"
+    let e_nfc = std.text.from_utf8_lossy([195u8, 169u8])       // "é"
+    let e_nfd = std.text.from_utf8_lossy([101u8, 204u8, 129u8]) // "e\u0301"
+
+    c.put("up_${aa_lo}", "x")?
+    let unicode_case_alias = stat_file_id("${c.dir}/up_${aa_lo}").is_some() &&
+        stat_file_id("${c.dir}/up_${aa_lo}") == stat_file_id("${c.dir}/up_${aa_hi}")
+    c.put("up_${e_nfc}", "x")?
+    let nfd_alias = stat_file_id("${c.dir}/up_${e_nfc}").is_some() &&
+        stat_file_id("${c.dir}/up_${e_nfc}") == stat_file_id("${c.dir}/up_${e_nfd}")
+
+    // 16a. Existing `anc_sub` + g + anc_sub/f + ANC_SUB/F (CLI + MCP).
+    std.sys.Fs.make_dir_all("${c.dir}/anc_sub")?
+    c.put("anc_spec.json", r#"[{"op":"create","file":"anc_g","content":"g"},{"op":"create","file":"anc_sub/f","content":"a"},{"op":"create","file":"ANC_SUB/F","content":"b"}]"#)?
+    if case_insensitive {
+        let anc = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "anc_spec.json", "--partial", "--json"])?
+        c.same("anc_g", "g")?
+        c.same("anc_sub/f", "a")?
+        let anc_v = std.json.Value.parse(anc.out) ?? .Null
+        c.expect((anc_v.get("files") ?? .Null).as_u64() == Option.Some(2u64), "anc files: ${anc.out}")
+        let anc_ow = (anc_v.get("retry_spec") ?? .Null).encode().replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+        c.put("anc_retry_ow.json", anc_ow)?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "anc_retry_ow.json", "--json"])?
+        c.same("anc_sub/f", "a")?
+    } else {
+        std.sys.Fs.make_dir_all("${c.dir}/ANC_SUB")?
+        let _ = c.want(0, "", ["batch", "anc_spec.json", "--partial", "--json"])?
+        c.same("anc_g", "g")?
+        c.same("anc_sub/f", "a")?
+        c.same("ANC_SUB/F", "b")?
+    }
+
+    std.sys.Fs.make_dir_all("${c.dir}/m/anc_sub")?
+    if !case_insensitive { std.sys.Fs.make_dir_all("${c.dir}/m/ANC_SUB")? }
+    let manc = rpc_call(45, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"anc_g","content":"g"},{"op":"create","file":"anc_sub/f","content":"a"},{"op":"create","file":"ANC_SUB/F","content":"b"}]}"#)
+    let manc_rows = mcp_calls(c, "m", manc)?
+    if case_insensitive {
+        c.expect(manc_rows.len() == 1 && manc_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp anc 1: ${std.text.join(manc_rows, "\n")}")
+        c.same("m/anc_g", "g")?
+        c.same("m/anc_sub/f", "a")?
+    } else {
+        c.expect(manc_rows.len() == 1 && manc_rows[0].contains("\"isError\":false"), "mcp anc cs: ${std.text.join(manc_rows, "\n")}")
+        c.same("m/anc_g", "g")?
+        c.same("m/anc_sub/f", "a")?
+        c.same("m/ANC_SUB/F", "b")?
+    }
+
+    // 16b. Unicode case `å`/`Å` (CLI + MCP) + `overwrite: true` on `Å` does NOT clobber `å`.
+    c.put("uni_spec.json", r#"[{"op":"create","file":"uni_g","content":"g"},{"op":"create","file":"\u00e5","content":"a"},{"op":"create","file":"\u00c5","content":"b"}]"#)?
+    if unicode_case_alias {
+        let uni = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "uni_spec.json", "--partial", "--json"])?
+        c.same("uni_g", "g")?
+        c.same(aa_lo, "a")?
+        let uni_v = std.json.Value.parse(uni.out) ?? .Null
+        c.expect((uni_v.get("files") ?? .Null).as_u64() == Option.Some(2u64), "uni files: ${uni.out}")
+        let uni_ow = (uni_v.get("retry_spec") ?? .Null).encode().replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+        c.put("uni_retry_ow.json", uni_ow)?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "uni_retry_ow.json", "--json"])?
+        c.same(aa_lo, "a")?
+    } else {
+        let _ = c.want(0, "", ["batch", "uni_spec.json", "--partial", "--json"])?
+        c.same("uni_g", "g")?
+        c.same(aa_lo, "a")?
+        c.same(aa_hi, "b")?
+    }
+
+    c.put("uni_ow_spec.json", r#"[{"op":"create","file":"uow_g","content":"g"},{"op":"create","file":"uow_\u00e5","content":"a"},{"op":"create","file":"uow_\u00c5","content":"b","overwrite":true}]"#)?
+    if unicode_case_alias {
+        let uow = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "uni_ow_spec.json", "--partial", "--json"])?
+        c.same("uow_g", "g")?
+        c.same("uow_${aa_lo}", "a")?
+        let uow_v = std.json.Value.parse(uow.out) ?? .Null
+        c.put("uow_retry.json", (uow_v.get("retry_spec") ?? .Null).encode())?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "uow_retry.json", "--json"])?
+        c.same("uow_${aa_lo}", "a")?
+    } else {
+        let _ = c.want(0, "", ["batch", "uni_ow_spec.json", "--partial", "--json"])?
+        c.same("uow_g", "g")?
+        c.same("uow_${aa_lo}", "a")?
+        c.same("uow_${aa_hi}", "b")?
+    }
+
+    let muni = rpc_call(46, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"uni_g","content":"g"},{"op":"create","file":"\u00e5","content":"a"},{"op":"create","file":"\u00c5","content":"b"}]}"#)
+    let muni_rows = mcp_calls(c, "m", muni)?
+    if unicode_case_alias {
+        c.expect(muni_rows.len() == 1 && muni_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp uni: ${std.text.join(muni_rows, "\n")}")
+        c.same("m/uni_g", "g")?
+        c.same("m/${aa_lo}", "a")?
+    } else {
+        c.expect(muni_rows.len() == 1 && muni_rows[0].contains("\"isError\":false"), "mcp uni cs: ${std.text.join(muni_rows, "\n")}")
+        c.same("m/uni_g", "g")?
+        c.same("m/${aa_lo}", "a")?
+        c.same("m/${aa_hi}", "b")?
+    }
+
+    let muow = rpc_call(47, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"uow_g","content":"g"},{"op":"create","file":"uow_\u00e5","content":"a"},{"op":"create","file":"uow_\u00c5","content":"b","overwrite":true}]}"#)
+    let muow_rows = mcp_calls(c, "m", muow)?
+    if unicode_case_alias {
+        c.expect(muow_rows.len() == 1 && muow_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp uow: ${std.text.join(muow_rows, "\n")}")
+        c.same("m/uow_g", "g")?
+        c.same("m/uow_${aa_lo}", "a")?
+    } else {
+        c.expect(muow_rows.len() == 1 && muow_rows[0].contains("\"isError\":false"), "mcp uow cs: ${std.text.join(muow_rows, "\n")}")
+        c.same("m/uow_g", "g")?
+        c.same("m/uow_${aa_lo}", "a")?
+        c.same("m/uow_${aa_hi}", "b")?
+    }
+
+    // 16c. Unicode NFC/NFD `é`/`e\u0301` (CLI + MCP).
+    c.put("nfd_spec.json", r#"[{"op":"create","file":"nfd_g","content":"g"},{"op":"create","file":"\u00e9","content":"a"},{"op":"create","file":"e\u0301","content":"b"}]"#)?
+    if nfd_alias {
+        let nfd = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "nfd_spec.json", "--partial", "--json"])?
+        c.same("nfd_g", "g")?
+        c.same(e_nfc, "a")?
+        let nfd_v = std.json.Value.parse(nfd.out) ?? .Null
+        c.expect((nfd_v.get("files") ?? .Null).as_u64() == Option.Some(2u64), "nfd files: ${nfd.out}")
+        let nfd_ow = (nfd_v.get("retry_spec") ?? .Null).encode().replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+        c.put("nfd_retry_ow.json", nfd_ow)?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "nfd_retry_ow.json", "--json"])?
+        c.same(e_nfc, "a")?
+    } else {
+        let _ = c.want(0, "", ["batch", "nfd_spec.json", "--partial", "--json"])?
+        c.same("nfd_g", "g")?
+        c.same(e_nfc, "a")?
+        c.same(e_nfd, "b")?
+    }
+
+    let mnfd = rpc_call(48, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"nfd_g","content":"g"},{"op":"create","file":"\u00e9","content":"a"},{"op":"create","file":"e\u0301","content":"b"}]}"#)
+    let mnfd_rows = mcp_calls(c, "m", mnfd)?
+    if nfd_alias {
+        c.expect(mnfd_rows.len() == 1 && mnfd_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp nfd: ${std.text.join(mnfd_rows, "\n")}")
+        c.same("m/nfd_g", "g")?
+        c.same("m/${e_nfc}", "a")?
+    } else {
+        c.expect(mnfd_rows.len() == 1 && mnfd_rows[0].contains("\"isError\":false"), "mcp nfd cs: ${std.text.join(mnfd_rows, "\n")}")
+        c.same("m/nfd_g", "g")?
+        c.same("m/${e_nfc}", "a")?
+        c.same("m/${e_nfd}", "b")?
+    }
 }

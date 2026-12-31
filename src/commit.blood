@@ -10,7 +10,7 @@ pub struct Change { file: Loaded, bytes: Vec<u8>, first_edit: u64 = 0, fresh: bo
 const LOCK_WAIT: u64 = 10_000_000_000
 
 @derive(Copy, Eq)
-enum Stage { Written, Exchanged, Linked, Published, Removed }
+enum Stage { Written, Exchanged, Linked, Published, Removed, Skipped }
 
 struct Staged {
     dir: str, name: str, shown: str,
@@ -218,6 +218,7 @@ fn restore_in(f: Folder, s: Staged) -> bool needs { std.sys.Fs } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     match s.stage {
+        .Skipped => true,
         .Written => remove_quiet(temp),
         .Published => {
             let removed = stands(target, s.new) && remove_quiet(target)
@@ -341,4 +342,110 @@ fn commit_all(mut changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys
         }
     }
     commit(changes, mut at)?
+}
+
+/// Partial-mode commit: uses the OS kernel `(dev, ino)` `FileId` as the ground-truth oracle for
+/// same-batch alias collisions (Unicode case, NFC/NFD normalization, case-insensitive ancestors,
+/// or fresh `publish` `EEXIST`), skipping only the colliding entry without clobbering or rolling
+/// back earlier valid commits. Non-collision errors still roll back every change atomically.
+fn commit_partial(mut changes: Vec<Change>, mut at: u64,
+                  mut skipped: Set<u64>, mut skipped_edits: Set<u64>, mut errors: Vec<Refusal>)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    let made: Vec<Made> = []
+    errdefer {
+        for back in 1..=made.len() {
+            let item = made[made.len() - back]
+            if item.id.is_some() && is_folder(item.dir, item.id) && (std.sys.Fs.resolve(item.dir) ?? "") == item.dir {
+                std.os.rmdir(item.dir) ?? ()
+            }
+        }
+    }
+    for i in 0..changes.len() {
+        if changes[i].parents is .Some(d) {
+            at = i
+            let id = create_folder(d, true, false, mut made)?
+            changes[i].file.folder = id
+        }
+    }
+    let slots = Vec.filled<u64>(changes.len(), 0)
+    let held = lock_folders(changes, mut slots, mut at)?
+    defer release(move held)
+    let staged: Vec<Staged> = []
+    let committed_ids = Map.new<std.sys.FileId, u64>()
+    try {
+        for i in 0..changes.len() {
+            at = i
+            staged.push(stage(held[slots[i]], changes[i])?)
+        }
+        for i in 0..changes.len() {
+            at = i
+            let k = slots[i]
+            if !is_folder(staged[i].dir, held[k].id) { fail Refusal.new("changed", "the folder changed before exchange") }
+            let c = changes[i]
+            if c.strict && (std.sys.Fs.resolve(c.file.dir) ?? "") != c.file.dir { fail Refusal.new("changed", "folder moved before publication") }
+            let pinned_target = child_path(held[k].path, staged[i].name)
+            let existing_id: Option<std.sys.FileId> = if stat_file_id(pinned_target) is .Some(fid) { .Some(fid) } else { stat_file_id(c.file.path) }
+            if existing_id is .Some(fid) {
+                if committed_ids.lookup(fid) is .Some(prior_edit) {
+                    let _ = remove_quiet("${held[k].path}/${staged[i].temp}")
+                    staged[i].stage = .Skipped
+                    let _ = skipped.insert(i)
+                    let _ = skipped_edits.insert(c.first_edit)
+                    let msg = if c.fresh {
+                        "edits $prior_edit and ${c.first_edit} depend on the same create (whole file). Supply the final content once"
+                    } else {
+                        "edits $prior_edit and ${c.first_edit} target the same file through a filesystem alias"
+                    }
+                    let r = Refusal.new("overlap", msg)
+                    r.edit = c.first_edit
+                    r.file = c.file.rel.clone()
+                    errors.push(move r)
+                    continue
+                }
+            }
+            if c.fresh {
+                let pub_err: Option<Refusal> = try { publish(held[k], mut staged[i])?; .None } catch { r => .Some(r) }
+                if pub_err is .Some(r) {
+                    if r.code == "exists" {
+                        let _ = remove_quiet("${held[k].path}/${staged[i].temp}")
+                        staged[i].stage = .Skipped
+                        let _ = skipped.insert(i)
+                        let _ = skipped_edits.insert(c.first_edit)
+                        let now_id: Option<std.sys.FileId> = if stat_file_id(pinned_target) is .Some(fid) { .Some(fid) } else { stat_file_id(c.file.path) }
+                        let err = if now_id is .Some(fid) {
+                            if committed_ids.lookup(fid) is .Some(prior_edit) {
+                                Refusal.new("overlap", "edits $prior_edit and ${c.first_edit} depend on the same create (whole file). Supply the final content once")
+                            } else { r }
+                        } else { r }
+                        err.edit = c.first_edit
+                        err.file = c.file.rel.clone()
+                        errors.push(move err)
+                        continue
+                    }
+                    fail r
+                }
+                if staged[i].new.file_id() is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
+                if stat_file_id(c.file.path) is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
+            } else if c.remove {
+                withdraw(held[k], mut staged[i], c.file)?
+            } else {
+                swap_in(held[k], mut staged[i], c.file, c.strict)?
+                if staged[i].new.file_id() is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
+                if stat_file_id(c.file.path) is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
+            }
+        }
+    } catch { e => { undo(held, slots, staged, mut e); fail e } }
+    for i in 0..staged.len() {
+        let s = staged[i]
+        if s.stage is .Skipped { continue }
+        let _ = remove_quiet("${held[slots[i]].path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
+    }
+    if !skipped.is_empty() && !made.is_empty() {
+        for back in 1..=made.len() {
+            let item = made[made.len() - back]
+            if item.id.is_some() && is_folder(item.dir, item.id) && (std.sys.Fs.resolve(item.dir) ?? "") == item.dir {
+                std.os.rmdir(item.dir) ?? ()
+            }
+        }
+    }
 }
