@@ -221,8 +221,121 @@ fn refresh_hints(bytes: [u8], path: str, missed: Vec<MissedHint>, mut errors: Ve
     }
 }
 
+fn json_set_field(v: std.json.Value, key: str, replacement: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = v else { return v.clone() }
+    let next_keys = std.buf.new<str>()
+    let next_vals = std.buf.new<std.json.Value>()
+    let n = std.num.min(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i).clone()
+        let val = if k == key { replacement.clone() } else { values.get(i).clone() }
+        std.buf.push(mut next_keys, move k)
+        std.buf.push(mut next_vals, move val)
+    }
+    std.json.Value.Object { keys: move next_keys, values: move next_vals }
+}
+
+fn json_set_u64(v: std.json.Value, key: str, n: u64) -> std.json.Value {
+    json_set_field(v, key, std.json.Value.Number { value: std.json.Number { text: "$n" } })
+}
+
+fn json_set_str(v: std.json.Value, key: str, s: str) -> std.json.Value {
+    json_set_field(v, key, std.json.Value.Str { value: s.clone() })
+}
+
+fn map_byte_offset(off: u64, spans: Vec<Span>, failed_idx: u64, failed_is_insert: bool) -> u64 {
+    let delta: i64 = 0
+    for s in spans {
+        if s.to < off || (s.to == off && (s.from < s.to || !failed_is_insert || s.edit < failed_idx)) {
+            delta += s.text.len().to_i64() - (s.to - s.from).to_i64()
+        } else if s.from < off {
+            let pos = s.from.to_i64() + delta
+            return if pos < 0 { 0u64 } else { pos.to_u64() }
+        } else {
+            break
+        }
+    }
+    let pos = off.to_i64() + delta
+    if pos < 0 { 0u64 } else { pos.to_u64() }
+}
+
+fn map_line_start(orig_lines: Lines, new_lines: Lines, new_bytes: [u8], spans: Vec<Span>,
+                  line: u64, failed_idx: u64, failed_is_insert: bool) -> u64 {
+    if line == 0 { return 0 }
+    if line > orig_lines.count() {
+        let shifted = line.to_i64() + (new_lines.count().to_i64() - orig_lines.count().to_i64())
+        return if shifted < 1 { 1u64 } else { shifted.to_u64() }
+    }
+    let mapped = map_byte_offset(orig_lines.begin(line), spans, failed_idx, failed_is_insert)
+    if failed_is_insert && mapped >= new_bytes.len() && new_bytes.len() > 0 && new_bytes[new_bytes.len() - 1] == '\n' {
+        return new_lines.count() + 1
+    }
+    new_lines.at(mapped)
+}
+
+fn map_line_after(orig_lines: Lines, new_lines: Lines, new_bytes: [u8], spans: Vec<Span>,
+                  line: u64, failed_idx: u64) -> u64 {
+    if line > orig_lines.count() {
+        let shifted = line.to_i64() + (new_lines.count().to_i64() - orig_lines.count().to_i64())
+        return if shifted < 0 { 0u64 } else { shifted.to_u64() }
+    }
+    let off = if line == 0 { 0u64 } else { orig_lines.end(line) }
+    let mapped = map_byte_offset(off, spans, failed_idx, true)
+    if mapped == 0 { return 0 }
+    if mapped >= new_bytes.len() { return new_lines.count() }
+    new_lines.at(mapped - 1)
+}
+
+fn adjust_retry_value(raw: std.json.Value, e: Edit, idx: u64, orig_lines: Lines, new_lines: Lines,
+                      new_bytes: [u8], spans: Vec<Span>, after_sha: str) -> std.json.Value {
+    let out = raw.clone()
+    match e.op {
+        .Lines | .Delete => {
+            let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, e.start, idx, false)
+            let new_end = map_line_start(orig_lines, new_lines, new_bytes, spans, e.end, idx, false)
+            if new_end < new_start { new_end = new_start }
+            out = json_set_u64(out, "start", new_start)
+            out = json_set_u64(out, "end", new_end)
+        },
+        .Before => {
+            let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, e.start, idx, true)
+            out = json_set_u64(out, "start", new_start)
+        },
+        .After => {
+            let new_end = map_line_after(orig_lines, new_lines, new_bytes, spans, e.end, idx)
+            out = json_set_u64(out, "end", new_end)
+        },
+        .Replace | .ReplaceSymbol | .DeleteSymbol | .AfterSymbol | .BeforeSymbol | .AppendSymbol | .SplitString => {
+            if e.line > 0 {
+                let new_line = map_line_start(orig_lines, new_lines, new_bytes, spans, e.line, idx, false)
+                out = json_set_u64(out, "line", new_line)
+            }
+        },
+        _ => {},
+    }
+    if e.sha256 != "" {
+        out = json_set_str(out, "sha256", after_sha)
+        out = json_set_str(out, "expected_sha256", after_sha)
+    }
+    out
+}
+
+/// Adjusts failed sibling retry entries for line shifts and post-edit SHA-256 on a file modified in partial mode.
+fn build_retry_overrides(orig_lines: Lines, new_bytes: [u8], spans: Vec<Span>, orig_edits: Vec<u64>,
+                         accepted_edits: Vec<u64>, items: Vec<BatchEntry>, mut overrides: Map<u64, std.json.Value>) {
+    let ok = Set.new<u64>()
+    for idx in accepted_edits { let _ = ok.insert(idx) }
+    let new_lines = Lines.of(new_bytes)
+    let after_sha = digest(new_bytes)
+    for idx in orig_edits {
+        if ok.contains(idx) { continue }
+        let .Some(e) = items[idx].edit else { continue }
+        overrides.insert(idx, adjust_retry_value(items[idx].raw, e, idx, orig_lines, new_lines, new_bytes, spans, after_sha))
+    }
+}
+
 fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, opt: Options,
-                    mut definitions: Map<str, str>, mut errors: Vec<Refusal>) {
+                    mut definitions: Map<str, str>, mut errors: Vec<Refusal>, mut retry_overrides: Map<u64, std.json.Value>) {
     if g.edits.is_empty() { return }
     let src: [u8] = g.file.bytes
     let lines = Lines.of(src)
@@ -290,14 +403,22 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
         bytes = rebuild(src, accepted_spans)
     }
     if !opt.partial && errors.len() > 0 { return }
+    let file_retries = Map.new<u64, std.json.Value>()
     if opt.partial && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
         refresh_hints(bytes, g.file.path, missed, mut errors)
+        if !create {
+            build_retry_overrides(lines, bytes, accepted_spans, g.edits, accepted_edits, items, mut file_retries)
+        }
     }
     let path = g.file.rel.clone()
     let rec_first = accepted_edits[0]
     g.edits = accepted_edits
-    try { record(mut tx, move g, lines, move bytes, opt, create, remove)? }
-    catch { r => { r.edit = rec_first; r.file = path; errors.push(move r) } }
+    try {
+        record(mut tx, move g, lines, move bytes, opt, create, remove)?
+        for idx in file_retries.keys() {
+            if file_retries.lookup(idx) is .Some(v) { retry_overrides.insert(idx, v) }
+        }
+    } catch { r => { r.edit = rec_first; r.file = path; errors.push(move r) } }
 }
 
 /// Runs a batch from raw JSON entries. Preserves all-or-nothing atomicity by default;
@@ -321,10 +442,11 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
         try {
             check_edit(e)?
             let g = by_name.get(e.file) ?? checked
-            if g == checked {
+            if g == checked || e.op is .Create {
                 let loaded = group_for(a, e)?
                 g = by_path.get(loaded.file.path) ?? groups.len()
                 if g == groups.len() { by_path.insert(loaded.file.path.clone(), g); groups.push(move loaded) }
+                else if groups[g].edits.is_empty() { groups[g] = move loaded }
                 by_name.insert(e.file.clone(), g)
             }
             if groups[g].edits.len() > 0 {
@@ -346,8 +468,9 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     }
     let tx = Transaction { out: Outcome { dry_run: opt.dry } }
     let definitions = Map.new<str, str>()
+    let retry_overrides = Map.new<u64, std.json.Value>()
     for g in move groups {
-        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors)
+        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors, mut retry_overrides)
     }
     errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
     let (ok_idx, bad_idx) = partition_indices(checked, errors)
@@ -385,7 +508,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             statuses.push(EditStatus { edit: i, status: "applied", file })
         }
     }
-    let retry: Vec<std.json.Value> = [items[i].raw.clone() for i in bad_idx]
+    let retry: Vec<std.json.Value> = [retry_overrides.get(i) ?? items[i].raw.clone() for i in bad_idx]
     let exit_code: u8 = if errors.is_empty() { 0 } else { Rejected { errors: errors.clone(), checked }.exit() }
     out.ok = errors.is_empty()
     out.partial = .Some(true)
@@ -412,10 +535,11 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
         try {
             check_edit(e)?
             let g = by_name.get(e.file) ?? edits.len()
-            if g == edits.len() {
+            if g == edits.len() || e.op is .Create {
                 let item = group_for(a, e)?
                 g = by_path.get(item.file.path) ?? groups.len()
                 if g == groups.len() { by_path.insert(item.file.path.clone(), g); groups.push(move item) }
+                else if groups[g].edits.is_empty() { groups[g] = move item }
                 by_name.insert(e.file.clone(), g)
             }
             if groups[g].edits.len() > 0 {

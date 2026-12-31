@@ -215,3 +215,145 @@ test "MCP bedit_batch supports partial mode with retry_spec and preserves atomic
         assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "two = 22\n"
     }
 }
+
+test "partial batch create never overwrites existing file after earlier edit fails" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-create-guard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("keep.txt")?, "KEEP\n")?
+        std.sys.Fs.write_atomic(tmp.join("other.txt")?, "old\n")?
+
+        let spec = r#"[
+            {"file":"keep.txt","op":"replace","old":"KEEP","new":"OK","sha256":"000000000000"},
+            {"file":"keep.txt","op":"create","content":"NEW\n"}
+        ]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        assert !out.ok && out.applied == Option.Some(0u64) && out.failed == Option.Some(2u64)
+        assert out.edits[0].code == "sha256_mismatch" && out.edits[1].code == "exists"
+        assert std.sys.Fs.read_text(tmp.join("keep.txt")?)? == "KEEP\n"
+
+        // Same case with a sibling edit on another file: sibling applies, keep.txt stays intact.
+        let spec2 = r#"[
+            {"file":"keep.txt","op":"replace","old":"KEEP","new":"OK","sha256":"000000000000"},
+            {"file":"keep.txt","op":"create","content":"NEW\n"},
+            {"file":"other.txt","op":"replace","old":"old","new":"new"}
+        ]"#
+        let out2 = execute_batch(a, parse_batch_items(spec2)?, Options { partial: true })?
+        assert !out2.ok && out2.applied == Option.Some(1u64) && out2.failed == Option.Some(2u64)
+        assert out2.edits[1].code == "exists" && out2.edits[2].status == "applied"
+        assert std.sys.Fs.read_text(tmp.join("keep.txt")?)? == "KEEP\n"
+        assert std.sys.Fs.read_text(tmp.join("other.txt")?)? == "new\n"
+
+        // MCP bedit_batch also rejects create without overwrite and leaves keep.txt untouched.
+        let mcp_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"file":"keep.txt","op":"replace","old":"KEEP","new":"OK","sha256":"000000000000"},{"file":"keep.txt","op":"create","content":"NEW\n"}]}}}"#
+        let mcp_ans = respond(a, mcp_req)
+        assert mcp_ans.failed && mcp_ans.text.contains("\"code\":\"exists\"")
+        assert std.sys.Fs.read_text(tmp.join("keep.txt")?)? == "KEEP\n"
+
+        // Explicit overwrite: true is honored when prior edit failed.
+        let spec_ow = r#"[
+            {"file":"keep.txt","op":"replace","old":"KEEP","new":"OK","sha256":"000000000000"},
+            {"file":"keep.txt","op":"create","content":"NEW\n","overwrite":true}
+        ]"#
+        let out_ow = execute_batch(a, parse_batch_items(spec_ow)?, Options { partial: true })?
+        assert !out_ow.ok && out_ow.applied == Option.Some(1u64) && out_ow.failed == Option.Some(1u64)
+        assert out_ow.edits[0].code == "sha256_mismatch" && out_ow.edits[1].status == "applied"
+        assert std.sys.Fs.read_text(tmp.join("keep.txt")?)? == "NEW\n"
+    }
+}
+
+test "partial batch retry_spec adjusts shifted line numbers and refreshes matching sha256" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-line-shift")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        // 1. Positive shift (+1 line): insert at line 2 shifts failed lines 3..3 to 4..4.
+        std.sys.Fs.write_atomic(tmp.join("q.json")?, "[\n1,\n2,\n3\n]\n")?
+        let spec = r#"[
+            {"file":"q.json","op":"insert","start":2,"new":"0,"},
+            {"file":"q.json","op":"lines","start":3,"end":3,"new":"bad,"}
+        ]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { syntax: true, partial: true })?
+        assert !out.ok && out.applied == Option.Some(1u64) && out.failed == Option.Some(1u64)
+        assert out.edits[0].status == "applied" && out.edits[1].code == "syntax"
+        let .Some(retry) = out.retry_spec else { assert false; return }
+        assert retry.len() == 1
+        assert (retry[0].get("start") ?? .Null).as_u64() == Option.Some(4u64)
+        assert (retry[0].get("end") ?? .Null).as_u64() == Option.Some(4u64)
+        let fixed = std.json.encode(retry).replace("bad,", "22,")
+        let done = execute_batch(a, parse_batch_items(fixed)?, Options { syntax: true, partial: true })?
+        assert done.ok && std.sys.Fs.read_text(tmp.join("q.json")?)? == "[\n0,\n1,\n22,\n3\n]\n"
+
+        // 2. Same positive shift via MCP bedit_batch.
+        std.sys.Fs.write_atomic(tmp.join("qm.json")?, "[\n1,\n2,\n3\n]\n")?
+        let m1 = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"check_syntax":true,"edits":[{"file":"qm.json","op":"insert","start":2,"new":"0,"},{"file":"qm.json","op":"lines","start":3,"end":3,"new":"bad,"}]}}}"#)
+        assert m1.failed
+        let sc1 = ((std.json.Value.parse(m1.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let r0 = (sc1.get("retry_spec") ?? .Null).at(0) ?? .Null
+        assert (r0.get("start") ?? .Null).as_u64() == Option.Some(4u64) && (r0.get("end") ?? .Null).as_u64() == Option.Some(4u64)
+        let fixed_m = (sc1.get("retry_spec") ?? .Null).encode().replace("bad,", "22,")
+        let m2 = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"check_syntax\":true,\"edits\":$fixed_m}}}")
+        assert !m2.failed && std.sys.Fs.read_text(tmp.join("qm.json")?)? == "[\n0,\n1,\n22,\n3\n]\n"
+
+        // 3. Negative shift (-2 lines): delete lines 2..3 shifts failed lines 5..5 to 3..3.
+        std.sys.Fs.write_atomic(tmp.join("d.json")?, "[\n99,\n98,\n1,\n2,\n3\n]\n")?
+        let del_spec = r#"[
+            {"file":"d.json","op":"delete","start":2,"end":3},
+            {"file":"d.json","op":"lines","start":5,"end":5,"new":"bad,"}
+        ]"#
+        let del_out = execute_batch(a, parse_batch_items(del_spec)?, Options { syntax: true, partial: true })?
+        assert !del_out.ok && del_out.applied == Option.Some(1u64) && del_out.failed == Option.Some(1u64)
+        let .Some(del_retry) = del_out.retry_spec else { assert false; return }
+        assert (del_retry[0].get("start") ?? .Null).as_u64() == Option.Some(3u64)
+        assert (del_retry[0].get("end") ?? .Null).as_u64() == Option.Some(3u64)
+        let del_done = execute_batch(a, parse_batch_items(std.json.encode(del_retry).replace("bad,", "22,"))?, Options { syntax: true, partial: true })?
+        assert del_done.ok && std.sys.Fs.read_text(tmp.join("d.json")?)? == "[\n1,\n22,\n3\n]\n"
+
+        // 4. Multi-line insert (+3 lines) shifts failed insert (start & end) and lines edits.
+        std.sys.Fs.write_atomic(tmp.join("m.json")?, "[\n1,\n2,\n3\n]\n")?
+        let multi_spec = r#"[
+            {"file":"m.json","op":"insert","start":2,"new":"-2,\n-1,\n0,"},
+            {"file":"m.json","op":"insert","start":4,"new":"bad_a,"},
+            {"file":"m.json","op":"lines","start":3,"end":3,"new":"bad_b,"},
+            {"file":"m.json","op":"insert","end":3,"new":"bad_c,"}
+        ]"#
+        let multi_out = execute_batch(a, parse_batch_items(multi_spec)?, Options { syntax: true, partial: true })?
+        assert !multi_out.ok && multi_out.applied == Option.Some(1u64) && multi_out.failed == Option.Some(3u64)
+        let .Some(multi_retry) = multi_out.retry_spec else { assert false; return }
+        assert multi_retry.len() == 3
+        assert (multi_retry[0].get("start") ?? .Null).as_u64() == Option.Some(7u64)
+        assert (multi_retry[1].get("start") ?? .Null).as_u64() == Option.Some(6u64) && (multi_retry[1].get("end") ?? .Null).as_u64() == Option.Some(6u64)
+        assert (multi_retry[2].get("end") ?? .Null).as_u64() == Option.Some(6u64)
+        let multi_fixed = std.json.encode(multi_retry).replace("bad_a,", "25,").replace("bad_b,", "22,").replace("bad_c,", "26,")
+        let multi_done = execute_batch(a, parse_batch_items(multi_fixed)?, Options { syntax: true, partial: true })?
+        assert multi_done.ok && std.sys.Fs.read_text(tmp.join("m.json")?)? == "[\n-2,\n-1,\n0,\n1,\n22,\n25,\n26,\n3\n]\n"
+
+        // 5. Matching sha256/expected_sha256 refresh to post-edit hash, while mismatched sha256 is NEVER overridden.
+        let orig = "[\n1,\n2,\n3\n]\n"
+        std.sys.Fs.write_atomic(tmp.join("h.json")?, orig)?
+        let pre = digest(orig)
+        let pre16 = pre[0..16].clone()
+        let hash_spec = "[{\"file\":\"h.json\",\"op\":\"insert\",\"start\":2,\"new\":\"0,\",\"sha256\":\"$pre16\"},{\"file\":\"h.json\",\"op\":\"lines\",\"start\":3,\"end\":3,\"new\":\"bad,\",\"sha256\":\"$pre16\"},{\"file\":\"h.json\",\"op\":\"replace\",\"old\":\"missing_3\",\"new\":\"33\",\"line\":4,\"expected_sha256\":\"$pre\"},{\"file\":\"h.json\",\"op\":\"replace\",\"old\":\"3\",\"new\":\"33\",\"sha256\":\"000000000000\"}]"
+        let hash_out = execute_batch(a, parse_batch_items(hash_spec)?, Options { syntax: true, partial: true })?
+        assert !hash_out.ok && hash_out.applied == Option.Some(1u64) && hash_out.failed == Option.Some(3u64)
+        let post = digest(std.sys.Fs.read_text(tmp.join("h.json")?)?)
+        assert post != pre
+        let .Some(hash_retry) = hash_out.retry_spec else { assert false; return }
+        assert hash_retry.len() == 3
+        // Edit 1: matched pre-edit sha256 -> refreshed to post-edit hash and shifted to lines 4..4.
+        assert (hash_retry[0].get("start") ?? .Null).as_u64() == Option.Some(4u64)
+        assert (hash_retry[0].get("end") ?? .Null).as_u64() == Option.Some(4u64)
+        assert (hash_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(post.clone())
+        // Edit 2: matched expected_sha256 -> refreshed to post-edit 64-char hash and line shifted 4 -> 5.
+        assert (hash_retry[1].get("line") ?? .Null).as_u64() == Option.Some(5u64)
+        assert (hash_retry[1].get("expected_sha256") ?? .Null).as_str() == Option.Some(post.clone())
+        // Edit 3: deliberately mismatched sha256 -> NEVER silently overridden.
+        assert (hash_retry[2].get("sha256") ?? .Null).as_str() == Option.Some("000000000000")
+        // Rerunning fixed edits 1 and 2 succeeds against the post-edit file without sha256_mismatch.
+        let fixed_hash_retry = "[${hash_retry[0].encode().replace("bad,", "22,")},${hash_retry[1].encode().replace("missing_3", "3")}]"
+        let hash_done = execute_batch(a, parse_batch_items(fixed_hash_retry)?, Options { syntax: true, partial: true })?
+        assert hash_done.ok && std.sys.Fs.read_text(tmp.join("h.json")?)? == "[\n0,\n1,\n22,\n33\n]\n"
+    }
+}
