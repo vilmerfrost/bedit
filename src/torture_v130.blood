@@ -498,6 +498,100 @@ fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails 
     let _ = c.want(0, "", ["batch", "h_retry.json", "--check-syntax"])?
     c.same("h.json", "[\n-1,\n0,\n1,\n22,\n3\n]\n")?
 
+    partial_batch_retry_safety(mut c)?
     c.clean(".")?
     c.clean("m")?
+}
+
+/// Check 59 edge-case safety: overlapping deletes never delete surviving lines on retry,
+/// malformed edits still shift coordinates, and --dry-run never shifts or refreshes hashes.
+fn partial_batch_retry_safety(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let orig3 = "[\n1,\n2,\n3\n]\n"
+    let pre3 = digest(orig3)
+
+    // 1a. Overlapping deletes WITHOUT sha256 (CLI): retry_spec pins pre-edit sha256; blind replay refuses cleanly.
+    c.put("ov1.json", orig3)?
+    c.put("ov1_spec.json", r#"[{"file":"ov1.json","op":"delete","start":2,"end":2},{"file":"ov1.json","op":"delete","start":2,"end":2}]"#)?
+    let ov1 = c.want(2, "overlapped an applied edit", ["batch", "ov1_spec.json", "--partial", "--check-syntax", "--json"])?
+    c.same("ov1.json", "[\n2,\n3\n]\n")?
+    let ov1_v = std.json.Value.parse(ov1.out) ?? .Null
+    let ov1_r0 = (ov1_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((ov1_r0.get("start") ?? .Null).as_u64() == Option.Some(2u64) && (ov1_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre3.clone()), "overlap pin: ${ov1_r0.encode()}")
+    c.put("ov1_retry.json", (ov1_v.get("retry_spec") ?? .Null).encode())?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "ov1_retry.json", "--partial", "--check-syntax", "--json"])?
+    c.same("ov1.json", "[\n2,\n3\n]\n")?
+
+    // 1b. Overlapping deletes WITH original sha256 (CLI): hash is NEVER refreshed to post-edit digest.
+    c.put("ov2.json", orig3)?
+    c.put("ov2_spec.json", "[{\"file\":\"ov2.json\",\"op\":\"delete\",\"start\":2,\"end\":2,\"sha256\":\"$pre3\"},{\"file\":\"ov2.json\",\"op\":\"delete\",\"start\":2,\"end\":2,\"sha256\":\"$pre3\"}]")?
+    let ov2 = c.want(2, "overlapped an applied edit", ["batch", "ov2_spec.json", "--partial", "--check-syntax", "--json"])?
+    c.same("ov2.json", "[\n2,\n3\n]\n")?
+    let ov2_v = std.json.Value.parse(ov2.out) ?? .Null
+    let ov2_r0 = (ov2_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((ov2_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre3.clone()), "overlap keeps pre sha: ${ov2_r0.encode()}")
+    c.put("ov2_retry.json", (ov2_v.get("retry_spec") ?? .Null).encode())?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "ov2_retry.json", "--check-syntax", "--json"])?
+    c.same("ov2.json", "[\n2,\n3\n]\n")?
+
+    // 1c. Overlapping deletes via MCP bedit_batch (without and with sha256).
+    c.put("m/ov.json", orig3)?
+    let mov1 = rpc_call(5, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"ov.json","op":"delete","start":2,"end":2},{"file":"ov.json","op":"delete","start":2,"end":2}]}"#)
+    let mov_rows1 = mcp_calls(c, "m", mov1)?
+    c.expect(mov_rows1.len() == 1 && mov_rows1[0].contains("\"isError\":true") && mov_rows1[0].contains(pre3), "mcp overlap 1: ${std.text.join(mov_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mov_sc = ((std.json.Value.parse(mov_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mov_retry = (mov_sc.get("retry_spec") ?? .Null).encode()
+    let mov2 = rpc_call(6, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mov_retry}")
+    let mov_rows2 = mcp_calls(c, "m", mov2)?
+    c.expect(mov_rows2.len() == 1 && mov_rows2[0].contains("sha256_mismatch"), "mcp overlap replay: ${std.text.join(mov_rows2, "\n")}")
+    c.same("m/ov.json", "[\n2,\n3\n]\n")?
+
+    // 2. Malformed edit ("typo":"foo") still gets shifted coordinates in retry_spec (CLI + MCP).
+    c.put("mal.json", orig3)?
+    c.put("mal_spec.json", r#"[{"file":"mal.json","op":"insert","start":2,"new":"0,"},{"file":"mal.json","op":"lines","start":3,"end":3,"new":"22,","typo":"foo"}]"#)?
+    let mal = c.want(2, "\"start\":4", ["batch", "mal_spec.json", "--partial", "--check-syntax", "--json"])?
+    let mal_v = std.json.Value.parse(mal.out) ?? .Null
+    let mal_retry = (mal_v.get("retry_spec") ?? .Null).encode()
+    c.expect(mal_retry.contains("\"start\":4") && mal_retry.contains("\"end\":4"), "malformed shift: $mal_retry")
+    c.put("mal_retry.json", mal_retry.replace(",\"typo\":\"foo\"", ""))?
+    let _ = c.want(0, "", ["batch", "mal_retry.json", "--check-syntax"])?
+    c.same("mal.json", "[\n0,\n1,\n22,\n3\n]\n")?
+
+    c.put("m/mal.json", orig3)?
+    let mmal1 = rpc_call(7, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"mal.json","op":"insert","start":2,"new":"0,"},{"file":"mal.json","op":"lines","start":3,"end":3,"new":"22,","typo":"foo"}]}"#)
+    let mmal_rows1 = mcp_calls(c, "m", mmal1)?
+    c.expect(mmal_rows1.len() == 1 && mmal_rows1[0].contains("\"start\":4"), "mcp malformed 1: ${std.text.join(mmal_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mmal_sc = ((std.json.Value.parse(mmal_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mmal_fixed = (mmal_sc.get("retry_spec") ?? .Null).encode().replace(",\"typo\":\"foo\"", "")
+    let mmal2 = rpc_call(8, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mmal_fixed}")
+    let mmal_rows2 = mcp_calls(c, "m", mmal2)?
+    c.expect(mmal_rows2.len() == 1 && mmal_rows2[0].contains("\"isError\":false"), "mcp malformed 2: ${std.text.join(mmal_rows2, "\n")}")
+    c.same("m/mal.json", "[\n0,\n1,\n22,\n3\n]\n")?
+
+    // 3. --dry-run retry_spec MUST NOT shift coordinates or refresh sha256 (CLI + MCP).
+    let orig4 = "[\n1,\n2,\n3,\n4\n]\n"
+    let pre4 = digest(orig4)
+    c.put("dry.json", orig4)?
+    c.put("dry_spec.json", "[{\"file\":\"dry.json\",\"op\":\"insert\",\"start\":2,\"new\":\"0,\",\"sha256\":\"$pre4\"},{\"file\":\"dry.json\",\"op\":\"lines\",\"start\":3,\"end\":3,\"new\":\"bad,\",\"sha256\":\"$pre4\"}]")?
+    let dry = c.want(2, "\"start\":3", ["batch", "dry_spec.json", "--partial", "--dry-run", "--check-syntax", "--json"])?
+    c.same("dry.json", orig4)?
+    let dry_v = std.json.Value.parse(dry.out) ?? .Null
+    let dry_r0 = (dry_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((dry_r0.get("start") ?? .Null).as_u64() == Option.Some(3u64) && (dry_r0.get("end") ?? .Null).as_u64() == Option.Some(3u64) && (dry_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre4.clone()), "dry-run retry untouched: ${dry_r0.encode()}")
+    c.put("dry_retry.json", (dry_v.get("retry_spec") ?? .Null).encode().replace("bad,", "22,"))?
+    let _ = c.want(0, "", ["batch", "dry_retry.json", "--check-syntax"])?
+    c.same("dry.json", "[\n1,\n22,\n3,\n4\n]\n")?
+
+    c.put("m/dry.json", orig4)?
+    let mdry1 = rpc_call(9, "bedit_batch", "{\"partial\":true,\"dry_run\":true,\"check_syntax\":true,\"edits\":[{\"file\":\"dry.json\",\"op\":\"insert\",\"start\":2,\"new\":\"0,\"},{\"file\":\"dry.json\",\"op\":\"lines\",\"start\":3,\"end\":3,\"new\":\"bad,\",\"sha256\":\"$pre4\"}]}")
+    let mdry_rows1 = mcp_calls(c, "m", mdry1)?
+    c.expect(mdry_rows1.len() == 1 && mdry_rows1[0].contains("\"start\":3") && mdry_rows1[0].contains(pre4), "mcp dry 1: ${std.text.join(mdry_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mdry_sc = ((std.json.Value.parse(mdry_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mdry_fixed = (mdry_sc.get("retry_spec") ?? .Null).encode().replace("bad,", "22,")
+    let mdry2 = rpc_call(10, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mdry_fixed}")
+    let mdry_rows2 = mcp_calls(c, "m", mdry2)?
+    c.expect(mdry_rows2.len() == 1 && mdry_rows2[0].contains("\"isError\":false"), "mcp dry 2: ${std.text.join(mdry_rows2, "\n")}")
+    c.same("m/dry.json", "[\n1,\n22,\n3,\n4\n]\n")?
 }

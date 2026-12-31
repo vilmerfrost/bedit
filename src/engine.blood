@@ -73,7 +73,7 @@ fn partition_indices(checked: u64, errors: Vec<Refusal>) -> (Vec<u64>, Vec<u64>)
     for i in 0..checked { if bad_set.contains(i) { bad.push(i) } else { ok.push(i) } }
     (ok, bad)
 }
-struct Group { file: Loaded, edits: Vec<u64>, sha256: str = "", fresh: bool = false, parents: Option<Destination> = .None }
+struct Group { file: Loaded, edits: Vec<u64>, extra_failed: Vec<u64> = [], sha256: str = "", fresh: bool = false, parents: Option<Destination> = .None }
 struct Transaction { out: Outcome, changes: Vec<Change> = [], diff: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 fn digest(b: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(b)) }
@@ -235,12 +235,91 @@ fn json_set_field(v: std.json.Value, key: str, replacement: std.json.Value) -> s
     std.json.Value.Object { keys: move next_keys, values: move next_vals }
 }
 
+fn json_upsert_field(v: std.json.Value, key: str, replacement: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = v else { return v.clone() }
+    let next_keys = std.buf.new<str>()
+    let next_vals = std.buf.new<std.json.Value>()
+    let n = std.num.min(keys.len(), values.len())
+    let found = false
+    for i in 0..n {
+        let k = keys.get(i).clone()
+        let val = if k == key { found = true; replacement.clone() } else { values.get(i).clone() }
+        std.buf.push(mut next_keys, move k)
+        std.buf.push(mut next_vals, move val)
+    }
+    if !found {
+        std.buf.push(mut next_keys, key.clone())
+        std.buf.push(mut next_vals, replacement.clone())
+    }
+    std.json.Value.Object { keys: move next_keys, values: move next_vals }
+}
+
 fn json_set_u64(v: std.json.Value, key: str, n: u64) -> std.json.Value {
     json_set_field(v, key, std.json.Value.Number { value: std.json.Number { text: "$n" } })
 }
 
 fn json_set_str(v: std.json.Value, key: str, s: str) -> std.json.Value {
     json_set_field(v, key, std.json.Value.Str { value: s.clone() })
+}
+
+fn json_upsert_str(v: std.json.Value, key: str, s: str) -> std.json.Value {
+    json_upsert_field(v, key, std.json.Value.Str { value: s.clone() })
+}
+
+fn range_overlaps_spans(from: u64, to: u64, spans: Vec<Span>) -> bool {
+    if from >= to { return false }
+    for s in spans {
+        if from < s.to && s.from < to { return true }
+    }
+    false
+}
+
+fn point_inside_spans(at: u64, spans: Vec<Span>) -> bool {
+    for s in spans {
+        if s.from < at && at < s.to { return true }
+    }
+    false
+}
+
+fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
+    for c in candidate {
+        if c.from < c.to {
+            if range_overlaps_spans(c.from, c.to, applied) { return true }
+        } else {
+            if point_inside_spans(c.from, applied) { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+enum RawGuard { Absent, Matched, Mismatched }
+
+fn inspect_raw_guard(raw: std.json.Value, pre_sha: str) -> RawGuard {
+    let has_legacy = raw.get_view("sha256").is_some()
+    let has_expected = raw.get_view("expected_sha256").is_some()
+    if has_legacy && has_expected { return .Mismatched }
+    if has_legacy {
+        let .Some(s) = (raw.get("sha256") ?? .Null).as_str() else { return .Mismatched }
+        if !hex_prefix(s) { return .Mismatched }
+        return if pre_sha.starts_with(std.text.ascii_lower_str(s)) { .Matched } else { .Mismatched }
+    }
+    if has_expected {
+        let .Some(s) = (raw.get("expected_sha256") ?? .Null).as_str() else { return .Mismatched }
+        if s.len() != 64 || !hex_prefix(s) { return .Mismatched }
+        return if pre_sha.starts_with(std.text.ascii_lower_str(s)) { .Matched } else { .Mismatched }
+    }
+    .Absent
+}
+
+fn pin_pre_edit_sha(raw: std.json.Value, guard: RawGuard, pre_sha: str, after_sha: str) -> std.json.Value {
+    if guard is .Absent { return json_upsert_str(raw, "sha256", pre_sha) }
+    if guard is .Matched {
+        if (raw.get("sha256") ?? .Null).as_str() is .Some(s) {
+            if after_sha.starts_with(std.text.ascii_lower_str(s)) { return json_set_str(raw, "sha256", pre_sha) }
+        }
+    }
+    raw.clone()
 }
 
 fn map_byte_offset(off: u64, spans: Vec<Span>, failed_idx: u64, failed_is_insert: bool) -> u64 {
@@ -286,52 +365,126 @@ fn map_line_after(orig_lines: Lines, new_lines: Lines, new_bytes: [u8], spans: V
     new_lines.at(mapped - 1)
 }
 
-fn adjust_retry_value(raw: std.json.Value, e: Edit, idx: u64, orig_lines: Lines, new_lines: Lines,
-                      new_bytes: [u8], spans: Vec<Span>, after_sha: str) -> std.json.Value {
-    let out = raw.clone()
-    match e.op {
-        .Lines | .Delete => {
-            let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, e.start, idx, false)
-            let new_end = map_line_start(orig_lines, new_lines, new_bytes, spans, e.end, idx, false)
-            if new_end < new_start { new_end = new_start }
-            out = json_set_u64(out, "start", new_start)
-            out = json_set_u64(out, "end", new_end)
-        },
-        .Before => {
-            let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, e.start, idx, true)
-            out = json_set_u64(out, "start", new_start)
-        },
-        .After => {
-            let new_end = map_line_after(orig_lines, new_lines, new_bytes, spans, e.end, idx)
-            out = json_set_u64(out, "end", new_end)
-        },
-        .Replace | .ReplaceSymbol | .DeleteSymbol | .AfterSymbol | .BeforeSymbol | .AppendSymbol | .SplitString => {
-            if e.line > 0 {
-                let new_line = map_line_start(orig_lines, new_lines, new_bytes, spans, e.line, idx, false)
-                out = json_set_u64(out, "line", new_line)
+/// Adjusts a failed raw JSON batch entry after committed edits modified its target file.
+/// Returns `(adjusted_value, overlapped)`. Overlapping edits keep original coordinates and are
+/// pinned to the pre-edit SHA-256 so blind replay refuses cleanly instead of mutating surviving lines.
+fn adjust_retry_raw(raw: std.json.Value, idx: u64, orig_lines: Lines, new_lines: Lines,
+                    new_bytes: [u8], spans: Vec<Span>, pre_sha: str, after_sha: str,
+                    planned_overlapped: bool) -> (std.json.Value, bool) {
+    let std.json.Value.Object { .. } = raw else { return (raw.clone(), false) }
+    let guard = inspect_raw_guard(raw, pre_sha)
+    if guard is .Mismatched { return (raw.clone(), false) }
+    let op = (raw.get("op") ?? .Null).as_str() ?? ""
+    let by_text_delete = op == "delete" && raw.get_view("old").is_some()
+    let overlapped = planned_overlapped || ((op == "create" || op == "remove") && !spans.is_empty())
+    let shift_kind: u8 = 0
+    let s_num: u64 = 0
+    let e_num: u64 = 0
+
+    if op == "lines" || (op == "delete" && !by_text_delete) {
+        let start_opt = (raw.get("start") ?? .Null).as_u64()
+        let has_end = raw.get_view("end").is_some()
+        let end_opt = (raw.get("end") ?? .Null).as_u64()
+        if start_opt is .Some(s) {
+            if s >= 1 && (!has_end || (end_opt is .Some(ev) && ev >= s)) {
+                let e = end_opt ?? s
+                if s <= orig_lines.count() {
+                    if range_overlaps_spans(orig_lines.begin(s), orig_lines.end(e), spans) { overlapped = true }
+                }
+                shift_kind = 1
+                s_num = s
+                e_num = e
             }
-        },
-        _ => {},
+        }
+    } else if op == "insert" {
+        let has_start = raw.get_view("start").is_some()
+        let has_end = raw.get_view("end").is_some()
+        if has_start && !has_end {
+            if (raw.get("start") ?? .Null).as_u64() is .Some(s) {
+                if s >= 1 {
+                    if s <= orig_lines.count() && point_inside_spans(orig_lines.begin(s), spans) { overlapped = true }
+                    shift_kind = 2
+                    s_num = s
+                }
+            }
+        } else if has_end && !has_start {
+            if (raw.get("end") ?? .Null).as_u64() is .Some(e) {
+                if e > 0 && e <= orig_lines.count() && point_inside_spans(orig_lines.end(e), spans) { overlapped = true }
+                shift_kind = 3
+                e_num = e
+            }
+        }
+    } else if by_text_delete || op == "replace" || op == "replace-symbol" || op == "delete-symbol" ||
+              op == "after-symbol" || op == "before-symbol" || op == "append-to-symbol" || op == "split-string" {
+        if (raw.get("line") ?? .Null).as_u64() is .Some(ln) {
+            if ln >= 1 {
+                if ln <= orig_lines.count() {
+                    if range_overlaps_spans(orig_lines.begin(ln), orig_lines.end(ln), spans) { overlapped = true }
+                }
+                shift_kind = 4
+                s_num = ln
+            }
+        }
     }
-    if e.sha256 != "" {
+
+    if overlapped {
+        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), true)
+    }
+
+    let out = raw.clone()
+    if shift_kind == 1 {
+        let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, s_num, idx, false)
+        let new_end = map_line_start(orig_lines, new_lines, new_bytes, spans, e_num, idx, false)
+        if new_end < new_start { new_end = new_start }
+        out = json_set_u64(out, "start", new_start)
+        out = json_set_u64(out, "end", new_end)
+    } else if shift_kind == 2 {
+        let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, s_num, idx, true)
+        out = json_set_u64(out, "start", new_start)
+    } else if shift_kind == 3 {
+        let new_end = map_line_after(orig_lines, new_lines, new_bytes, spans, e_num, idx)
+        out = json_set_u64(out, "end", new_end)
+    } else if shift_kind == 4 {
+        let new_line = map_line_start(orig_lines, new_lines, new_bytes, spans, s_num, idx, false)
+        out = json_set_u64(out, "line", new_line)
+    }
+    if guard is .Matched {
         out = json_set_str(out, "sha256", after_sha)
         out = json_set_str(out, "expected_sha256", after_sha)
     }
-    out
+    (out, false)
 }
 
-/// Adjusts failed sibling retry entries for line shifts and post-edit SHA-256 on a file modified in partial mode.
+/// Adjusts failed sibling retry entries for line shifts, overlap guards, and post-edit SHA-256 on a file modified in partial mode.
 fn build_retry_overrides(orig_lines: Lines, new_bytes: [u8], spans: Vec<Span>, orig_edits: Vec<u64>,
-                         accepted_edits: Vec<u64>, items: Vec<BatchEntry>, mut overrides: Map<u64, std.json.Value>) {
+                         extra_failed: Vec<u64>, accepted_edits: Vec<u64>, items: Vec<BatchEntry>,
+                         pre_sha: str, planned_failed_spans: Map<u64, Vec<Span>>,
+                         mut overrides: Map<u64, std.json.Value>, mut overlapped_edits: Set<u64>) {
     let ok = Set.new<u64>()
     for idx in accepted_edits { let _ = ok.insert(idx) }
     let new_lines = Lines.of(new_bytes)
     let after_sha = digest(new_bytes)
-    for idx in orig_edits {
-        if ok.contains(idx) { continue }
-        let .Some(e) = items[idx].edit else { continue }
-        overrides.insert(idx, adjust_retry_value(items[idx].raw, e, idx, orig_lines, new_lines, new_bytes, spans, after_sha))
+    let candidates: Vec<u64> = []
+    for idx in orig_edits { if !ok.contains(idx) { candidates.push(idx) } }
+    for idx in extra_failed { if !ok.contains(idx) { candidates.push(idx) } }
+    for idx in candidates {
+        let planned_hit = if planned_failed_spans.lookup(idx) is .Some(fspans) {
+            spans_overlap_any(fspans, spans)
+        } else { false }
+        let (adjusted, overlapped) = adjust_retry_raw(items[idx].raw, idx, orig_lines, new_lines, new_bytes, spans, pre_sha, after_sha, planned_hit)
+        overrides.insert(idx, adjusted)
+        if overlapped { let _ = overlapped_edits.insert(idx) }
     }
+}
+
+fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str, u64>) -> Option<u64> needs { std.sys.Fs } {
+    if file == "" { return .None }
+    if by_name.lookup(file) is .Some(g) { return .Some(g) }
+    try {
+        let (root, rel) = place(a, file)?
+        let p = child_path(root, std.path.normalize(rel))
+        by_path.lookup(p)
+    } catch { Refusal { .. } => .None }
 }
 
 fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, opt: Options,
@@ -348,6 +501,7 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     let per_edit: Vec<EditSpans> = []
     let missed: Vec<MissedHint> = []
     let destinations = Set.new<str>()
+    let planned_failed_spans = Map.new<u64, Vec<Span>>()
     if create || remove {
         accepted_edits.push(first)
     } else {
@@ -360,7 +514,10 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
                 }
                 let edit_spans: Vec<Span> = []
                 for s in move plan_edit(src, g.file.path, lines, e, mut defs_try)? { s.edit = idx; edit_spans.push(move s) }
-                if span_conflict(accepted_spans, edit_spans, lines) is .Some(conflict) { fail conflict }
+                if span_conflict(accepted_spans, edit_spans, lines) is .Some(conflict) {
+                    planned_failed_spans.insert(idx, move edit_spans)
+                    fail conflict
+                }
                 definitions = move defs_try
                 if e.op is .Rename { let _ = destinations.insert(e.text.clone()) }
                 accepted_edits.push(idx)
@@ -404,10 +561,17 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     }
     if !opt.partial && errors.len() > 0 { return }
     let file_retries = Map.new<u64, std.json.Value>()
-    if opt.partial && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
+    let file_overlapped = Set.new<u64>()
+    if opt.partial && !opt.dry && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
         refresh_hints(bytes, g.file.path, missed, mut errors)
+        let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
         if !create {
-            build_retry_overrides(lines, bytes, accepted_spans, g.edits, accepted_edits, items, mut file_retries)
+            build_retry_overrides(lines, bytes, accepted_spans, g.edits, g.extra_failed, accepted_edits,
+                items, pre_sha, planned_failed_spans, mut file_retries, mut file_overlapped)
+        } else if !g.fresh {
+            let whole: Vec<Span> = [Span { from: 0, to: src.len(), text: bytes.clone() }]
+            build_retry_overrides(lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
+                items, pre_sha, planned_failed_spans, mut file_retries, mut file_overlapped)
         }
     }
     let path = g.file.rel.clone()
@@ -417,6 +581,13 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
         record(mut tx, move g, lines, move bytes, opt, create, remove)?
         for idx in file_retries.keys() {
             if file_retries.lookup(idx) is .Some(v) { retry_overrides.insert(idx, v) }
+        }
+        if !file_overlapped.is_empty() {
+            for i in 0..errors.len() {
+                if file_overlapped.contains(errors[i].edit) {
+                    errors[i].message.push(". Target span overlapped an applied edit on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying")
+                }
+            }
         }
     } catch { r => { r.edit = rec_first; r.file = path; errors.push(move r) } }
 }
@@ -430,6 +601,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let by_name = Map.new<str, u64>()
     let by_path = Map.new<str, u64>()
     let resolved_file = Map.new<u64, str>()
+    let grouped = Set.new<u64>()
     for item in items {
         if item.err is .Some(r) {
             let err = r.clone()
@@ -464,7 +636,17 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             }
             resolved_file.insert(idx, groups[g].file.rel.clone())
             groups[g].edits.push(idx)
+            let _ = grouped.insert(idx)
         } catch { r => { r.edit = idx; r.file = e.file.clone(); errors.push(move r) } }
+    }
+    if opt.partial && !opt.dry {
+        for item in items {
+            if grouped.contains(item.index) { continue }
+            let raw_file = (item.raw.get("file") ?? .Null).as_str() ?? ""
+            if resolve_group(a, raw_file, by_name, by_path) is .Some(g) {
+                groups[g].extra_failed.push(item.index)
+            }
+        }
     }
     let tx = Transaction { out: Outcome { dry_run: opt.dry } }
     let definitions = Map.new<str, str>()
