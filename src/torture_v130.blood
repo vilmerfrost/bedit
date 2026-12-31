@@ -594,4 +594,88 @@ fn partial_batch_retry_safety(mut c: Case) needs { std.sys.Fs, std.sys.Process }
     let mdry_rows2 = mcp_calls(c, "m", mdry2)?
     c.expect(mdry_rows2.len() == 1 && mdry_rows2[0].contains("\"isError\":false"), "mcp dry 2: ${std.text.join(mdry_rows2, "\n")}")
     c.same("m/dry.json", "[\n1,\n22,\n3,\n4\n]\n")?
+
+    partial_batch_retry_invariants(mut c)?
+}
+
+/// Check 59 fail-closed retry invariants: unprovable coordinates (e.g. string "end":"2") and
+/// merged/altered line boundaries pin pre-edit sha256 across both CLI and MCP.
+fn partial_batch_retry_invariants(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let orig3 = "[\n1,\n2,\n3\n]\n"
+    let pre3 = digest(orig3)
+
+    // 4a. Unprovable numeric coord ("end": "2") WITHOUT sha256 (CLI): pins pre_sha; fixing "end": 2 exits 4.
+    c.put("unp1.json", orig3)?
+    c.put("unp1_spec.json", r#"[{"file":"unp1.json","op":"delete","start":2,"end":2},{"file":"unp1.json","op":"delete","start":2,"end":"2"}]"#)?
+    let unp1 = c.want(2, "could not be proven disjoint", ["batch", "unp1_spec.json", "--partial", "--check-syntax", "--json"])?
+    c.same("unp1.json", "[\n2,\n3\n]\n")?
+    let unp1_v = std.json.Value.parse(unp1.out) ?? .Null
+    let unp1_r0 = (unp1_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((unp1_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre3.clone()), "unprovable pin: ${unp1_r0.encode()}")
+    c.put("unp1_retry.json", (unp1_v.get("retry_spec") ?? .Null).encode().replace("\"end\":\"2\"", "\"end\":2"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "unp1_retry.json", "--partial", "--check-syntax", "--json"])?
+    c.same("unp1.json", "[\n2,\n3\n]\n")?
+
+    // 4b. Unprovable numeric coord ("end": "2") WITH original sha256 (CLI): NEVER refreshes to post-edit hash.
+    c.put("unp2.json", orig3)?
+    c.put("unp2_spec.json", "[{\"file\":\"unp2.json\",\"op\":\"delete\",\"start\":2,\"end\":2,\"sha256\":\"$pre3\"},{\"file\":\"unp2.json\",\"op\":\"delete\",\"start\":2,\"end\":\"2\",\"sha256\":\"$pre3\"}]")?
+    let unp2 = c.want(2, "could not be proven disjoint", ["batch", "unp2_spec.json", "--partial", "--check-syntax", "--json"])?
+    let unp2_v = std.json.Value.parse(unp2.out) ?? .Null
+    let unp2_r0 = (unp2_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((unp2_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre3.clone()), "unprovable keeps pre sha: ${unp2_r0.encode()}")
+    c.put("unp2_retry.json", (unp2_v.get("retry_spec") ?? .Null).encode().replace("\"end\":\"2\"", "\"end\":2"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "unp2_retry.json", "--check-syntax", "--json"])?
+    c.same("unp2.json", "[\n2,\n3\n]\n")?
+
+    // 4c. Unprovable numeric coord via MCP bedit_batch.
+    c.put("m/unp.json", orig3)?
+    let munp1 = rpc_call(11, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"unp.json","op":"delete","start":2,"end":2},{"file":"unp.json","op":"delete","start":2,"end":"2"}]}"#)
+    let munp_rows1 = mcp_calls(c, "m", munp1)?
+    c.expect(munp_rows1.len() == 1 && munp_rows1[0].contains("\"isError\":true") && munp_rows1[0].contains(pre3), "mcp unprovable 1: ${std.text.join(munp_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let munp_sc = ((std.json.Value.parse(munp_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let munp_fixed = (munp_sc.get("retry_spec") ?? .Null).encode().replace("\"end\":\"2\"", "\"end\":2")
+    let munp2 = rpc_call(12, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$munp_fixed}")
+    let munp_rows2 = mcp_calls(c, "m", munp2)?
+    c.expect(munp_rows2.len() == 1 && munp_rows2[0].contains("sha256_mismatch"), "mcp unprovable 2: ${std.text.join(munp_rows2, "\n")}")
+    c.same("m/unp.json", "[\n2,\n3\n]\n")?
+
+    // 5a. Joined line BEFORE target (CLI): replace "1,\n" -> "1," + failed lines 3..3 pins pre_sha and leaves [1,2,3] intact.
+    c.put("jb.json", orig3)?
+    c.put("jb_spec.json", r#"[{"file":"jb.json","op":"replace","old":"1,\n","new":"1,"},{"file":"jb.json","op":"lines","start":3,"end":3,"new":"bad,"}]"#)?
+    let jb = c.want(2, "line boundary", ["batch", "jb_spec.json", "--partial", "--check-syntax", "--json"])?
+    c.same("jb.json", "[\n1,2,\n3\n]\n")?
+    let jb_v = std.json.Value.parse(jb.out) ?? .Null
+    let jb_r0 = (jb_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((jb_r0.get("start") ?? .Null).as_u64() == Option.Some(3u64) && (jb_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre3.clone()), "joined before pin: ${jb_r0.encode()}")
+    c.put("jb_retry.json", (jb_v.get("retry_spec") ?? .Null).encode().replace("bad,", "22,"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "jb_retry.json", "--partial", "--check-syntax", "--json"])?
+    c.same("jb.json", "[\n1,2,\n3\n]\n")?
+
+    // 5b. Joined line BEFORE target via MCP bedit_batch.
+    c.put("m/jb.json", orig3)?
+    let mjb1 = rpc_call(13, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"jb.json","op":"replace","old":"1,\n","new":"1,"},{"file":"jb.json","op":"lines","start":3,"end":3,"new":"bad,"}]}"#)
+    let mjb_rows1 = mcp_calls(c, "m", mjb1)?
+    c.expect(mjb_rows1.len() == 1 && mjb_rows1[0].contains("line boundary") && mjb_rows1[0].contains(pre3), "mcp joined before 1: ${std.text.join(mjb_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mjb_sc = ((std.json.Value.parse(mjb_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mjb_fixed = (mjb_sc.get("retry_spec") ?? .Null).encode().replace("bad,", "22,")
+    let mjb2 = rpc_call(14, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mjb_fixed}")
+    let mjb_rows2 = mcp_calls(c, "m", mjb2)?
+    c.expect(mjb_rows2.len() == 1 && mjb_rows2[0].contains("sha256_mismatch"), "mcp joined before 2: ${std.text.join(mjb_rows2, "\n")}")
+    c.same("m/jb.json", "[\n1,2,\n3\n]\n")?
+
+    // 5c. Joined line AFTER target (CLI): replace "2,\n" -> "2," + failed lines 2..2 pins pre_sha and leaves [2,3] intact.
+    let orig2 = "[\n2,\n3\n]\n"
+    let pre2 = digest(orig2)
+    c.put("ja.json", orig2)?
+    c.put("ja_spec.json", r#"[{"file":"ja.json","op":"replace","old":"2,\n","new":"2,"},{"file":"ja.json","op":"lines","start":2,"end":2,"new":"bad,"}]"#)?
+    let ja = c.want(2, "overlapped an applied edit", ["batch", "ja_spec.json", "--partial", "--check-syntax", "--json"])?
+    c.same("ja.json", "[\n2,3\n]\n")?
+    let ja_v = std.json.Value.parse(ja.out) ?? .Null
+    let ja_r0 = (ja_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((ja_r0.get("start") ?? .Null).as_u64() == Option.Some(2u64) && (ja_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre2.clone()), "joined after pin: ${ja_r0.encode()}")
+    c.put("ja_retry.json", (ja_v.get("retry_spec") ?? .Null).encode().replace("bad,", "22,"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "ja_retry.json", "--partial", "--check-syntax", "--json"])?
+    c.same("ja.json", "[\n2,3\n]\n")?
 }

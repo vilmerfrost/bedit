@@ -295,6 +295,18 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 @derive(Copy, Eq)
 enum RawGuard { Absent, Matched, Mismatched }
 
+@derive(Copy, Eq)
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary }
+
+fn has_duplicate_keys(v: std.json.Value) -> bool {
+    let std.json.Value.Object { keys, values: _ } = v else { return false }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        if !seen.insert(keys.get(i).clone()) { return true }
+    }
+    false
+}
+
 fn inspect_raw_guard(raw: std.json.Value, pre_sha: str) -> RawGuard {
     let has_legacy = raw.get_view("sha256").is_some()
     let has_expected = raw.get_view("expected_sha256").is_some()
@@ -338,128 +350,279 @@ fn map_byte_offset(off: u64, spans: Vec<Span>, failed_idx: u64, failed_is_insert
     if pos < 0 { 0u64 } else { pos.to_u64() }
 }
 
-fn map_line_start(orig_lines: Lines, new_lines: Lines, new_bytes: [u8], spans: Vec<Span>,
-                  line: u64, failed_idx: u64, failed_is_insert: bool) -> u64 {
-    if line == 0 { return 0 }
-    if line > orig_lines.count() {
-        let shifted = line.to_i64() + (new_lines.count().to_i64() - orig_lines.count().to_i64())
-        return if shifted < 1 { 1u64 } else { shifted.to_u64() }
+fn spans_touch_offset(off: u64, spans: Vec<Span>) -> bool {
+    for s in spans {
+        if s.from < s.to && s.to == off { return true }
     }
-    let mapped = map_byte_offset(orig_lines.begin(line), spans, failed_idx, failed_is_insert)
-    if failed_is_insert && mapped >= new_bytes.len() && new_bytes.len() > 0 && new_bytes[new_bytes.len() - 1] == '\n' {
-        return new_lines.count() + 1
-    }
-    new_lines.at(mapped)
+    false
 }
 
-fn map_line_after(orig_lines: Lines, new_lines: Lines, new_bytes: [u8], spans: Vec<Span>,
-                  line: u64, failed_idx: u64) -> u64 {
-    if line > orig_lines.count() {
-        let shifted = line.to_i64() + (new_lines.count().to_i64() - orig_lines.count().to_i64())
-        return if shifted < 0 { 0u64 } else { shifted.to_u64() }
+fn post_edit_spans(spans: Vec<Span>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let delta: i64 = 0
+    for s in spans {
+        let pos = s.from.to_i64() + delta
+        let from = if pos < 0 { 0u64 } else { pos.to_u64() }
+        let to = from + s.text.len()
+        out.push(Span { from, to, text: [], edit: s.edit })
+        delta += s.text.len().to_i64() - (s.to - s.from).to_i64()
     }
-    let off = if line == 0 { 0u64 } else { orig_lines.end(line) }
-    let mapped = map_byte_offset(off, spans, failed_idx, true)
-    if mapped == 0 { return 0 }
-    if mapped >= new_bytes.len() { return new_lines.count() }
-    new_lines.at(mapped - 1)
+    out
+}
+
+fn needle_overlaps_spans(bytes: [u8], needle: [u8], spans: Vec<Span>, lines: Lines, only_line: u64) -> bool {
+    if needle.is_empty() || spans.is_empty() { return false }
+    let at: u64 = 0
+    while at + needle.len() <= bytes.len() {
+        let hit = std.bytes.find(bytes, at, bytes.len(), needle)
+        if hit + needle.len() > bytes.len() { break }
+        let in_scope = only_line == 0 || (lines.at(hit) <= only_line && lines.at(hit + needle.len() - 1) >= only_line)
+        if in_scope && range_overlaps_spans(hit, hit + needle.len(), spans) { return true }
+        at = hit + 1
+    }
+    false
+}
+
+fn replace_touches_applied(old_str: str, src: [u8], orig_lines: Lines, new_bytes: [u8],
+                           new_lines: Lines, spans: Vec<Span>, orig_ln: u64, mapped_ln: u64) -> bool {
+    let needle = std.bytes.of_str(old_str)
+    let post_spans = post_edit_spans(spans)
+    if needle_overlaps_spans(src, needle, spans, orig_lines, orig_ln) { return true }
+    if needle_overlaps_spans(new_bytes, needle, post_spans, new_lines, mapped_ln) { return true }
+    if has_byte(needle, '\n') {
+        let other = to_crlf(needle)
+        if std.bytes.cmp(other, needle) is .Equal { other = to_lf(needle) }
+        if !(std.bytes.cmp(other, needle) is .Equal) {
+            if needle_overlaps_spans(src, other, spans, orig_lines, orig_ln) { return true }
+            if needle_overlaps_spans(new_bytes, other, post_spans, new_lines, mapped_ln) { return true }
+        }
+    }
+    false
+}
+
+/// Verifies that original 1-based lines `s..=e` do not overlap any applied span, keep exact
+/// untouched bytes in `new_bytes`, and preserve both start and end line boundaries.
+fn remap_line_range(src: [u8], orig_lines: Lines, new_lines: Lines, new_bytes: [u8],
+                    spans: Vec<Span>, s: u64, e: u64, idx: u64) -> (Option<(u64, u64)>, RetryConflict) {
+    if orig_lines.count() == 0 || s < 1 || e < s || e > orig_lines.count() {
+        return (.None, .Unprovable)
+    }
+    let orig_from = orig_lines.begin(s)
+    let orig_to = orig_lines.end(e)
+    if range_overlaps_spans(orig_from, orig_to, spans) {
+        return (.None, .Overlap)
+    }
+    let span_len = orig_to - orig_from
+    let mapped_start = map_byte_offset(orig_from, spans, idx, false)
+    let mapped_end = mapped_start + span_len
+    if span_len == 0 || mapped_end > new_bytes.len() {
+        return (.None, .LineBoundary)
+    }
+    let start_ok = mapped_start == 0 || new_bytes[mapped_start - 1] == '\n'
+    let end_ok = mapped_end == new_bytes.len() || new_bytes[mapped_end - 1] == '\n'
+    if !start_ok || !end_ok {
+        return (.None, .LineBoundary)
+    }
+    if !(std.bytes.cmp(src[orig_from..orig_to], new_bytes[mapped_start..mapped_end]) is .Equal) {
+        return (.None, .LineBoundary)
+    }
+    let new_start = new_lines.at(mapped_start)
+    let new_end = new_lines.at(mapped_end - 1)
+    if new_start < 1 || new_end < new_start || new_end > new_lines.count() ||
+       new_lines.begin(new_start) != mapped_start || new_lines.end(new_end) != mapped_end {
+        return (.None, .LineBoundary)
+    }
+    (.Some((new_start, new_end)), .None)
+}
+
+/// Verifies that an insertion point (before `line` if `before`, or after `line` if `!before`)
+/// does not fall inside an applied span and still lands on a clean line boundary in `new_bytes`.
+fn remap_insert_point(src: [u8], orig_lines: Lines, new_lines: Lines, new_bytes: [u8],
+                      spans: Vec<Span>, line: u64, before: bool, idx: u64) -> (Option<u64>, RetryConflict) {
+    let above: u64 = 0
+    if before {
+        if line < 1 || line > orig_lines.count() + 1 { return (.None, .Unprovable) }
+        above = line - 1
+    } else {
+        if line > orig_lines.count() { return (.None, .Unprovable) }
+        above = line
+    }
+    let orig_at = if above == 0 { 0u64 } else { orig_lines.end(above) }
+    if point_inside_spans(orig_at, spans) { return (.None, .Overlap) }
+    let mapped = map_byte_offset(orig_at, spans, idx, true)
+    if mapped > new_bytes.len() { return (.None, .LineBoundary) }
+    if mapped == 0 {
+        return (.Some(if before { 1u64 } else { 0u64 }), .None)
+    }
+    if new_bytes[mapped - 1] == '\n' {
+        if before {
+            let ns = if mapped == new_bytes.len() { new_lines.count() + 1 } else { new_lines.at(mapped) }
+            if mapped < new_bytes.len() && new_lines.begin(ns) != mapped { return (.None, .LineBoundary) }
+            return (.Some(ns), .None)
+        }
+        let ne = new_lines.at(mapped - 1)
+        if new_lines.end(ne) != mapped { return (.None, .LineBoundary) }
+        return (.Some(ne), .None)
+    }
+    if orig_at == src.len() && mapped == new_bytes.len() && (src.len() == 0 || src[src.len() - 1] != '\n') &&
+       !spans_touch_offset(orig_at, spans) {
+        return (.Some(if before { new_lines.count() + 1 } else { new_lines.count() }), .None)
+    }
+    (.None, .LineBoundary)
 }
 
 /// Adjusts a failed raw JSON batch entry after committed edits modified its target file.
-/// Returns `(adjusted_value, overlapped)`. Overlapping edits keep original coordinates and are
-/// pinned to the pre-edit SHA-256 so blind replay refuses cleanly instead of mutating surviving lines.
-fn adjust_retry_raw(raw: std.json.Value, idx: u64, orig_lines: Lines, new_lines: Lines,
+/// Fails closed (keeping original coordinates and pinning pre-edit SHA-256) whenever disjointness
+/// or line-boundary integrity cannot be proven.
+fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_lines: Lines, new_lines: Lines,
                     new_bytes: [u8], spans: Vec<Span>, pre_sha: str, after_sha: str,
-                    planned_overlapped: bool) -> (std.json.Value, bool) {
-    let std.json.Value.Object { .. } = raw else { return (raw.clone(), false) }
+                    planned_overlapped: bool) -> (std.json.Value, RetryConflict) {
+    let std.json.Value.Object { .. } = raw else { return (raw.clone(), .None) }
     let guard = inspect_raw_guard(raw, pre_sha)
-    if guard is .Mismatched { return (raw.clone(), false) }
-    let op = (raw.get("op") ?? .Null).as_str() ?? ""
+    if guard is .Mismatched { return (raw.clone(), .None) }
+    if has_duplicate_keys(raw) {
+        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+    }
+    let .Some(op) = (raw.get("op") ?? .Null).as_str() else {
+        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+    }
+    if planned_overlapped || ((op == "create" || op == "remove") && !spans.is_empty()) {
+        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Overlap)
+    }
     let by_text_delete = op == "delete" && raw.get_view("old").is_some()
-    let overlapped = planned_overlapped || ((op == "create" || op == "remove") && !spans.is_empty())
-    let shift_kind: u8 = 0
-    let s_num: u64 = 0
-    let e_num: u64 = 0
+    let out = raw.clone()
 
     if op == "lines" || (op == "delete" && !by_text_delete) {
-        let start_opt = (raw.get("start") ?? .Null).as_u64()
-        let has_end = raw.get_view("end").is_some()
-        let end_opt = (raw.get("end") ?? .Null).as_u64()
-        if start_opt is .Some(s) {
-            if s >= 1 && (!has_end || (end_opt is .Some(ev) && ev >= s)) {
-                let e = end_opt ?? s
-                if s <= orig_lines.count() {
-                    if range_overlaps_spans(orig_lines.begin(s), orig_lines.end(e), spans) { overlapped = true }
-                }
-                shift_kind = 1
-                s_num = s
-                e_num = e
-            }
+        let .Some(s) = (raw.get("start") ?? .Null).as_u64() else {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
         }
+        let e = s
+        if raw.get_view("end").is_some() {
+            let .Some(ev) = (raw.get("end") ?? .Null).as_u64() else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            }
+            e = ev
+        }
+        let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, s, e, idx)
+        let .Some((new_start, new_end)) = remapped else {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+        }
+        out = json_set_u64(out, "start", new_start)
+        out = json_set_u64(out, "end", new_end)
     } else if op == "insert" {
         let has_start = raw.get_view("start").is_some()
         let has_end = raw.get_view("end").is_some()
-        if has_start && !has_end {
-            if (raw.get("start") ?? .Null).as_u64() is .Some(s) {
-                if s >= 1 {
-                    if s <= orig_lines.count() && point_inside_spans(orig_lines.begin(s), spans) { overlapped = true }
-                    shift_kind = 2
-                    s_num = s
-                }
+        if has_start == has_end {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        if has_start {
+            let .Some(s) = (raw.get("start") ?? .Null).as_u64() else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
             }
-        } else if has_end && !has_start {
-            if (raw.get("end") ?? .Null).as_u64() is .Some(e) {
-                if e > 0 && e <= orig_lines.count() && point_inside_spans(orig_lines.end(e), spans) { overlapped = true }
-                shift_kind = 3
-                e_num = e
+            let (remapped, conflict) = remap_insert_point(src, orig_lines, new_lines, new_bytes, spans, s, true, idx)
+            let .Some(new_start) = remapped else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+            }
+            out = json_set_u64(out, "start", new_start)
+        } else {
+            let .Some(e) = (raw.get("end") ?? .Null).as_u64() else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            }
+            let (remapped, conflict) = remap_insert_point(src, orig_lines, new_lines, new_bytes, spans, e, false, idx)
+            let .Some(new_end) = remapped else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+            }
+            out = json_set_u64(out, "end", new_end)
+        }
+    } else if by_text_delete || op == "replace" {
+        if by_text_delete && (raw.get_view("start").is_some() || raw.get_view("end").is_some()) {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        let .Some(old_str) = (raw.get("old") ?? .Null).as_str() else {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        if old_str == "" {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        if raw.get_view("symbol").is_some() {
+            let .Some(sym) = (raw.get("symbol") ?? .Null).as_str() else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            }
+            if sym == "" {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
             }
         }
-    } else if by_text_delete || op == "replace" || op == "replace-symbol" || op == "delete-symbol" ||
-              op == "after-symbol" || op == "before-symbol" || op == "append-to-symbol" || op == "split-string" {
-        if (raw.get("line") ?? .Null).as_u64() is .Some(ln) {
-            if ln >= 1 {
-                if ln <= orig_lines.count() {
-                    if range_overlaps_spans(orig_lines.begin(ln), orig_lines.end(ln), spans) { overlapped = true }
-                }
-                shift_kind = 4
-                s_num = ln
+        let orig_ln: u64 = 0
+        let mapped_ln: u64 = 0
+        if raw.get_view("line").is_some() {
+            let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
             }
+            let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
+            let .Some((new_line, _)) = remapped else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+            }
+            orig_ln = ln
+            mapped_ln = new_line
+            out = json_set_u64(out, "line", new_line)
         }
-    }
-
-    if overlapped {
-        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), true)
-    }
-
-    let out = raw.clone()
-    if shift_kind == 1 {
-        let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, s_num, idx, false)
-        let new_end = map_line_start(orig_lines, new_lines, new_bytes, spans, e_num, idx, false)
-        if new_end < new_start { new_end = new_start }
-        out = json_set_u64(out, "start", new_start)
-        out = json_set_u64(out, "end", new_end)
-    } else if shift_kind == 2 {
-        let new_start = map_line_start(orig_lines, new_lines, new_bytes, spans, s_num, idx, true)
-        out = json_set_u64(out, "start", new_start)
-    } else if shift_kind == 3 {
-        let new_end = map_line_after(orig_lines, new_lines, new_bytes, spans, e_num, idx)
-        out = json_set_u64(out, "end", new_end)
-    } else if shift_kind == 4 {
-        let new_line = map_line_start(orig_lines, new_lines, new_bytes, spans, s_num, idx, false)
+        if replace_touches_applied(old_str, src, orig_lines, new_bytes, new_lines, spans, orig_ln, mapped_ln) {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Overlap)
+        }
+    } else if op == "split-string" {
+        let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
+        let .Some((new_line, _)) = remapped else {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+        }
         out = json_set_u64(out, "line", new_line)
+    } else if op == "replace-symbol" || op == "delete-symbol" || op == "after-symbol" ||
+              op == "before-symbol" || op == "append-to-symbol" {
+        let .Some(sym) = (raw.get("symbol") ?? .Null).as_str() else {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        if sym == "" {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        }
+        let orig_ln: u64 = 0
+        if raw.get_view("line").is_some() {
+            let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            }
+            let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
+            let .Some((new_line, _)) = remapped else {
+                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+            }
+            orig_ln = ln
+            out = json_set_u64(out, "line", new_line)
+        }
+        let sym_conflict = try {
+            let sym_def = find_symbol_indexed(src, orig_lines, path, sym, orig_ln)?
+            let (sfrom, sto) = symbol_range(src, sym_def)
+            if range_overlaps_spans(sfrom, sto, spans) { RetryConflict.Overlap } else { RetryConflict.None }
+        } catch { Refusal { .. } => RetryConflict.Unprovable }
+        if !(sym_conflict is .None) {
+            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), sym_conflict)
+        }
+    } else {
+        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
     }
+
     if guard is .Matched {
         out = json_set_str(out, "sha256", after_sha)
         out = json_set_str(out, "expected_sha256", after_sha)
     }
-    (out, false)
+    (out, .None)
 }
 
-/// Adjusts failed sibling retry entries for line shifts, overlap guards, and post-edit SHA-256 on a file modified in partial mode.
-fn build_retry_overrides(orig_lines: Lines, new_bytes: [u8], spans: Vec<Span>, orig_edits: Vec<u64>,
-                         extra_failed: Vec<u64>, accepted_edits: Vec<u64>, items: Vec<BatchEntry>,
-                         pre_sha: str, planned_failed_spans: Map<u64, Vec<Span>>,
-                         mut overrides: Map<u64, std.json.Value>, mut overlapped_edits: Set<u64>) {
+/// Adjusts failed sibling retry entries for line shifts, overlap/boundary guards, and post-edit SHA-256 on a file modified in partial mode.
+fn build_retry_overrides(src: [u8], path: str, orig_lines: Lines, new_bytes: [u8], spans: Vec<Span>,
+                         orig_edits: Vec<u64>, extra_failed: Vec<u64>, accepted_edits: Vec<u64>,
+                         items: Vec<BatchEntry>, pre_sha: str, planned_failed_spans: Map<u64, Vec<Span>>,
+                         whole_file_replaced: bool, mut overrides: Map<u64, std.json.Value>,
+                         mut conflicts: Map<u64, RetryConflict>) {
     let ok = Set.new<u64>()
     for idx in accepted_edits { let _ = ok.insert(idx) }
     let new_lines = Lines.of(new_bytes)
@@ -468,12 +631,12 @@ fn build_retry_overrides(orig_lines: Lines, new_bytes: [u8], spans: Vec<Span>, o
     for idx in orig_edits { if !ok.contains(idx) { candidates.push(idx) } }
     for idx in extra_failed { if !ok.contains(idx) { candidates.push(idx) } }
     for idx in candidates {
-        let planned_hit = if planned_failed_spans.lookup(idx) is .Some(fspans) {
+        let planned_hit = whole_file_replaced || if planned_failed_spans.lookup(idx) is .Some(fspans) {
             spans_overlap_any(fspans, spans)
         } else { false }
-        let (adjusted, overlapped) = adjust_retry_raw(items[idx].raw, idx, orig_lines, new_lines, new_bytes, spans, pre_sha, after_sha, planned_hit)
+        let (adjusted, conflict) = adjust_retry_raw(items[idx].raw, idx, src, path, orig_lines, new_lines, new_bytes, spans, pre_sha, after_sha, planned_hit)
         overrides.insert(idx, adjusted)
-        if overlapped { let _ = overlapped_edits.insert(idx) }
+        if !(conflict is .None) { conflicts.insert(idx, conflict) }
     }
 }
 
@@ -561,17 +724,17 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     }
     if !opt.partial && errors.len() > 0 { return }
     let file_retries = Map.new<u64, std.json.Value>()
-    let file_overlapped = Set.new<u64>()
+    let file_conflicts = Map.new<u64, RetryConflict>()
     if opt.partial && !opt.dry && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
         refresh_hints(bytes, g.file.path, missed, mut errors)
         let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
         if !create {
-            build_retry_overrides(lines, bytes, accepted_spans, g.edits, g.extra_failed, accepted_edits,
-                items, pre_sha, planned_failed_spans, mut file_retries, mut file_overlapped)
+            build_retry_overrides(src, g.file.path, lines, bytes, accepted_spans, g.edits, g.extra_failed, accepted_edits,
+                items, pre_sha, planned_failed_spans, false, mut file_retries, mut file_conflicts)
         } else if !g.fresh {
             let whole: Vec<Span> = [Span { from: 0, to: src.len(), text: bytes.clone() }]
-            build_retry_overrides(lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
-                items, pre_sha, planned_failed_spans, mut file_retries, mut file_overlapped)
+            build_retry_overrides(src, g.file.path, lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
+                items, pre_sha, planned_failed_spans, true, mut file_retries, mut file_conflicts)
         }
     }
     let path = g.file.rel.clone()
@@ -582,10 +745,16 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
         for idx in file_retries.keys() {
             if file_retries.lookup(idx) is .Some(v) { retry_overrides.insert(idx, v) }
         }
-        if !file_overlapped.is_empty() {
+        if !file_conflicts.is_empty() {
             for i in 0..errors.len() {
-                if file_overlapped.contains(errors[i].edit) {
-                    errors[i].message.push(". Target span overlapped an applied edit on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying")
+                if file_conflicts.lookup(errors[i].edit) is .Some(kind) {
+                    let note = match kind {
+                        .Overlap => ". Target span overlapped an applied edit on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                        .LineBoundary => ". An applied edit merged or altered the target line boundary on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                        .Unprovable => ". Target coordinates could not be proven disjoint from applied edits on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                        .None => "",
+                    }
+                    if note != "" { errors[i].message.push(note) }
                 }
             }
         }
