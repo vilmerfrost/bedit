@@ -2657,4 +2657,249 @@ priv fn partial_batch_v0701_regressions(mut c: Case) needs { std.sys.Fs, std.sys
         let _ = c.want(0, "\"deleted\":true", ["undo", "v7_rodir_rcpt.json", "--json"])?
         c.expect(!std.sys.Fs.exists("${c.dir}/v7_rodir/y")?, "v0701 rodir cleanup")
     }
+    partial_batch_rollback_sha_regressions(mut c)?
+}
+
+/// Overwrites an existing file in place with `content` while restoring its exact `mtime`,
+/// keeping `(dev, inode, len, mtime, mode)` identical whenever `content.len() == old.len()`.
+fn overwrite_same_mtime(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+    }
+    std.sys.Fs.set_times(path, .Omit, .At { value: st.modified })?
+}
+
+/// Fault-injection layer: after the first `exchange` publishes `target_path`, overwrites it in place
+/// with same-length `ext_content` preserving its exact `mtime` (asserting `same_content` holds) and
+/// dirties `dirty_path` so the next file fails with `changed` and triggers rollback.
+layer SameMtimeAfterExchange(target_path: str, ext_content: str, dirty_path: str,
+                             calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.exchange(from, to)?
+        if n == 0 {
+            let before = std.sys.Fs.lstat(target_path)?
+            overwrite_same_mtime(target_path, ext_content)?
+            let after = std.sys.Fs.lstat(target_path)?
+            if !same_content(before, after) { fail std.sys.io_of(std.os.EINVAL, target_path) }
+            std.sys.Fs.write_atomic(dirty_path, "OTHER\n")?
+        }
+    }
+    ..
+}
+
+/// Fault-injection layer: after the first `link_os` publishes newly created `target_path`, overwrites
+/// it in place with same-length `ext_content` preserving its exact `mtime` (asserting `same_content`
+/// holds) and dirties `dirty_path`.
+layer SameMtimeAfterPublish(target_path: str, ext_content: str, dirty_path: str,
+                            calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.link_os(from, to)?
+        if n == 0 {
+            let before = std.sys.Fs.lstat(target_path)?
+            overwrite_same_mtime(target_path, ext_content)?
+            let after = std.sys.Fs.lstat(target_path)?
+            if !same_content(before, after) { fail std.sys.io_of(std.os.EINVAL, target_path) }
+            std.sys.Fs.write_atomic(dirty_path, "OTHER\n")?
+        }
+    }
+    ..
+}
+
+/// Fault-injection layer: simulates a filesystem without `exchange` (`ENOSYS`), taking the `.Linked`
+/// fallback path, then overwrites `target_path` in place with preserved `mtime` after the first `rename`.
+layer SameMtimeLinkedFallback(target_path: str, ext_content: str, dirty_path: str,
+                              calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let _ = from
+        fail std.sys.io_of(std.os.ENOSYS, to)
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.rename(from, to)?
+        if n == 0 {
+            let before = std.sys.Fs.lstat(target_path)?
+            overwrite_same_mtime(target_path, ext_content)?
+            let after = std.sys.Fs.lstat(target_path)?
+            if !same_content(before, after) { fail std.sys.io_of(std.os.EINVAL, target_path) }
+            std.sys.Fs.write_atomic(dirty_path, "OTHER\n")?
+        }
+    }
+    ..
+}
+
+/// Fault-injection layer: after publishing the first file (via `exchange` or `link_os`), dirties
+/// `dirty_path` and fails rollback's `ReadNonBlockNoFollow` open of `target_leaf` with `EACCES`.
+layer FailRollbackRead(target_leaf: str, dirty_path: str, published: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.exchange(from, to)?
+        if !published.swap(true, .Relaxed) { std.sys.Fs.write_atomic(dirty_path, "OTHER\n")? }
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(from, to)?
+        if !published.swap(true, .Relaxed) { std.sys.Fs.write_atomic(dirty_path, "OTHER\n")? }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if published.load(.Relaxed) && (how is .ReadNonBlockNoFollow) && path.ends_with("/$target_leaf") {
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Runs a live stdio MCP `bedit_batch` subprocess against a real sibling 16 MiB file so the commit
+/// window after `target_rel` is published stays open long enough to inject a same-size, preserved-mtime
+/// overwrite of `target_rel` and dirty `dirty_rel`, verifying `exit == 5`, `not_restored`, and `ext`.
+priv fn run_live_mcp_same_mtime_rollback(mut c: Case, target_rel: str, big_rel: str, dirty_rel: str,
+                                         create_target: bool, partial: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let line = "${std.text.repeat("x", 1023)}\n"
+    let chunk = std.text.repeat(line, 1024)
+    let big_buf = std.bytes.Bytes.new()
+    for _ in 0..16 { big_buf.push_str(chunk) }
+    big_buf.push_str("BIG_OLD\n")
+    let target_full = "${c.dir}/$target_rel"
+    let dirty_full = "${c.dir}/$dirty_rel"
+    let first_op = if create_target {
+        "{\"op\":\"create\",\"file\":\"$target_rel\",\"content\":\"two\"}"
+    } else {
+        "{\"op\":\"replace\",\"file\":\"$target_rel\",\"old\":\"one\",\"new\":\"two\"}"
+    }
+    let partial_field = if partial { "\"partial\":true," } else { "" }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${partial_field}\"edits\":[$first_op,{\"op\":\"replace\",\"file\":\"$big_rel\",\"old\":\"BIG_OLD\",\"new\":\"BIG_NEW\"},{\"op\":\"replace\",\"file\":\"$dirty_rel\",\"old\":\"one\",\"new\":\"two\"}]}}}\n"
+    let tag = "live_mcp create=$create_target partial=$partial"
+    let verified = for _ in 0..6 {
+        let _ = remove_quiet(target_full)
+        if !create_target { c.put(target_rel, "one")? }
+        std.sys.Fs.write_atomic("${c.dir}/$big_rel", big_buf)?
+        c.put(dirty_rel, "one")?
+        for ent in std.sys.Fs.list(c.dir)? {
+            if ent.name.starts_with(".bedit-") { let _ = remove_quiet("${c.dir}/${ent.name}") }
+        }
+        let cmd = std.sys.argv_command([c.exe.clone(), "mcp", "--root", "."])
+        cmd.cwd = c.dir.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let werr: Option<std.sys.IoError> = try {
+            child.write_all(std.bytes.of_str(req))?
+            child.close_stdin()
+            .None
+        } catch { e => .Some(e) }
+        if werr is .Some(e) { child.abort(); fail e }
+        let injected = for _ in 0..4000 {
+            let cur = std.sys.Fs.read_text(target_full) ?? ""
+            if cur == "two" {
+                let ok = try {
+                    overwrite_same_mtime(target_full, "ext")?
+                    std.sys.Fs.write_atomic(dirty_full, "OTHER")?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                break ok
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else { false }
+        let o = child.close()?
+        let out_s = o.stdout.trim()
+        if injected && out_s.contains("\"isError\":true") {
+            let sc = ((std.json.Value.parse(out_s) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+            c.expect((sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64), "$tag exit: $out_s")
+            if partial {
+                let e0 = (sc.get("edits") ?? .Null).at(0) ?? .Null
+                c.expect((e0.get("code") ?? .Null).as_str() == Option.Some("not_restored"), "$tag partial code: $out_s")
+            } else {
+                let e0 = (sc.get("errors") ?? .Null).at(0) ?? .Null
+                c.expect((e0.get("code") ?? .Null).as_str() == Option.Some("not_restored"), "$tag atomic code: $out_s")
+            }
+            c.same(target_rel, "ext")?
+            let tmp_count: u64 = 0
+            for ent in std.sys.Fs.list(c.dir)? {
+                if ent.name.starts_with(".bedit-") {
+                    tmp_count += 1
+                    if !create_target { c.same(ent.name, "one")? }
+                    std.sys.Fs.remove("${c.dir}/${ent.name}")?
+                }
+            }
+            if create_target { c.expect(tmp_count == 0, "$tag create tmp_count=$tmp_count") }
+            else { c.expect(tmp_count == 1, "$tag existing tmp_count=$tmp_count") }
+            break true
+        }
+    } else { false }
+    c.expect(verified, "$tag failed to hit rollback window")
+    let _ = remove_quiet(target_full)
+    let _ = remove_quiet("${c.dir}/$big_rel")
+    let _ = remove_quiet(dirty_full)
+}
+
+/// Check 59 content-SHA rollback regressions (all 4 Astra scenarios + live stdio MCP):
+/// 35) Same-size + preserved-mtime external write on a published file during rollback must NEVER be
+///     overwritten or unlinked: preserves `ext`, displaced `.tmp` (for existing), and exits 5 (`not_restored`)
+///     for existing/create x atomic/partial on both CLI and live stdio MCP.
+priv fn partial_batch_rollback_sha_regressions(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "rsha access"); return }
+    let ex_spec = r#"[{"op":"replace","file":"rs_a","old":"one","new":"two"},{"op":"replace","file":"rs_b","old":"one","new":"two"}]"#
+    let cr_spec = r#"[{"op":"create","file":"rs_c","content":"two"},{"op":"replace","file":"rs_b","old":"one","new":"two"}]"#
+
+    // 35a. Existing file: atomic & partial (CLI + in-process MCP).
+    for partial in [false, true] {
+        c.put("rs_a", "one")?
+        c.put("rs_b", "one")?
+        if !partial {
+            let code = provide { SameMtimeAfterExchange("${c.dir}/rs_a", "ext", "${c.dir}/rs_b", std.sync.Atomic.new(0u64)) } {
+                try { let _ = execute_batch(a, parse_batch_items(ex_spec) ?? [], Options {})?; "ok" }
+                catch { r => if r.exit() == 5 && r.errors[0].message.contains("Not restored: rs_a (original in ") { r.errors[0].code.clone() } else { "bad:${r.exit()}:${r.errors[0].code}" } }
+            }
+            c.expect(code == "not_restored", "rsha ex atomic code: $code")
+        } else {
+            let out_opt: Option<Outcome> = provide { SameMtimeAfterExchange("${c.dir}/rs_a", "ext", "${c.dir}/rs_b", std.sync.Atomic.new(0u64)) } {
+                try { .Some(execute_batch(a, parse_batch_items(ex_spec) ?? [], Options { partial: true })?) } catch { Rejected { .. } => .None }
+            }
+            let .Some(out) = out_opt else { c.expect(false, "rsha ex partial failed"); return }
+            c.expect(out.exit == Option.Some(5u8) && out.edits[0].code == "not_restored" && out.errors[0].code == "not_restored", "rsha ex partial status")
+        }
+        c.same("rs_a", "ext")?
+        let kept = false
+        for ent in std.sys.Fs.list(c.dir)? {
+            if ent.name.starts_with(".bedit-") {
+                kept = true
+                c.same(ent.name, "one")?
+                std.sys.Fs.remove("${c.dir}/${ent.name}")?
+            }
+        }
+        c.expect(kept, "rsha ex kept displaced tmp partial=$partial")
+    }
+
+    // 35b. Newly created file: atomic & partial (CLI + in-process MCP).
+    for partial in [false, true] {
+        let _ = remove_quiet("${c.dir}/rs_c")
+        c.put("rs_b", "one")?
+        if !partial {
+            let code = provide { SameMtimeAfterPublish("${c.dir}/rs_c", "ext", "${c.dir}/rs_b", std.sync.Atomic.new(0u64)) } {
+                try { let _ = execute_batch(a, parse_batch_items(cr_spec) ?? [], Options {})?; "ok" }
+                catch { r => if r.exit() == 5 && r.errors[0].message.contains("Not restored: rs_c (created file could not be removed)") { r.errors[0].code.clone() } else { "bad:${r.exit()}:${r.errors[0].code}" } }
+            }
+            c.expect(code == "not_restored", "rsha cr atomic code: $code")
+        } else {
+            let out_opt: Option<Outcome> = provide { SameMtimeAfterPublish("${c.dir}/rs_c", "ext", "${c.dir}/rs_b", std.sync.Atomic.new(0u64)) } {
+                try { .Some(execute_batch(a, parse_batch_items(cr_spec) ?? [], Options { partial: true })?) } catch { Rejected { .. } => .None }
+            }
+            let .Some(out) = out_opt else { c.expect(false, "rsha cr partial failed"); return }
+            c.expect(out.exit == Option.Some(5u8) && out.edits[0].code == "not_restored" && out.errors[0].code == "not_restored", "rsha cr partial status")
+        }
+        c.same("rs_c", "ext")?
+        c.expect(std.sys.Fs.lstat("${c.dir}/rs_c")?.nlink == 1u64, "rsha cr nlink=1 partial=$partial")
+        for ent in std.sys.Fs.list(c.dir)? {
+            c.expect(!ent.name.starts_with(".bedit-"), "rsha cr leftover tmp: ${ent.name}")
+        }
+    }
+
+    // 35c. Live stdio MCP `bedit_batch` subprocess across existing/create x atomic/partial.
+    run_live_mcp_same_mtime_rollback(mut c, "rs_ma", "rs_mbig", "rs_mb", false, false)?
+    run_live_mcp_same_mtime_rollback(mut c, "rs_ma", "rs_mbig", "rs_mb", false, true)?
+    run_live_mcp_same_mtime_rollback(mut c, "rs_mc", "rs_mbig", "rs_mb", true, false)?
+    run_live_mcp_same_mtime_rollback(mut c, "rs_mc", "rs_mbig", "rs_mb", true, true)?
 }

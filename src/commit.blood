@@ -128,6 +128,15 @@ fn stands(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
     same_content(now, st)
 }
 
+/// Whether the exact published file still stands at `path`, verified by both metadata and SHA-256.
+/// Metadata alone is insufficient: an external writer can overwrite with same-length bytes and preserve `mtime`.
+fn stands_published(path: str, st: std.sys.Stat, expected: [u8]) -> bool needs { std.sys.Fs } {
+    if !stands(path, st) { return false }
+    let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch { std.sys.IoError { .. } => return false }
+    if now.len() != expected.len() || digest(now) != digest(expected) { return false }
+    stands(path, st)
+}
+
 /// Whether the file that was read is at `path`, by its bytes. Size, time and inode are not enough: Linux gives the
 /// inode of a deleted file to the next new one, and two writes within one clock tick have the same time.
 fn is_original(path: str, s: Staged, file: Loaded) -> bool needs { std.sys.Fs } {
@@ -228,7 +237,7 @@ enum RestoreOutcome {
 
 /// Puts one original back, distinguishing untouched staging files from already-exchanged targets
 /// whose displaced original must be preserved.
-fn restore_in(f: Folder, s: Staged) -> RestoreOutcome needs { std.sys.Fs } {
+fn restore_in(f: Folder, s: Staged, expected: [u8]) -> RestoreOutcome needs { std.sys.Fs } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     match s.stage {
@@ -237,7 +246,7 @@ fn restore_in(f: Folder, s: Staged) -> RestoreOutcome needs { std.sys.Fs } {
             if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
         },
         .Published => {
-            let removed = stands(target, s.new) && remove_quiet(target)
+            let removed = stands_published(target, s.new, expected) && remove_quiet(target)
             let temp_gone = remove_quiet(temp)
             if removed {
                 if temp_gone { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
@@ -255,7 +264,7 @@ fn restore_in(f: Folder, s: Staged) -> RestoreOutcome needs { std.sys.Fs } {
         },
         .Exchanged => {
             // Someone who wrote after the exchange keeps that work; the displaced original stays in temp.
-            if !stands(target, s.new) {
+            if !stands_published(target, s.new, expected) {
                 return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
             }
             let back = try { std.sys.Fs.exchange(temp, target)?; true } catch { std.sys.IoError { .. } => false }
@@ -273,7 +282,7 @@ fn restore_in(f: Folder, s: Staged) -> RestoreOutcome needs { std.sys.Fs } {
                 if !remove_quiet(temp) { leftover.push("${s.dir}/${s.temp}") }
                 return if leftover.is_empty() { .Restored } else { .Leftover { paths: leftover } }
             }
-            if !stands(target, s.new) {
+            if !stands_published(target, s.new, expected) {
                 return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
             }
             let back = try { std.sys.Fs.rename("$temp.old", target)?; true } catch { std.sys.IoError { .. } => false }
@@ -327,14 +336,14 @@ fn release(move held: Vec<Folder>) needs { std.sys.Fs } { held.drain_with { move
 /// Takes everything back, the last exchange first. Records any already-modified change index
 /// that could not be restored in `not_restored`, and reports unlinked staging files separately
 /// without ever mislabeling rejected staged bytes as an original.
-fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusal,
+fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, changes: Vec<Change>, mut why: Refusal,
         mut not_restored: Map<u64, str>, atomic: bool) needs { std.sys.Fs } {
     let stuck: Vec<str> = []
     let leftovers: Vec<str> = []
     for back in 1..=staged.len() {
         let i = staged.len() - back
         let s = staged[i]
-        match restore_in(held[slots[i]], s) {
+        match restore_in(held[slots[i]], s, changes[i].bytes) {
             .Restored => {},
             .Leftover { paths } => {
                 for p in move paths { leftovers.push(move p) }
@@ -408,7 +417,7 @@ fn commit_with_warnings(mut changes: Vec<Change>, mut at: u64, mut warnings: Vec
             else if remove { withdraw(held[k], mut staged[i], changes[i].file)? }
             else { swap_in(held[k], mut staged[i], changes[i].file, strict)? }
         }
-    } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, mut e, mut nr, true); fail e } }
+    } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, changes, mut e, mut nr, true); fail e } }
     cleanup_staged(held, slots, staged, mut warnings)
 }
 
@@ -524,7 +533,7 @@ fn commit_partial(mut changes: Vec<Change>, mut at: u64,
                 if stat_file_id(c.file.path) is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
             }
         }
-    } catch { e => { undo(held, slots, staged, mut e, mut not_restored, false); if not_restored.contains(at) { e.code = "not_restored" }; fail e } }
+    } catch { e => { undo(held, slots, staged, changes, mut e, mut not_restored, false); if not_restored.contains(at) { e.code = "not_restored" }; fail e } }
     cleanup_staged(held, slots, staged, mut warnings)
     if !skipped.is_empty() && !made.is_empty() {
         for back in 1..=made.len() {

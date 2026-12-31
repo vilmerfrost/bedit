@@ -3739,3 +3739,171 @@ test "create receipt records actual stat mode under restrictive umask and undo r
         assert std.sys.Fs.read_text(tmp.join("ro")?)? == "new\n"
     }
 }
+
+test "rollback preserves same-size preserved-mtime overwrite on existing files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-rb-sha-ex")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let spec = r#"[{"op":"replace","file":"a","old":"one","new":"two"},{"op":"replace","file":"b","old":"one","new":"two"}]"#
+
+        // Prove `overwrite_same_mtime` preserves `(dev, inode, len, mtime, mode)` so `same_content` alone would be fooled.
+        std.sys.Fs.write_atomic(tmp.join("probe")?, "two")?
+        let st_before = std.sys.Fs.lstat(tmp.join("probe")?)?
+        overwrite_same_mtime(tmp.join("probe")?, "ext")?
+        assert same_content(st_before, std.sys.Fs.lstat(tmp.join("probe")?)?)
+        assert std.sys.Fs.read_text(tmp.join("probe")?)? == "ext"
+        std.sys.Fs.remove(tmp.join("probe")?)?
+
+        // 1. Atomic CLI: preserves `ext` and displaced `.tmp` ("one"), exits 5 (`not_restored`).
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let arej = provide { SameMtimeAfterExchange(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert arej.exit() == 5 && arej.errors[0].code == "not_restored"
+        assert arej.errors[0].message.contains("Not restored: a (original in ")
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+        let kept1 = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept1 = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept1
+
+        // 2. Partial CLI: preserves `ext` and displaced `.tmp` ("one"), exits 5 (`not_restored`).
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let pout = provide { SameMtimeAfterExchange(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert !pout.ok && pout.exit == Option.Some(5u8)
+        assert pout.edits[0].code == "not_restored" && pout.errors[0].code == "not_restored" && pout.errors[0].exit == 5
+        assert pout.errors[0].message.contains("a (original in ")
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+        let kept2 = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept2 = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept2
+
+        // 3. MCP `bedit_batch` (atomic & partial): preserves `ext` + displaced `.tmp`, exits 5 (`not_restored`).
+        for partial in [false, true] {
+            std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+            let pflag = if partial { "\"partial\":true," } else { "" }
+            let ans = provide { SameMtimeAfterExchange(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+                respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pflag}\"edits\":[{\"op\":\"replace\",\"file\":\"a\",\"old\":\"one\",\"new\":\"two\"},{\"op\":\"replace\",\"file\":\"b\",\"old\":\"one\",\"new\":\"two\"}]}}}")
+            }
+            assert ans.failed
+            let sc = ((std.json.Value.parse(ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+            assert (sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+            let key = if partial { "edits" } else { "errors" }
+            assert (((sc.get(key) ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+            for ent in std.sys.Fs.list(tmp.path())? {
+                if ent.name.starts_with(".bedit-") {
+                    assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                    std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+                }
+            }
+        }
+
+        // 4. `.Linked` fallback filesystem (ENOSYS exchange): also verifies SHA and preserves `ext` + `.tmp.old`.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let lrej = provide { SameMtimeLinkedFallback(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert lrej.exit() == 5 && lrej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+        let kept_old = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.ends_with(".old") {
+                kept_old = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept_old
+
+        // 5. Unreadable published target during rollback fails closed as `not_restored` (exit 5).
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let rrej = provide { FailRollbackRead("a", tmp.join("b")?, std.sync.Atomic.new(false)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert rrej.exit() == 5 && rrej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "two"
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.path()}/${ent.name}")? }
+        }
+    }
+}
+
+test "rollback preserves same-size preserved-mtime overwrite on newly created files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-rb-sha-cr")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let spec = r#"[{"op":"create","file":"a","content":"two"},{"op":"replace","file":"b","old":"one","new":"two"}]"#
+
+        // 1. Atomic CLI: does NOT unlink `a`, preserves `ext`, cleans staging link, exits 5 (`not_restored`).
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let arej = provide { SameMtimeAfterPublish(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert arej.exit() == 5 && arej.errors[0].code == "not_restored"
+        assert arej.errors[0].message.contains("Not restored: a (created file could not be removed)")
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+        for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+
+        // 2. Partial CLI: does NOT unlink `a`, preserves `ext`, cleans staging link, exits 5 (`not_restored`).
+        std.sys.Fs.remove(tmp.join("a")?)?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let pout = provide { SameMtimeAfterPublish(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert !pout.ok && pout.exit == Option.Some(5u8)
+        assert pout.edits[0].code == "not_restored" && pout.errors[0].code == "not_restored" && pout.errors[0].exit == 5
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+        for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+
+        // 3. MCP `bedit_batch` (atomic & partial): preserves `ext` (NOT deleted), exits 5 (`not_restored`).
+        for partial in [false, true] {
+            std.sys.Fs.remove(tmp.join("a")?)?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+            let pflag = if partial { "\"partial\":true," } else { "" }
+            let ans = provide { SameMtimeAfterPublish(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+                respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pflag}\"edits\":[{\"op\":\"create\",\"file\":\"a\",\"content\":\"two\"},{\"op\":\"replace\",\"file\":\"b\",\"old\":\"one\",\"new\":\"two\"}]}}}")
+            }
+            assert ans.failed
+            let sc = ((std.json.Value.parse(ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+            assert (sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+            let key = if partial { "edits" } else { "errors" }
+            assert (((sc.get(key) ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+            assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+            for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+        }
+
+        // 4. Unreadable newly created target during rollback fails closed as `not_restored` (exit 5, NOT deleted).
+        std.sys.Fs.remove(tmp.join("a")?)?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let rrej = provide { FailRollbackRead("a", tmp.join("b")?, std.sync.Atomic.new(false)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert rrej.exit() == 5 && rrej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "two"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+    }
+}
