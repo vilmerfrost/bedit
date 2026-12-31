@@ -43,8 +43,9 @@ Secrets (.env, *.pem, *.key, ..), .git and links out of the root are off limits.
 
 Exit 0 done, 1 a torture check failed, 2 the request does not fit the file, 3 off limits,
 4 the file is not the version you read, 5 the disk failed. In default atomic mode, exits 2, 3 and 4
-leave every file unchanged; with --partial, valid non-conflicting sibling edits commit while failed
-entries return guarded retry_spec items.
+leave every file unchanged; under --partial, valid non-conflicting sibling edits commit and failed
+entries are returned in retry_spec (with SHA-256 guards pinned on entries targeting files modified or
+created by the batch, or entries with structural or duplicate-key conflicts).
 "#
 
 const CREATE_HELP: str = r#"Create a file atomically in place of shell redirection.

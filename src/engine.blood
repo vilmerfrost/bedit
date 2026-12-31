@@ -741,19 +741,157 @@ fn build_fresh_create_retry_overrides(new_bytes: [u8], orig_edits: Vec<u64>, ext
     }
 }
 
-fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str, u64>) -> Option<u64> needs { std.sys.Fs } {
+struct PathIdentity {
+    norm: Option<str> = .None,
+    canon: Option<str> = .None,
+    id: Option<std.sys.FileId> = .None,
+}
+
+struct CommittedTarget {
+    path: str,
+    fresh: bool,
+    pre_sha: str,
+    after_sha: str,
+}
+
+fn resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn stat_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+fn path_identity(a: Access, file: str) -> PathIdentity needs { std.sys.Fs } {
+    if file == "" { return PathIdentity {} }
+    let full = if file.starts_with("/") { file.clone() } else { child_path(a.base, file) }
+    let norm: Option<str> = try {
+        let (root, rel) = place(a, file)?
+        .Some(child_path(root, std.path.normalize(rel)))
+    } catch { Refusal { .. } => .None }
+    PathIdentity { norm, canon: resolve_opt(full), id: stat_file_id(full) }
+}
+
+fn lookup_group_for_loaded(loaded: Group, by_path: Map<str, u64>, by_canon: Map<str, u64>,
+                           by_id: Map<std.sys.FileId, u64>) -> Option<u64> needs { std.sys.Fs } {
+    if by_path.lookup(loaded.file.path) is .Some(g) { return .Some(g) }
+    if !loaded.fresh {
+        if loaded.file.stat.file_id() is .Some(fid) {
+            if by_id.lookup(fid) is .Some(g) { return .Some(g) }
+        }
+        if resolve_opt(loaded.file.path) is .Some(canon) {
+            if by_canon.lookup(canon) is .Some(g) { return .Some(g) }
+        }
+    }
+    .None
+}
+
+fn index_group(g: Group, idx: u64, mut by_path: Map<str, u64>, mut by_canon: Map<str, u64>,
+               mut by_id: Map<std.sys.FileId, u64>) needs { std.sys.Fs } {
+    by_path.insert(g.file.path.clone(), idx)
+    if !g.fresh {
+        if g.file.stat.file_id() is .Some(fid) { by_id.insert(fid, idx) }
+        if resolve_opt(g.file.path) is .Some(canon) {
+            by_canon.insert(canon, idx)
+        }
+    }
+}
+
+fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str, u64>,
+                 by_canon: Map<str, u64>, by_id: Map<std.sys.FileId, u64>) -> Option<u64> needs { std.sys.Fs } {
     if file == "" { return .None }
     if by_name.lookup(file) is .Some(g) { return .Some(g) }
-    try {
-        let (root, rel) = place(a, file)?
-        let p = child_path(root, std.path.normalize(rel))
-        by_path.lookup(p)
-    } catch { Refusal { .. } => .None }
+    let ident = path_identity(a, file)
+    if ident.norm is .Some(p) {
+        if by_path.lookup(p) is .Some(g) { return .Some(g) }
+    }
+    if ident.canon is .Some(c) {
+        if by_canon.lookup(c) is .Some(g) { return .Some(g) }
+        if by_path.lookup(c) is .Some(g) { return .Some(g) }
+    }
+    if ident.id is .Some(fid) {
+        if by_id.lookup(fid) is .Some(g) { return .Some(g) }
+    }
+    .None
+}
+
+fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: Vec<BatchEntry>,
+                               bad_idx: Vec<u64>, mut retry_overrides: Map<u64, std.json.Value>,
+                               mut retry_conflicts: Map<u64, RetryConflict>) needs { std.sys.Fs } {
+    if targets.is_empty() || bad_idx.is_empty() { return }
+    let by_path = Map.new<str, u64>()
+    let by_canon = Map.new<str, u64>()
+    let by_id = Map.new<std.sys.FileId, u64>()
+    for ti in 0..targets.len() {
+        let p = targets[ti].path
+        by_path.insert(p.clone(), ti)
+        if resolve_opt(p) is .Some(canon) { by_canon.insert(canon, ti) }
+        if stat_file_id(p) is .Some(fid) { by_id.insert(fid, ti) }
+    }
+    for idx in bad_idx {
+        if retry_overrides.contains(idx) { continue }
+        let raw = items[idx].raw
+        let matched: Vec<u64> = []
+        let seen = Set.new<u64>()
+        for raw_file in raw_file_values(raw) {
+            let ident = path_identity(a, raw_file)
+            let hit: Option<u64> = .None
+            if ident.canon is .Some(c) {
+                hit = by_canon.lookup(c)
+                if hit.is_none() { hit = by_path.lookup(c) }
+            }
+            if hit.is_none() {
+                if ident.id is .Some(fid) { hit = by_id.lookup(fid) }
+            }
+            if hit.is_none() {
+                if ident.norm is .Some(n) { hit = by_path.lookup(n) }
+            }
+            if hit is .Some(ti) {
+                if seen.insert(ti) { matched.push(ti) }
+            }
+        }
+        if matched.is_empty() { continue }
+        if matched.len() > 1 || has_duplicate_keys(raw) {
+            retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+            retry_conflicts.insert(idx, .Ambiguous)
+            continue
+        }
+        let target = targets[matched[0]]
+        if target.fresh {
+            let (adjusted, conflict) = adjust_fresh_create_retry_raw(raw, target.after_sha)
+            retry_overrides.insert(idx, adjusted)
+            if !(conflict is .None) { retry_conflicts.insert(idx, conflict) }
+        } else {
+            let guard = inspect_raw_guard(raw, target.pre_sha)
+            if !(guard is .Mismatched) {
+                retry_overrides.insert(idx, pin_pre_edit_sha(raw, guard, target.pre_sha, target.after_sha))
+                retry_conflicts.insert(idx, .Unprovable)
+            }
+        }
+    }
+}
+
+fn append_retry_conflict_notes(mut errors: Vec<Refusal>, retry_conflicts: Map<u64, RetryConflict>) {
+    if retry_conflicts.is_empty() { return }
+    for i in 0..errors.len() {
+        if retry_conflicts.lookup(errors[i].edit) is .Some(kind) {
+            let note = match kind {
+                .Overlap => ". Target span overlapped an applied edit on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                .LineBoundary => ". An applied edit merged or altered the target line boundary on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                .Unprovable => ". Target coordinates could not be proven disjoint from applied edits on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                .Ambiguous => ". Target could not be proven disjoint across duplicate JSON keys; retry_spec is pinned to a conflict sentinel sha256, so fix the entry and re-read the file before retrying",
+                .CreateConflict => ". Target file was created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
+                .None => "",
+            }
+            if note != "" { errors[i].message.push(note) }
+        }
+    }
 }
 
 fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, opt: Options,
                     mut definitions: Map<str, str>, mut errors: Vec<Refusal>, mut retry_overrides: Map<u64, std.json.Value>,
-                    mut retry_conflicts: Map<u64, RetryConflict>, mut retry_touch_counts: Map<u64, u64>) {
+                    mut retry_conflicts: Map<u64, RetryConflict>, mut retry_touch_counts: Map<u64, u64>,
+                    mut committed_targets: Vec<CommittedTarget>) {
     if g.edits.is_empty() { return }
     let src: [u8] = g.file.bytes
     let lines = Lines.of(src)
@@ -828,20 +966,25 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     let file_retries = Map.new<u64, std.json.Value>()
     let file_conflicts = Map.new<u64, RetryConflict>()
     let file_modified = false
+    let target_info: Option<CommittedTarget> = .None
     if opt.partial && !opt.dry && !remove && (g.fresh || !(std.bytes.cmp(src, bytes) is .Equal)) {
         refresh_hints(bytes, g.file.path, missed, mut errors)
         let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
+        let after_sha = digest(bytes)
         if !create {
             file_modified = true
+            target_info = .Some(CommittedTarget { path: g.file.path.clone(), fresh: false, pre_sha: pre_sha.clone(), after_sha })
             build_retry_overrides(src, g.file.path, lines, bytes, accepted_spans, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, false, mut file_retries, mut file_conflicts)
         } else if !g.fresh {
             file_modified = true
+            target_info = .Some(CommittedTarget { path: g.file.path.clone(), fresh: false, pre_sha: pre_sha.clone(), after_sha })
             let whole: Vec<Span> = [Span { from: 0, to: src.len(), text: bytes.clone() }]
             build_retry_overrides(src, g.file.path, lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, true, mut file_retries, mut file_conflicts)
         } else {
             file_modified = true
+            target_info = .Some(CommittedTarget { path: g.file.path.clone(), fresh: true, pre_sha: "", after_sha })
             build_fresh_create_retry_overrides(bytes, g.edits, g.extra_failed, accepted_edits, items,
                 mut file_retries, mut file_conflicts)
         }
@@ -851,6 +994,7 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     g.edits = accepted_edits
     try {
         record(mut tx, move g, lines, move bytes, opt, create, remove)?
+        if target_info is .Some(t) { committed_targets.push(t) }
         for idx in file_retries.keys() {
             if file_retries.lookup(idx) is .Some(v) { retry_overrides.insert(idx, v) }
             if file_modified {
@@ -872,6 +1016,8 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let groups: Vec<Group> = []
     let by_name = Map.new<str, u64>()
     let by_path = Map.new<str, u64>()
+    let by_canon = Map.new<str, u64>()
+    let by_id = Map.new<std.sys.FileId, u64>()
     let resolved_file = Map.new<u64, str>()
     let grouped = Set.new<u64>()
     for item in items {
@@ -894,9 +1040,14 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             let g = by_name.get(e.file) ?? checked
             if g == checked || e.op is .Create {
                 let loaded = group_for(a, e)?
-                g = by_path.get(loaded.file.path) ?? groups.len()
-                if g == groups.len() { by_path.insert(loaded.file.path.clone(), g); groups.push(move loaded) }
-                else if groups[g].edits.is_empty() { groups[g] = move loaded }
+                g = lookup_group_for_loaded(loaded, by_path, by_canon, by_id) ?? groups.len()
+                if g == groups.len() {
+                    index_group(loaded, g, mut by_path, mut by_canon, mut by_id)
+                    groups.push(move loaded)
+                } else if groups[g].edits.is_empty() {
+                    groups[g] = move loaded
+                    index_group(groups[g], g, mut by_path, mut by_canon, mut by_id)
+                }
                 by_name.insert(e.file.clone(), g)
             }
             if groups[g].edits.len() > 0 {
@@ -922,7 +1073,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             if grouped.contains(item.index) { continue }
             let matched = Set.new<u64>()
             for raw_file in raw_file_values(item.raw) {
-                if resolve_group(a, raw_file, by_name, by_path) is .Some(g) {
+                if resolve_group(a, raw_file, by_name, by_path, by_canon, by_id) is .Some(g) {
                     if matched.insert(g) { groups[g].extra_failed.push(item.index) }
                 }
             }
@@ -933,8 +1084,9 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let retry_overrides = Map.new<u64, std.json.Value>()
     let retry_conflicts = Map.new<u64, RetryConflict>()
     let retry_touch_counts = Map.new<u64, u64>()
+    let committed_targets: Vec<CommittedTarget> = []
     for g in move groups {
-        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
+        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts, mut committed_targets)
     }
     for idx in retry_touch_counts.keys() {
         if (retry_touch_counts.lookup(idx) ?? 0u64) > 1 {
@@ -947,21 +1099,6 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             if !retry_overrides.contains(item.index) && has_duplicate_keys(item.raw) {
                 retry_overrides.insert(item.index, pin_conflict_sentinel(item.raw))
                 retry_conflicts.insert(item.index, .Ambiguous)
-            }
-        }
-    }
-    if !retry_conflicts.is_empty() {
-        for i in 0..errors.len() {
-            if retry_conflicts.lookup(errors[i].edit) is .Some(kind) {
-                let note = match kind {
-                    .Overlap => ". Target span overlapped an applied edit on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
-                    .LineBoundary => ". An applied edit merged or altered the target line boundary on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
-                    .Unprovable => ". Target coordinates could not be proven disjoint from applied edits on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
-                    .Ambiguous => ". Target could not be proven disjoint across duplicate JSON keys; retry_spec is pinned to a conflict sentinel sha256, so fix the entry and re-read the file before retrying",
-                    .CreateConflict => ". Target file was created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
-                    .None => "",
-                }
-                if note != "" { errors[i].message.push(note) }
             }
         }
     }
@@ -983,6 +1120,10 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             fail Rejected { errors: [move r], checked }
         } }
     }
+    if !opt.dry && !committed_targets.is_empty() && !bad_idx.is_empty() {
+        resolve_post_commit_aliases(a, committed_targets, items, bad_idx, mut retry_overrides, mut retry_conflicts)
+    }
+    append_retry_conflict_notes(mut errors, retry_conflicts)
     clip_diff(mut tx)
     let Transaction { out, .. } = move tx
     let err_map = Map.new<u64, u64>()
@@ -1023,6 +1164,8 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
     let groups: Vec<Group> = []
     let by_name = Map.new<str, u64>()
     let by_path = Map.new<str, u64>()
+    let by_canon = Map.new<str, u64>()
+    let by_id = Map.new<std.sys.FileId, u64>()
     for i in 0..edits.len() {
         let e = edits[i]
         try {
@@ -1030,9 +1173,14 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
             let g = by_name.get(e.file) ?? edits.len()
             if g == edits.len() || e.op is .Create {
                 let item = group_for(a, e)?
-                g = by_path.get(item.file.path) ?? groups.len()
-                if g == groups.len() { by_path.insert(item.file.path.clone(), g); groups.push(move item) }
-                else if groups[g].edits.is_empty() { groups[g] = move item }
+                g = lookup_group_for_loaded(item, by_path, by_canon, by_id) ?? groups.len()
+                if g == groups.len() {
+                    index_group(item, g, mut by_path, mut by_canon, mut by_id)
+                    groups.push(move item)
+                } else if groups[g].edits.is_empty() {
+                    groups[g] = move item
+                    index_group(groups[g], g, mut by_path, mut by_canon, mut by_id)
+                }
                 by_name.insert(e.file.clone(), g)
             }
             if groups[g].edits.len() > 0 {

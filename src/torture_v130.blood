@@ -993,4 +993,112 @@ fn partial_batch_retry_fresh_create_and_nested_dup(mut c: Case) needs { std.sys.
     let mnd_rows2 = mcp_calls(c, "m", mnd2)?
     c.expect(mnd_rows2.len() == 1 && mnd_rows2[0].contains("sha256_mismatch"), "mcp nested dup 2: ${std.text.join(mnd_rows2, "\n")}")
     c.same("m/nd", "a")?
+
+    partial_batch_retry_aliases(mut c)?
+}
+
+/// Check 59 alias-identity regressions (CLI + MCP):
+/// 13) Dangling symlink + fresh create, existing-file symlink, and case-insensitive APFS aliases
+///     resolve canonical file identity so retry_spec pins sha256 and blocks intervening external writes with exit 4.
+fn partial_batch_retry_aliases(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let sha_a = digest("a")
+
+    // 13a. Exact Astra symlink repro (CLI): dangling `ln -s af aalias`, create `af`, lines `aalias`.
+    std.sys.Fs.symlink("af", "${c.dir}/aalias")?
+    c.put("sym_spec.json", r#"[{"op":"create","file":"af","content":"a"},{"op":"lines","file":"aalias","start":1,"end":1,"new":"A"}]"#)?
+    let sym = c.want(2, sha_a, ["batch", "sym_spec.json", "--partial", "--json"])?
+    c.same("af", "a")?
+    let sym_v = std.json.Value.parse(sym.out) ?? .Null
+    let sym_r0 = (sym_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((sym_r0.get("sha256") ?? .Null).as_str() == Option.Some(sha_a.clone()), "dangling symlink pin: ${sym_r0.encode()}")
+    c.put("sym_retry.json", (sym_v.get("retry_spec") ?? .Null).encode())?
+    c.put("af", "external")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "sym_retry.json", "--partial", "--json"])?
+    c.same("af", "external")?
+    c.put("af", "a")?
+    let _ = c.want(0, "", ["batch", "sym_retry.json", "--partial", "--json"])?
+    c.same("af", "A")?
+
+    // 13b. Exact Astra symlink repro via MCP bedit_batch.
+    std.sys.Fs.symlink("maf", "${c.dir}/m/maalias")?
+    let msym1 = rpc_call(35, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"maf","content":"a"},{"op":"lines","file":"maalias","start":1,"end":1,"new":"A"}]}"#)
+    let msym_rows1 = mcp_calls(c, "m", msym1)?
+    c.expect(msym_rows1.len() == 1 && msym_rows1[0].contains(sha_a), "mcp dangling symlink 1: ${std.text.join(msym_rows1, "\n")}")
+    if c.wrong != "" { return }
+    c.same("m/maf", "a")?
+    let msym_sc = ((std.json.Value.parse(msym_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let msym_retry = (msym_sc.get("retry_spec") ?? .Null).encode()
+    c.put("m/maf", "external")?
+    let msym_ext = rpc_call(36, "bedit_batch", "{\"partial\":true,\"edits\":$msym_retry}")
+    let msym_rows_ext = mcp_calls(c, "m", msym_ext)?
+    c.expect(msym_rows_ext.len() == 1 && msym_rows_ext[0].contains("sha256_mismatch"), "mcp dangling symlink ext: ${std.text.join(msym_rows_ext, "\n")}")
+    c.same("m/maf", "external")?
+    c.put("m/maf", "a")?
+    let msym_ok = rpc_call(37, "bedit_batch", "{\"partial\":true,\"edits\":$msym_retry}")
+    let msym_rows_ok = mcp_calls(c, "m", msym_ok)?
+    c.expect(msym_rows_ok.len() == 1 && msym_rows_ok[0].contains("\"isError\":false"), "mcp dangling symlink ok: ${std.text.join(msym_rows_ok, "\n")}")
+    c.same("m/maf", "A")?
+
+    // 13c. Existing-file symlink: modify `esym`, fail sibling `esym_link` -> remap + pin after_sha (CLI + MCP).
+    let orig = "one\ntwo\nthree\nfour\n"
+    let after_ins = "one\nadded\ntwo\nthree\nfour\n"
+    let after_sha = digest(after_ins)
+    c.put("esym", orig)?
+    std.sys.Fs.symlink("esym", "${c.dir}/esym_link")?
+    c.put("esym_spec.json", r#"[{"file":"esym","op":"insert","start":2,"new":"added"},{"file":"esym_link","op":"lines","start":3,"end":3,"new":"THREE","typo":1}]"#)?
+    let esym = c.want(2, after_sha, ["batch", "esym_spec.json", "--partial", "--json"])?
+    c.same("esym", after_ins)?
+    let esym_v = std.json.Value.parse(esym.out) ?? .Null
+    let esym_r0 = (esym_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((esym_r0.get("start") ?? .Null).as_u64() == Option.Some(4u64) && (esym_r0.get("sha256") ?? .Null).as_str() == Option.Some(after_sha.clone()), "existing symlink pin: ${esym_r0.encode()}")
+    c.put("esym_retry.json", (esym_v.get("retry_spec") ?? .Null).encode().replace(",\"typo\":1", ""))?
+    c.put("esym", "external\n")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "esym_retry.json", "--json"])?
+    c.same("esym", "external\n")?
+
+    c.put("m/esym", orig)?
+    std.sys.Fs.symlink("esym", "${c.dir}/m/esym_link")?
+    let mesym1 = rpc_call(38, "bedit_batch", r#"{"partial":true,"edits":[{"file":"esym","op":"insert","start":2,"new":"added"},{"file":"esym_link","op":"lines","start":3,"end":3,"new":"THREE","typo":1}]}"#)
+    let mesym_rows1 = mcp_calls(c, "m", mesym1)?
+    c.expect(mesym_rows1.len() == 1 && mesym_rows1[0].contains("\"start\":4") && mesym_rows1[0].contains(after_sha), "mcp existing symlink 1: ${std.text.join(mesym_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mesym_sc = ((std.json.Value.parse(mesym_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mesym_fixed = (mesym_sc.get("retry_spec") ?? .Null).encode().replace(",\"typo\":1", "")
+    c.put("m/esym", "external\n")?
+    let mesym_ext = rpc_call(39, "bedit_batch", "{\"partial\":true,\"edits\":$mesym_fixed}")
+    let mesym_rows_ext = mcp_calls(c, "m", mesym_ext)?
+    c.expect(mesym_rows_ext.len() == 1 && mesym_rows_ext[0].contains("sha256_mismatch"), "mcp existing symlink ext: ${std.text.join(mesym_rows_ext, "\n")}")
+    c.same("m/esym", "external\n")?
+
+    // 13d. Case-insensitive APFS repro (CLI + MCP): create `cf`, failed `lines CF` -> pins sha_a on case-insensitive FS.
+    c.put("ci_probe", "x")?
+    let case_insensitive = stat_file_id("${c.dir}/ci_probe").is_some() &&
+        stat_file_id("${c.dir}/ci_probe") == stat_file_id("${c.dir}/CI_PROBE")
+    if case_insensitive {
+        c.put("ci_spec.json", r#"[{"op":"create","file":"cf","content":"a"},{"op":"lines","file":"CF","start":1,"end":1,"new":"A"}]"#)?
+        let ci = c.want(2, sha_a, ["batch", "ci_spec.json", "--partial", "--json"])?
+        c.same("cf", "a")?
+        let ci_v = std.json.Value.parse(ci.out) ?? .Null
+        let ci_r0 = (ci_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+        c.expect((ci_r0.get("sha256") ?? .Null).as_str() == Option.Some(sha_a.clone()), "case alias pin: ${ci_r0.encode()}")
+        c.put("ci_retry.json", (ci_v.get("retry_spec") ?? .Null).encode())?
+        c.put("cf", "external")?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "ci_retry.json", "--partial", "--json"])?
+        c.same("cf", "external")?
+        c.put("cf", "a")?
+        let _ = c.want(0, "", ["batch", "ci_retry.json", "--partial", "--json"])?
+        c.same("cf", "A")?
+
+        let mci1 = rpc_call(40, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"mcf","content":"a"},{"op":"lines","file":"MCF","start":1,"end":1,"new":"A"}]}"#)
+        let mci_rows1 = mcp_calls(c, "m", mci1)?
+        c.expect(mci_rows1.len() == 1 && mci_rows1[0].contains(sha_a), "mcp case alias 1: ${std.text.join(mci_rows1, "\n")}")
+        if c.wrong != "" { return }
+        let mci_sc = ((std.json.Value.parse(mci_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mci_retry = (mci_sc.get("retry_spec") ?? .Null).encode()
+        c.put("m/mcf", "external")?
+        let mci_ext = rpc_call(41, "bedit_batch", "{\"partial\":true,\"edits\":$mci_retry}")
+        let mci_rows_ext = mcp_calls(c, "m", mci_ext)?
+        c.expect(mci_rows_ext.len() == 1 && mci_rows_ext[0].contains("sha256_mismatch"), "mcp case alias ext: ${std.text.join(mci_rows_ext, "\n")}")
+        c.same("m/mcf", "external")?
+    }
 }
