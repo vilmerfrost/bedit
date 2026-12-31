@@ -213,32 +213,67 @@ fn swap_in(f: Folder, mut s: Staged, file: Loaded, strict: bool) needs { std.sys
 
 fn remove_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { path: _, kind } => kind is .NotFound } }
 
-/// Puts one original back. False when it could not: then the original stays at its other name.
-fn restore_in(f: Folder, s: Staged) -> bool needs { std.sys.Fs } {
+enum RestoreOutcome {
+    /// Target is back to its pre-transaction state (or was never changed) and staging files are gone.
+    Restored,
+    /// Target is back to its pre-transaction state (or was never changed), but staging files could not be unlinked.
+    Leftover { paths: Vec<str> },
+    /// Target was already modified and could not be restored; `detail` names the file and where any displaced original lives.
+    NotRestored { detail: str },
+}
+
+/// Puts one original back, distinguishing untouched staging files from already-exchanged targets
+/// whose displaced original must be preserved.
+fn restore_in(f: Folder, s: Staged) -> RestoreOutcome needs { std.sys.Fs } {
     let target = "${f.path}/${s.name}"
     let temp = "${f.path}/${s.temp}"
     match s.stage {
-        .Skipped => true,
-        .Written => remove_quiet(temp),
+        .Skipped => .Restored,
+        .Written => {
+            if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
+        },
         .Published => {
             let removed = stands(target, s.new) && remove_quiet(target)
-            remove_quiet(temp) && removed
+            let temp_gone = remove_quiet(temp)
+            if removed {
+                if temp_gone { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
+            } else if temp_gone {
+                .NotRestored { detail: "${s.shown} (created file could not be removed)" }
+            } else {
+                .NotRestored { detail: "${s.shown} (created file could not be removed; staging link at ${s.dir}/${s.temp})" }
+            }
         },
         .Removed => {
-            try { std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target))?; remove_quiet(temp) }
+            let linked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target))?; true }
             catch { std.sys.IoError { .. } => false }
+            if !linked { return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" } }
+            if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
         },
         .Exchanged => {
-            // Someone who wrote after the exchange keeps that work.
-            if !stands(target, s.new) { return false }
+            // Someone who wrote after the exchange keeps that work; the displaced original stays in temp.
+            if !stands(target, s.new) {
+                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
+            }
             let back = try { std.sys.Fs.exchange(temp, target)?; true } catch { std.sys.IoError { .. } => false }
-            back && remove_quiet(temp)
+            if !back {
+                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
+            }
+            // After exchanging back, target holds the original again and temp holds the rejected new bytes.
+            if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
         },
         .Linked => {
             // Before the rename the target is still the original.
-            if stands(target, s.old) { return remove_quiet("$temp.old") && remove_quiet(temp) }
-            if !stands(target, s.new) { return false }
-            try { std.sys.Fs.rename("$temp.old", target)?; true } catch { std.sys.IoError { .. } => false }
+            if stands(target, s.old) {
+                let leftover: Vec<str> = []
+                if !remove_quiet("$temp.old") { leftover.push("${s.dir}/${s.temp}.old") }
+                if !remove_quiet(temp) { leftover.push("${s.dir}/${s.temp}") }
+                return if leftover.is_empty() { .Restored } else { .Leftover { paths: leftover } }
+            }
+            if !stands(target, s.new) {
+                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
+            }
+            let back = try { std.sys.Fs.rename("$temp.old", target)?; true } catch { std.sys.IoError { .. } => false }
+            if back { .Restored } else { .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" } }
         },
     }
 }
@@ -285,15 +320,32 @@ fn lock_folders(changes: Vec<Change>, mut slots: Vec<u64>, mut at: u64) -> Vec<F
 
 fn release(move held: Vec<Folder>) needs { std.sys.Fs } { held.drain_with { move f => leave(move f) } }
 
-/// Takes everything back, the last exchange first.
-fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusal) needs { std.sys.Fs } {
+/// Takes everything back, the last exchange first. Records any already-modified change index
+/// that could not be restored in `not_restored`, and reports unlinked staging files separately
+/// without ever mislabeling rejected staged bytes as an original.
+fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusal,
+        mut not_restored: Map<u64, str>) needs { std.sys.Fs } {
     let stuck: Vec<str> = []
+    let leftovers: Vec<str> = []
     for back in 1..=staged.len() {
         let i = staged.len() - back
         let s = staged[i]
-        if !restore_in(held[slots[i]], s) { stuck.push("${s.shown} (original in ${s.dir}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }})") }
+        match restore_in(held[slots[i]], s) {
+            .Restored => {},
+            .Leftover { paths } => {
+                for p in move paths { leftovers.push(move p) }
+            },
+            .NotRestored { detail } => {
+                stuck.push(detail.clone())
+                not_restored.insert(i, detail)
+            },
+        }
     }
     if stuck.len() > 0 { why.code = "io"; why.message.push(". Not restored: ${std.text.join(stuck, ", ")}") }
+    if leftovers.len() > 0 {
+        let label = if leftovers.len() == 1 { "Leftover staging file" } else { "Leftover staging files" }
+        why.message.push(". $label (target unchanged): ${std.text.join(leftovers, ", ")}")
+    }
 }
 
 /// Writes every change, or fails with the disk as it was. `at` tells which change failed.
@@ -317,7 +369,7 @@ pub fn commit(changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clo
             else if c.remove { withdraw(held[k], mut staged[i], c.file)? }
             else { swap_in(held[k], mut staged[i], c.file, c.strict)? }
         }
-    } catch { e => { undo(held, slots, staged, mut e); fail e } }
+    } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, mut e, mut nr); fail e } }
     for i in 0..staged.len() {
         let s = staged[i]
         let _ = remove_quiet("${held[slots[i]].path}/${s.temp}${if s.stage is .Linked { ".old" } else { "" }}")
@@ -349,7 +401,8 @@ fn commit_all(mut changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys
 /// or fresh `publish` `EEXIST`), skipping only the colliding entry without clobbering or rolling
 /// back earlier valid commits. Non-collision errors still roll back every change atomically.
 fn commit_partial(mut changes: Vec<Change>, mut at: u64,
-                  mut skipped: Set<u64>, mut skipped_edits: Set<u64>, mut errors: Vec<Refusal>)
+                  mut skipped: Set<u64>, mut skipped_edits: Set<u64>, mut errors: Vec<Refusal>,
+                  mut not_restored: Map<u64, str>)
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
     let made: Vec<Made> = []
     errdefer {
@@ -434,7 +487,7 @@ fn commit_partial(mut changes: Vec<Change>, mut at: u64,
                 if stat_file_id(c.file.path) is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
             }
         }
-    } catch { e => { undo(held, slots, staged, mut e); fail e } }
+    } catch { e => { undo(held, slots, staged, mut e, mut not_restored); fail e } }
     for i in 0..staged.len() {
         let s = staged[i]
         if s.stage is .Skipped { continue }

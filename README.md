@@ -404,7 +404,7 @@ Use `--root` when needed to reselect the original root.
 | 2 | Bad flag, invalid receipt, syntax or match count, overlapping edits, file-vs-directory path conflict (`parent_is_file`, `is_directory`), rolled back by a commit failure (`rolled_back`), missing parent, file already exists, invalid text or size, failed match, ambiguous definition, rename collision, uncertain place in a rename, import conflict or import still in use, missing value for a new parameter, declaration that the target of a move has already, mirror without the text, failed byte proof, unknown or damaged scratch handle, missing file or line, read-only file or folder |
 | 3 | A secret, `.git`, outside the allowed roots, a forbidden link or a non-regular file |
 | 4 | The file contents or required mode have changed |
-| 5 | The disk failed. The message names any file that could not be put back and where its original is. |
+| 5 | The disk failed or rollback could not restore an already-modified file (`not_restored`). The message names any file that could not be put back and where its original is, and reports unexchanged leftover staging files separately with their targets unchanged. |
 
 In default atomic mode, exits `2`, `3`, and `4` leave every file unchanged. Under `--partial` (or MCP `partial: true`), valid non-conflicting sibling edits commit and failed entries are returned in `retry_spec` (with pre-image or post-edit SHA-256 guards pinned on failed modify and overwrite-create entries, and a conflict sentinel SHA-256 on absent targets or structural/duplicate-key conflicts).
 
@@ -494,7 +494,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (131 tests), then `./bedit torture-check --all` (59 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (134 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

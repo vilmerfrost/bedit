@@ -102,7 +102,9 @@ fn report_partial_errors(o: Outcome) -> str {
     }
     if o.errors.len() > MAX_SHOWN { out.push("bedit: ${o.errors.len() - MAX_SHOWN} more errors\n") }
     if checked > 0 && o.errors.len() > 0 {
+        let incomplete = for e in o.errors { if e.code == "not_restored" { break true } } else { false }
         if applied > 0 { out.push("bedit: ${o.errors.len()} of $checked edits failed ($applied applied); see retry_spec\n") }
+        else if incomplete { out.push("bedit: ${o.errors.len()} of $checked edits failed; rollback incomplete — inspect un-restored files before retrying\n") }
         else { out.push("bedit: ${o.errors.len()} of $checked edits failed, so nothing was written\n") }
     }
     out

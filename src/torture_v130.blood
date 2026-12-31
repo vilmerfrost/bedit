@@ -376,7 +376,7 @@ fn new_tools(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
 
 /// Check 59: atomic batch diagnostics, --partial / --continue-on-error CLI + retry_spec,
 /// same-file partial safety (no line-shift corruption), partial undo, and MCP bedit_batch partial: true.
-fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     c.put("a.txt", "alpha\n")?
     c.put("b.txt", "beta value = 1\n")?
     c.put("c.txt", "gamma\n")?
@@ -500,6 +500,7 @@ fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.P
 
     partial_batch_retry_safety(mut c)?
     partial_batch_commit_rollback_and_mixed_overwrite(mut c)?
+    partial_batch_stress9_regressions(mut c)?
     c.clean(".")?
     c.clean("m")?
 }
@@ -2183,4 +2184,221 @@ priv fn partial_batch_commit_rollback_and_mixed_overwrite(mut c: Case) needs { s
     let mow_l_sc = ((std.json.Value.parse(mow_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
     c.expect((mow_d_sc.get("retry_spec") ?? .Null).encode() == (mow_l_sc.get("retry_spec") ?? .Null).encode(), "cs8 mow dry==live")
     c.expect((((mow_l_sc.get("retry_spec") ?? .Null).at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs8 mow sentinel")
+}
+
+/// Fault-injection layer modeling EACCES during commit and rollback (works identically with
+/// pinned folder paths on macOS `/.vol/...` and Linux `/proc/self/fd/...`):
+/// - fails exchange `fail_exch` with `EACCES` (and subsequent restore exchanges if `fail_restore`),
+/// - fails `.bedit-` temp unlink number `fail_rem_at` after `fail_exch` (pass `99` to never fail remove).
+layer LockedDirAfter(fail_exch: u64, fail_restore: bool, fail_rem_at: u64,
+                     exch_calls: std.sync.Atomic<u64>, rem_calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let n = exch_calls.fetch_add(1, .Relaxed)
+        if n == fail_exch || (fail_restore && n > fail_exch) { fail std.sys.io_of(std.os.EACCES, to) }
+        std.sys.Fs.exchange(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if exch_calls.load(.Relaxed) > fail_exch && path.contains(".bedit-") {
+            if rem_calls.fetch_add(1, .Relaxed) == fail_rem_at {
+                fail std.sys.io_of(std.os.EACCES, path)
+            }
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Fault-injection layer that externally creates `exists_path` before publication, then on
+/// exchange `fail_at` externally overwrites `victim_path` and fails the exchange with `EIO`.
+layer ExternalRollbackInterference(victim_path: str, exists_path: str, fail_at: u64,
+                                   calls: std.sync.Atomic<u64>, made_exists: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if exists_path != "" && !made_exists.swap(true, .Relaxed) {
+            std.sys.Fs.write_atomic(exists_path, "pre_existing\n")?
+        }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if calls.fetch_add(1, .Relaxed) == fail_at {
+            std.sys.Fs.write_atomic(victim_path, "external_work\n")?
+            fail std.sys.io_of(std.os.EIO, to)
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+/// Spawns `argv` (with optional `stdin_text`) while an external writer creates `late_rel` during
+/// the planning window of a 30 MiB sibling file, retrying with short delays until `late_rel`
+/// fails planning with `no_such_file` while existing on disk before `bedit` exits.
+priv fn run_midplan_toctou_race(c: Case, late_rel: str, argv: Vec<str>, stdin_text: str)
+    -> Ran needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let delays_ms: [i64; 3] = [15, 35, 75]
+    let last = Ran { code: 255, out: "", err: "" }
+    let late_full = "${c.dir}/$late_rel"
+    for ms in delays_ms {
+        let _ = remove_quiet(late_full)
+        let cmd = std.sys.argv_command(argv)
+        cmd.cwd = c.dir.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let write_err: Option<std.sys.IoError> = try {
+            if stdin_text != "" { child.write_all(std.bytes.of_str(stdin_text))? }
+            child.close_stdin()
+            std.sys.Clock.sleep(std.time.millis(ms))
+            std.sys.Fs.write_atomic(late_full, "external\n")?
+            .None
+        } catch { e => .Some(e) }
+        if write_err is .Some(e) {
+            child.abort()
+            fail e
+        }
+        let o = child.close()?
+        last = Ran { code: if o.status is .Code { code } { code } else { 255 }, out: o.stdout.clone(), err: o.stderr.clone() }
+        if last.out.contains("no_such_file") { return last }
+    }
+    last
+}
+
+/// Check 59 Cold Stress #9 regressions (CLI + MCP):
+/// 27) TOCTOU external file created during 30 MiB sibling batch planning never adopted into
+///     `retry_spec`: pins `CONFLICT_SENTINEL_SHA` so replay exits 4 preserving `external\n`.
+/// 28) `0555` target directory before exchange never labels rejected staged `.tmp` bytes as
+///     `(original in ...)` or `Not restored`, while a truly exchanged restore failure does.
+/// 29) Externally modified already-exchanged file during rollback reports `not_restored` (exit 5,
+///     NEVER `rolled_back`) with displaced original path and preserves earlier `commit_errors`.
+priv fn partial_batch_stress9_regressions(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    // 27a. Stress #9 P1 #1 (CLI): 30 MiB `cs9_slow` + external creation of `cs9_late` during planning.
+    let line = "${std.text.repeat("a", 1023)}\n"
+    let chunk = std.text.repeat(line, 1024)
+    let big_buf = std.bytes.Bytes.new()
+    for _ in 0..30 { big_buf.push_str(chunk) }
+    big_buf.push_str("OLD_TAIL\n")
+    std.sys.Fs.write_atomic("${c.dir}/cs9_slow", big_buf)?
+    c.put("cs9_toctou.json", r#"[{"op":"lines","file":"cs9_late","start":1,"end":1,"new":"REPLACEMENT"},{"op":"replace","file":"cs9_slow","old":"OLD_TAIL","new":"NEW_TAIL"}]"#)?
+    let r1 = run_midplan_toctou_race(c, "cs9_late", [c.exe.clone(), "batch", "cs9_toctou.json", "--partial", "--json"], "")?
+    c.expect(r1.code == 2 && r1.out.contains("no_such_file"), "cs9 p1 cli exit: ${r1.code} ${r1.out} ${r1.err}")
+    let r1v = std.json.Value.parse(r1.out) ?? .Null
+    let r1r = r1v.get("retry_spec") ?? .Null
+    c.expect(r1r.len() == 1 && ((r1r.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs9 p1 cli sentinel: ${r1r.encode()}")
+    c.same("cs9_late", "external\n")?
+    c.put("cs9_toctou_retry.json", r1r.encode())?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs9_toctou_retry.json", "--partial", "--json"])?
+    c.same("cs9_late", "external\n")?
+
+    // 27b. Stress #9 P1 #1 (live MCP): 30 MiB `m/cs9_slow` + external creation of `m/cs9_late`.
+    std.sys.Fs.write_atomic("${c.dir}/m/cs9_slow", big_buf)?
+    let m1_req = "${rpc_call(93, "bedit_batch", r#"{"partial":true,"edits":[{"op":"lines","file":"cs9_late","start":1,"end":1,"new":"REPLACEMENT"},{"op":"replace","file":"cs9_slow","old":"OLD_TAIL","new":"NEW_TAIL"}]}"#)}\n"
+    let mr1 = run_midplan_toctou_race(c, "m/cs9_late", [c.exe.clone(), "mcp", "--root", "m"], m1_req)?
+    let mr1_sc = ((std.json.Value.parse(mr1.out.trim()) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mr1_r = mr1_sc.get("retry_spec") ?? .Null
+    c.expect(mr1_r.len() == 1 && ((mr1_r.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs9 p1 mcp sentinel: ${mr1.out}")
+    c.same("m/cs9_late", "external\n")?
+    let mr1_rep = mcp_calls(c, "m", rpc_call(94, "bedit_batch", "{\"partial\":true,\"edits\":${mr1_r.encode()}}"))?
+    c.expect(mr1_rep.len() == 1 && mr1_rep[0].contains("sha256_mismatch") && mr1_rep[0].contains("\"ok_indices\":[]"), "cs9 p1 mcp replay: ${std.text.join(mr1_rep, "\n")}")
+    c.same("m/cs9_late", "external\n")?
+    let _ = remove_quiet("${c.dir}/cs9_slow")
+    let _ = remove_quiet("${c.dir}/m/cs9_slow")
+
+    // 28. Stress #9 P1 #2: unexchanged `.Written` staged file in EACCES directory never mislabeled as original
+    //     (checked across CLI & MCP via LockedDirAfter, plus real `chmod 0555` subprocess when non-root).
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "cs9 access"); return }
+    c.put("cs9_a", "old a\n")?
+    c.put("cs9_end/z", "old extra\n")?
+    let p2_spec = r#"[{"op":"replace","file":"cs9_a","old":"old a","new":"new A"},{"op":"replace","file":"cs9_end/z","old":"old extra","new":"new EXTRA"}]"#
+    let p2_out_opt: Option<Outcome> = provide { LockedDirAfter(1, false, 0, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) } {
+        try { .Some(execute_batch(a, parse_batch_items(p2_spec) ?? [], Options { partial: true })?) } catch { Rejected { .. } => .None }
+    }
+    let .Some(p2_out) = p2_out_opt else { c.expect(false, "cs9 p2 failed"); return }
+    c.expect(p2_out.exit == Option.Some(5u8) && p2_out.errors.len() == 2, "cs9 p2 exit/len")
+    c.expect(p2_out.errors[0].code == "rolled_back" && p2_out.errors[1].code == "io", "cs9 p2 codes")
+    c.expect(!p2_out.errors[1].message.contains("Not restored") && !p2_out.errors[1].message.contains("(original in "), "cs9 p2 mislabeled: ${p2_out.errors[1].message}")
+    c.expect(p2_out.errors[1].message.contains("Leftover staging file (target unchanged):"), "cs9 p2 leftover note: ${p2_out.errors[1].message}")
+    c.same("cs9_a", "old a\n")?
+    c.same("cs9_end/z", "old extra\n")?
+    for ent in std.sys.Fs.list("${c.dir}/cs9_end")? {
+        if ent.name.starts_with(".bedit-") {
+            c.same("cs9_end/${ent.name}", "new EXTRA\n")?
+            std.sys.Fs.remove("${c.dir}/cs9_end/${ent.name}")?
+        }
+    }
+
+    // Real non-root subprocess chmod 0555 check on `cs9_end` while a 12 MiB sibling stages.
+    let is_root = c.command(["/usr/bin/id", "-u"], [])?.out.trim() == "0"
+    if !is_root {
+        let mid_buf = std.bytes.Bytes.new()
+        for _ in 0..12 { mid_buf.push_str(chunk) }
+        mid_buf.push_str("OLD_MID\n")
+        std.sys.Fs.write_atomic("${c.dir}/cs9_mid", mid_buf)?
+        c.put("cs9_chmod.json", r#"[{"op":"replace","file":"cs9_a","old":"old a","new":"new A"},{"op":"replace","file":"cs9_end/z","old":"old extra","new":"new EXTRA"},{"op":"replace","file":"cs9_mid","old":"OLD_MID","new":"NEW_MID"}]"#)?
+        let cmd = std.sys.argv_command([c.exe.clone(), "batch", "cs9_chmod.json", "--partial", "--json"])
+        cmd.cwd = c.dir.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        child.close_stdin()
+        let locked_end = for _ in 0..4000 {
+            let has_tmp = for ent in (std.sys.Fs.list("${c.dir}/cs9_end") ?? []) {
+                if ent.name.starts_with(".bedit-") { break true }
+            } else { false }
+            if has_tmp {
+                let _ = try { let _ = c.command(["/bin/chmod", "555", "cs9_end"], [])?; true } catch { std.sys.IoError { .. } => false }
+                break true
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else { false }
+        let o = child.close()?
+        let _ = c.command(["/bin/chmod", "755", "cs9_end"], [])?
+        let out_s = o.stdout.clone()
+        if locked_end && c.see("cs9_end/z")? == "old extra\n" {
+            c.expect(!out_s.contains("Not restored: cs9_end/z") && !out_s.contains("(original in "), "cs9 chmod mislabeled: $out_s")
+            c.expect(out_s.contains("Leftover staging file (target unchanged):"), "cs9 chmod leftover: $out_s")
+        }
+        for ent in std.sys.Fs.list("${c.dir}/cs9_end")? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/cs9_end/${ent.name}")? }
+        }
+        let _ = remove_quiet("${c.dir}/cs9_mid")
+    }
+
+    // 29. Stress #9 P2 + Bonus QA note: externally modified already-exchanged file during rollback
+    //     reports `not_restored` (exit 5, NEVER `rolled_back`) and preserves earlier `exists` error (CLI + MCP).
+    c.put("cs9_p2a", "old a\n")?
+    c.put("cs9_p2b", "old b\n")?
+    c.put("cs9_p2c", "old c\n")?
+    let p3_spec = r#"[{"op":"replace","file":"cs9_p2a","old":"old a","new":"new A"},{"op":"replace","file":"cs9_p2b","old":"old b","new":"new B"},{"op":"create","file":"cs9_ext","content":"mine\n"},{"op":"replace","file":"cs9_p2c","old":"old c","new":"new C"}]"#
+    let p3_opt: Option<Outcome> = provide { ExternalRollbackInterference("${c.dir}/cs9_p2a", "${c.dir}/cs9_ext", 2, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false)) } {
+        try { .Some(execute_batch(a, parse_batch_items(p3_spec) ?? [], Options { partial: true })?) } catch { Rejected { .. } => .None }
+    }
+    let .Some(p3) = p3_opt else { c.expect(false, "cs9 p3 failed"); return }
+    c.expect(p3.exit == Option.Some(5u8) && p3.edits.len() == 4 && p3.errors.len() == 4, "cs9 p3 counts")
+    c.expect(p3.edits[0].code == "not_restored" && p3.errors[0].code == "not_restored" && p3.errors[0].exit == 5, "cs9 p3 edit0 not_restored")
+    c.expect(p3.errors[0].message.contains("cs9_p2a (original in ") && !p3.errors[0].message.contains("rolled back"), "cs9 p3 edit0 msg")
+    c.expect(p3.edits[1].code == "rolled_back" && p3.edits[2].code == "exists" && p3.edits[3].code == "io", "cs9 p3 sibling codes")
+    c.same("cs9_p2a", "external_work\n")?
+    c.same("cs9_p2b", "old b\n")?
+    c.same("cs9_ext", "pre_existing\n")?
+    c.same("cs9_p2c", "old c\n")?
+    for ent in std.sys.Fs.list(c.dir)? {
+        if ent.name.starts_with(".bedit-") {
+            c.same(ent.name, "old a\n")?
+            std.sys.Fs.remove("${c.dir}/${ent.name}")?
+        }
+    }
+
+    // MCP path for P2 + preserved `exists` commit error.
+    c.put("cs9_mp2a", "old a\n")?
+    c.put("cs9_mp2b", "old b\n")?
+    c.put("cs9_mp2c", "old c\n")?
+    let mp3 = provide { ExternalRollbackInterference("${c.dir}/cs9_mp2a", "${c.dir}/cs9_mext", 2, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false)) } {
+        respond(a, r#"{"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"replace","file":"cs9_mp2a","old":"old a","new":"new A"},{"op":"replace","file":"cs9_mp2b","old":"old b","new":"new B"},{"op":"create","file":"cs9_mext","content":"mine\n"},{"op":"replace","file":"cs9_mp2c","old":"old c","new":"new C"}]}}}"#)
+    }
+    let mp3_sc = ((std.json.Value.parse(mp3.text) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mp3_e = mp3_sc.get("edits") ?? .Null
+    c.expect((mp3_sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64), "cs9 mp3 exit: ${mp3.text}")
+    c.expect(((mp3_e.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored"), "cs9 mp3 edit0: ${mp3.text}")
+    c.expect(((mp3_e.at(1) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("rolled_back"), "cs9 mp3 edit1")
+    c.expect(((mp3_e.at(2) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("exists"), "cs9 mp3 edit2")
+    c.expect(((mp3_e.at(3) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("io"), "cs9 mp3 edit3")
+    for ent in std.sys.Fs.list(c.dir)? {
+        if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/${ent.name}")? }
+    }
 }

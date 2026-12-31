@@ -1508,7 +1508,7 @@ test "partial batch existing file aliases unify and pin retry_spec" {
         let hitems = parse_batch_items(r#"[{"op":"lines","file":"hlink","start":1,"end":1,"new":"A"}]"#)?
         let hov = Map.new<u64, std.json.Value>()
         let hconf = Map.new<u64, RetryConflict>()
-        resolve_post_commit_aliases(a, [CommittedTarget { path: hf_path, fresh: true, pre_sha: "", after_sha: digest("a") }], hitems, [0u64], mut hov, mut hconf)
+        resolve_post_commit_aliases(a, [CommittedTarget { path: hf_path, fresh: true, pre_sha: "", after_sha: digest("a") }], hitems, [0u64], Set.new<u64>(), mut hov, mut hconf)
         let .Some(hval) = hov.lookup(0u64) else { assert false; return }
         assert (hval.get("sha256") ?? .Null).as_str() == Option.Some(digest("a"))
         let hlive = execute_batch(a, parse_batch_items(r#"[{"op":"lines","file":"hf","start":1,"end":1,"new":"A"}]"#)?, Options { partial: true })?
@@ -3122,5 +3122,255 @@ test "mixed batch malformed overwrite pins conflict sentinel even under dry-run"
         let m_retry = m_live_sc.get("retry_spec") ?? .Null
         assert (m_dry_sc.get("retry_spec") ?? .Null).encode() == m_retry.encode()
         assert ((m_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+    }
+}
+
+/// Fault-injection layer that externally creates `create_path` with `content` the first time
+/// `stat` inspects a path ending with `trigger_suffix` (modeling external creation while a
+/// large sibling file is being read/planned).
+layer MidPlanCreate(trigger_suffix: str, create_path: str, content: str, fired: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with(trigger_suffix) && !fired.swap(true, .Relaxed) {
+            let dir = std.path.parent(create_path) ?? ""
+            if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Fs.write_atomic(create_path, content)?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "TOCTOU external file created during batch planning never adopted into retry_spec" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-toctou-plan")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.make_dir_all(tmp.join("slow_dir")?)?
+        std.sys.Fs.write_atomic(tmp.join("slow_dir/slow")?, "old\n")?
+
+        // 1. CLI path: [0] lines on missing `late`, [1] replace on `slow_dir/slow` triggers creation of `late`.
+        let late_path = tmp.join("late")?
+        let spec = r#"[{"op":"lines","file":"late","start":1,"end":1,"new":"REPLACEMENT"},{"op":"replace","file":"slow_dir/slow","old":"old","new":"new"}]"#
+        let out = provide { MidPlanCreate("/slow_dir", late_path.clone(), "external\n", std.sync.Atomic.new(false)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert std.sys.Fs.exists(late_path)?
+        assert !out.ok && out.applied == Option.Some(1u64) && out.failed == Option.Some(1u64)
+        assert out.ok_indices == Option.Some([1u64]) && out.failed_indices == Option.Some([0u64])
+        assert out.errors.len() == 1 && out.errors[0].code == "no_such_file"
+        assert std.sys.Fs.read_text(tmp.join("slow_dir/slow")?)? == "new\n"
+        assert std.sys.Fs.read_text(late_path)? == "external\n"
+        let .Some(retry) = out.retry_spec else { assert false; return }
+        assert retry.len() == 1
+        assert (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        // Replaying retry_spec must exit 4 (sha256_mismatch) and preserve `external\n`.
+        let rep = execute_batch(a, parse_batch_items(std.json.encode(retry))?, Options { partial: true })?
+        assert !rep.ok && rep.exit == Option.Some(4u8) && rep.ok_indices == Option.Some([])
+        assert rep.errors[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(late_path)? == "external\n"
+
+        // 2. MCP path: identical TOCTOU guard via bedit_batch partial: true.
+        std.sys.Fs.write_atomic(tmp.join("slow_dir/slow")?, "old\n")?
+        let ml_path = tmp.join("m_late")?
+        let m_ans = provide { MidPlanCreate("/slow_dir", ml_path.clone(), "external\n", std.sync.Atomic.new(false)) } {
+            respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"lines","file":"m_late","start":1,"end":1,"new":"REPLACEMENT"},{"op":"replace","file":"slow_dir/slow","old":"old","new":"new"}]}}}"#)
+        }
+        assert std.sys.Fs.exists(ml_path)? && m_ans.failed
+        let m_sc = ((std.json.Value.parse(m_ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m_retry = m_sc.get("retry_spec") ?? .Null
+        assert m_retry.len() == 1 && ((m_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let m_rep = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":${m_retry.encode()}}}}")
+        assert m_rep.failed && m_rep.text.contains("sha256_mismatch") && m_rep.text.contains("\"ok_indices\":[]")
+        assert std.sys.Fs.read_text(ml_path)? == "external\n"
+
+        // 3. Even if a later edit [2] in the same batch reads the externally created `late2`,
+        //    edit [0] (which observed `late2` absent) still pins CONFLICT_SENTINEL_SHA.
+        std.sys.Fs.write_atomic(tmp.join("slow_dir/slow")?, "old\n")?
+        let l2_path = tmp.join("late2")?
+        let spec2 = r#"[{"op":"lines","file":"late2","start":1,"end":1,"new":"REPLACEMENT"},{"op":"replace","file":"slow_dir/slow","old":"old","new":"new"},{"op":"replace","file":"late2","old":"external","new":"EDITED"}]"#
+        let out2 = provide { MidPlanCreate("/slow_dir", l2_path.clone(), "external\n", std.sync.Atomic.new(false)) } {
+            execute_batch(a, parse_batch_items(spec2)?, Options { partial: true })?
+        }
+        assert std.sys.Fs.exists(l2_path)? && !out2.ok && out2.applied == Option.Some(2u64) && out2.failed == Option.Some(1u64)
+        let .Some(r2) = out2.retry_spec else { assert false; return }
+        assert r2.len() == 1 && (r2[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let rep2 = execute_batch(a, parse_batch_items(std.json.encode(r2))?, Options { partial: true })?
+        assert !rep2.ok && rep2.exit == Option.Some(4u8) && std.sys.Fs.read_text(l2_path)? == "EDITED\n"
+
+        // 4. Overwrite-create with missing parent dir created mid-plan also pins CONFLICT_SENTINEL_SHA.
+        std.sys.Fs.write_atomic(tmp.join("slow_dir/slow")?, "old\n")?
+        let l3_path = tmp.join("late_dir/f")?
+        let spec3 = r#"[{"op":"create","file":"late_dir/f","content":"CLOBBER\n","overwrite":true},{"op":"replace","file":"slow_dir/slow","old":"old","new":"new"}]"#
+        let out3 = provide { MidPlanCreate("/slow_dir", l3_path.clone(), "external\n", std.sync.Atomic.new(false)) } {
+            execute_batch(a, parse_batch_items(spec3)?, Options { partial: true })?
+        }
+        assert std.sys.Fs.exists(l3_path)? && !out3.ok && out3.failed == Option.Some(1u64)
+        let .Some(r3) = out3.retry_spec else { assert false; return }
+        assert r3.len() == 1 && (r3[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let rep3 = execute_batch(a, parse_batch_items(std.json.encode(r3))?, Options { partial: true })?
+        assert !rep3.ok && rep3.exit == Option.Some(4u8) && std.sys.Fs.read_text(l3_path)? == "external\n"
+    }
+}
+
+test "rollback distinguishes unexchanged staging files from displaced originals" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-stage-recovery")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.make_dir_all(tmp.join("end")?)?
+
+        // 1. P1 #2: `a.txt` exchanges, then `end/z` fails BEFORE exchange with EACCES AND unlinking
+        //    `end/.bedit-*.tmp` (which holds REJECTED replacement bytes!) also fails with EACCES.
+        std.sys.Fs.write_atomic(tmp.join("a.txt")?, "old a\n")?
+        std.sys.Fs.write_atomic(tmp.join("end/z")?, "old extra\n")?
+        let spec = r#"[{"op":"replace","file":"a.txt","old":"old a","new":"new A"},{"op":"replace","file":"end/z","old":"old extra","new":"new EXTRA"}]"#
+        let out = provide { LockedDirAfter(1, false, 0, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert !out.ok && out.exit == Option.Some(5u8) && out.applied == Option.Some(0u64)
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "old a\n"
+        assert std.sys.Fs.read_text(tmp.join("end/z")?)? == "old extra\n"
+        // Confirm leftover staging file holds the rejected replacement bytes, NEVER the original.
+        let leftover_found = false
+        for ent in std.sys.Fs.list(tmp.join("end")?)? {
+            if ent.name.starts_with(".bedit-") {
+                leftover_found = true
+                assert std.sys.Fs.read_text("${tmp.join("end")?}/${ent.name}")? == "new EXTRA\n"
+                std.sys.Fs.remove("${tmp.join("end")?}/${ent.name}")?
+            }
+        }
+        assert leftover_found
+        assert out.errors.len() == 2
+        assert out.errors[0].code == "rolled_back"
+        assert out.errors[1].code == "io"
+        assert !out.errors[1].message.contains("Not restored")
+        assert !out.errors[1].message.contains("(original in ")
+        assert out.errors[1].message.contains("Leftover staging file (target unchanged):")
+
+        // Atomic mode also never mislabels the unexchanged staging file as an original.
+        let atom_rej = provide { LockedDirAfter(1, false, 0, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert atom_rej.exit() == 5 && !atom_rej.errors[0].message.contains("Not restored") && !atom_rej.errors[0].message.contains("(original in ")
+        assert atom_rej.errors[0].message.contains("Leftover staging file (target unchanged):")
+        assert std.sys.Fs.read_text(tmp.join("end/z")?)? == "old extra\n"
+        for ent in std.sys.Fs.list(tmp.join("end")?)? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.join("end")?}/${ent.name}")? }
+        }
+
+        // 2. Truly EXCHANGED file whose restore exchange fails DOES report `Not restored: end/z (original in ...)`.
+        let spec_rev = r#"[{"op":"replace","file":"end/z","old":"old extra","new":"new EXTRA"},{"op":"replace","file":"a.txt","old":"old a","new":"new A"}]"#
+        let rev_out = provide { LockedDirAfter(1, true, 99, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec_rev)?, Options { partial: true })?
+        }
+        assert !rev_out.ok && rev_out.exit == Option.Some(5u8)
+        assert std.sys.Fs.read_text(tmp.join("end/z")?)? == "new EXTRA\n"
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "old a\n"
+        assert rev_out.errors[0].code == "not_restored" && rev_out.errors[0].exit == 5
+        assert rev_out.errors[0].message.contains("end/z (original in ")
+        assert rev_out.errors[1].code == "io" && rev_out.errors[1].message.contains("Not restored: end/z (original in ")
+        for ent in std.sys.Fs.list(tmp.join("end")?)? {
+            if ent.name.starts_with(".bedit-") {
+                assert std.sys.Fs.read_text("${tmp.join("end")?}/${ent.name}")? == "old extra\n"
+                std.sys.Fs.remove("${tmp.join("end")?}/${ent.name}")?
+            }
+        }
+
+        // 3. Post-restore unlink failure on an already-exchanged file (target restored to original,
+        //    only unlinking the rejected replacement temp fails): NEVER `not_restored` or `(original in ...)`.
+        std.sys.Fs.write_atomic(tmp.join("end/z")?, "old extra\n")?
+        let unlink_out = provide { LockedDirAfter(1, false, 1, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec_rev)?, Options { partial: true })?
+        }
+        assert !unlink_out.ok && unlink_out.exit == Option.Some(5u8)
+        assert std.sys.Fs.read_text(tmp.join("end/z")?)? == "old extra\n"
+        assert unlink_out.errors[0].code == "rolled_back"
+        assert !unlink_out.errors[1].message.contains("Not restored") && !unlink_out.errors[1].message.contains("(original in ")
+        assert unlink_out.errors[1].message.contains("Leftover staging file (target unchanged):")
+        for ent in std.sys.Fs.list(tmp.join("end")?)? {
+            if ent.name.starts_with(".bedit-") {
+                assert std.sys.Fs.read_text("${tmp.join("end")?}/${ent.name}")? == "new EXTRA\n"
+                std.sys.Fs.remove("${tmp.join("end")?}/${ent.name}")?
+            }
+        }
+    }
+}
+
+test "incomplete rollback reports not_restored and preserves earlier commit errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-not-restored")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let orig_a = "old a\n"
+        let pre_a = digest(orig_a)
+
+        // 1. CLI path: [0] replace a.txt (exchanged, then externally modified before rollback),
+        //    [1] replace b.txt (exchanged, cleanly restored), [2] create ext_exists (fails publish
+        //    with `exists` in commit_errors), [3] replace c.txt (fails commit with EIO).
+        std.sys.Fs.write_atomic(tmp.join("a.txt")?, orig_a)?
+        std.sys.Fs.write_atomic(tmp.join("b.txt")?, "old b\n")?
+        std.sys.Fs.write_atomic(tmp.join("c.txt")?, "old c\n")?
+        let spec = r#"[{"op":"replace","file":"a.txt","old":"old a","new":"new A"},{"op":"replace","file":"b.txt","old":"old b","new":"new B"},{"op":"create","file":"ext_exists","content":"mine\n"},{"op":"replace","file":"c.txt","old":"old c","new":"new C"}]"#
+        let out = provide { ExternalRollbackInterference(tmp.join("a.txt")?, tmp.join("ext_exists")?, 2, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert !out.ok && out.partial == Option.Some(true) && out.exit == Option.Some(5u8)
+        assert out.applied == Option.Some(0u64) && out.failed == Option.Some(4u64)
+        assert out.ok_indices == Option.Some([]) && out.failed_indices == Option.Some([0u64, 1u64, 2u64, 3u64])
+        assert out.edits.len() == 4 && out.errors.len() == 4
+        // Edit 0 (a.txt): NOT rolled_back — must be `not_restored` pointing to displaced original `.tmp`!
+        assert out.edits[0].status == "failed" && out.edits[0].code == "not_restored"
+        assert out.errors[0].code == "not_restored" && out.errors[0].exit == 5
+        assert out.errors[0].message.contains("a.txt (original in ") && !out.errors[0].message.contains("rolled back")
+        // Edit 1 (b.txt): cleanly rolled back.
+        assert out.edits[1].code == "rolled_back" && out.errors[1].code == "rolled_back" && out.errors[1].exit == 2
+        // Edit 2 (ext_exists): preserved earlier `exists` commit error (not overwritten with rolled_back!).
+        assert out.edits[2].code == "exists" && out.errors[2].code == "exists" && out.errors[2].exit == 2
+        // Edit 3 (c.txt): primary commit error naming un-restored a.txt.
+        assert out.edits[3].code == "io" && out.errors[3].code == "io" && out.errors[3].exit == 5
+        assert out.errors[3].message.contains("Not restored: a.txt (original in ")
+        // Text error summary must NOT claim "so nothing was written".
+        let err_text = report_partial_errors(out)
+        assert !err_text.contains("so nothing was written") && err_text.contains("rollback incomplete")
+        // Disk state: external bytes preserved on a.txt, displaced original in .bedit-*.tmp, others intact.
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "external_work\n"
+        assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "old b\n"
+        assert std.sys.Fs.read_text(tmp.join("ext_exists")?)? == "pre_existing\n"
+        assert std.sys.Fs.read_text(tmp.join("c.txt")?)? == "old c\n"
+        let orig_tmp_found = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                orig_tmp_found = true
+                assert std.sys.Fs.read_text(tmp.join(ent.name)?)? == orig_a
+                std.sys.Fs.remove(tmp.join(ent.name)?)?
+            }
+        }
+        assert orig_tmp_found
+        // retry_spec[0] pins pre-batch sha256 so blind replay exits 4 preserving external_work.
+        let .Some(retry) = out.retry_spec else { assert false; return }
+        assert retry.len() == 4 && (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(pre_a.clone())
+        let rep = execute_batch(a, parse_batch_items(std.json.encode(retry))?, Options { partial: true })?
+        assert !rep.ok && rep.edits[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "external_work\n"
+
+        // 2. MCP path: bedit_batch partial: true also reports `not_restored` and preserves `exists`.
+        std.sys.Fs.write_atomic(tmp.join("ma.txt")?, orig_a)?
+        std.sys.Fs.write_atomic(tmp.join("mb.txt")?, "old b\n")?
+        std.sys.Fs.write_atomic(tmp.join("mc.txt")?, "old c\n")?
+        let m_ans = provide { ExternalRollbackInterference(tmp.join("ma.txt")?, tmp.join("m_ext")?, 2, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false)) } {
+            respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"replace","file":"ma.txt","old":"old a","new":"new A"},{"op":"replace","file":"mb.txt","old":"old b","new":"new B"},{"op":"create","file":"m_ext","content":"mine\n"},{"op":"replace","file":"mc.txt","old":"old c","new":"new C"}]}}}"#)
+        }
+        assert m_ans.failed
+        let m_sc = ((std.json.Value.parse(m_ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (m_sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+        let m_edits = m_sc.get("edits") ?? .Null
+        assert ((m_edits.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+        assert ((m_edits.at(1) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("rolled_back")
+        assert ((m_edits.at(2) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("exists")
+        assert ((m_edits.at(3) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("io")
+        assert std.sys.Fs.read_text(tmp.join("ma.txt")?)? == "external_work\n"
+        assert std.sys.Fs.read_text(tmp.join("mb.txt")?)? == "old b\n"
+        assert std.sys.Fs.read_text(tmp.join("m_ext")?)? == "pre_existing\n"
+        assert std.sys.Fs.read_text(tmp.join("mc.txt")?)? == "old c\n"
     }
 }

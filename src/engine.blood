@@ -1028,7 +1028,8 @@ fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str,
 }
 
 fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: Vec<BatchEntry>,
-                               bad_idx: Vec<u64>, mut retry_overrides: Map<u64, std.json.Value>,
+                               bad_idx: Vec<u64>, observed_absent: Set<u64>,
+                               mut retry_overrides: Map<u64, std.json.Value>,
                                mut retry_conflicts: Map<u64, RetryConflict>) needs { std.sys.Fs } {
     if targets.is_empty() || bad_idx.is_empty() { return }
     let by_path = Map.new<str, u64>()
@@ -1083,6 +1084,9 @@ fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: 
             let (adjusted, conflict) = adjust_fresh_create_retry_raw(raw, target.after_sha)
             retry_overrides.insert(idx, adjusted)
             if !(conflict is .None) { retry_conflicts.insert(idx, conflict) }
+        } else if observed_absent.contains(idx) {
+            retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+            retry_conflicts.insert(idx, .AbsentTarget)
         } else {
             let guard = inspect_raw_guard(raw, target.pre_sha)
             if has_malformed_overwrite(raw) && (!has_valid_raw_guard(raw) || !(guard is .Mismatched)) {
@@ -1153,21 +1157,60 @@ fn has_malformed_overwrite(raw: std.json.Value) -> bool {
     (raw.get("overwrite") ?? .Null).as_bool().is_none()
 }
 
-fn record_unapplied_pre_sha(g: Group, mut pre_shas: Map<u64, str>) {
-    if g.fresh { return }
+fn record_unapplied_pre_sha(g: Group, mut pre_shas: Map<u64, str>, mut observed_absent: Set<u64>) {
+    if g.fresh {
+        for idx in g.edits { let _ = observed_absent.insert(idx) }
+        for idx in g.extra_failed { let _ = observed_absent.insert(idx) }
+        return
+    }
     let pre = if g.sha256 != "" { g.sha256.clone() } else { digest(g.file.bytes) }
     for idx in g.edits { pre_shas.insert(idx, pre.clone()) }
     for idx in g.extra_failed { pre_shas.insert(idx, pre.clone()) }
 }
 
-/// Captures pre-batch on-disk SHA-256 digests for failed entries before any partial writes occur,
-/// so `--dry-run --partial` and live `--partial` produce byte-identical `retry_spec` guards.
+/// Immediately captures a failed entry's pre-batch on-disk SHA-256 (or marks it `observed_absent`
+/// if absent/unreadable) at the moment planning first observes it, preventing TOCTOU adoption of
+/// files externally created while later large sibling edits are being read or planned.
+fn snapshot_item_pre_sha(a: Access, raw: std.json.Value, idx: u64,
+                         by_name: Map<str, u64>, groups: Vec<Group>,
+                         mut pre_disk_shas: Map<u64, str>, mut observed_absent: Set<u64>) needs { std.sys.Fs } {
+    if pre_disk_shas.contains(idx) || observed_absent.contains(idx) { return }
+    let std.json.Value.Object { .. } = raw else { return }
+    if has_duplicate_keys(raw) || is_plain_create(raw) || has_valid_raw_guard(raw) { return }
+    let file = (raw.get("file") ?? .Null).as_str() ?? ""
+    if file == "" {
+        let _ = observed_absent.insert(idx)
+        return
+    }
+    if by_name.lookup(file) is .Some(g) {
+        if g < groups.len() {
+            if groups[g].fresh {
+                let _ = observed_absent.insert(idx)
+            } else {
+                let pre = if groups[g].sha256 != "" { groups[g].sha256.clone() } else { digest(groups[g].file.bytes) }
+                pre_disk_shas.insert(idx, pre)
+            }
+            return
+        }
+    }
+    let sha = if (raw.get("op") ?? .Null).as_str() == Option.Some("create") {
+        read_overwrite_create_pre_image_sha(a, file)
+    } else {
+        read_pre_image_sha(a, file)
+    }
+    if sha is .Some(pre) { pre_disk_shas.insert(idx, pre) } else { let _ = observed_absent.insert(idx) }
+}
+
+/// Captures pre-batch on-disk SHA-256 digests for any remaining failed entries not already
+/// observed during planning before partial writes occur, so `--dry-run --partial` and live
+/// `--partial` produce byte-identical `retry_spec` guards without adopting late-created files.
 fn snapshot_pre_disk_shas(a: Access, items: Vec<BatchEntry>, errors: Vec<Refusal>,
+                          observed_absent: Set<u64>,
                           mut pre_disk_shas: Map<u64, str>) needs { std.sys.Fs } {
     let seen = Set.new<u64>()
     for e in errors {
         let idx = e.edit
-        if idx >= items.len() || !seen.insert(idx) || pre_disk_shas.contains(idx) { continue }
+        if idx >= items.len() || !seen.insert(idx) || pre_disk_shas.contains(idx) || observed_absent.contains(idx) { continue }
         let raw = items[idx].raw
         let std.json.Value.Object { .. } = raw else { continue }
         if has_duplicate_keys(raw) || is_plain_create(raw) || has_valid_raw_guard(raw) { continue }
@@ -1399,7 +1442,8 @@ fn claim_path_tree(mut tree: PathTree, root: str, rel: str, path: str, edit: u64
 
 fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, move g: Group, items: Vec<BatchEntry>, opt: Options,
                     mut definitions: Map<str, str>, mut path_tree: PathTree, mut ci_cache: Map<str, bool>,
-                    mut path_conflict_edits: Set<u64>, mut unapplied_pre_shas: Map<u64, str>, mut errors: Vec<Refusal>) needs { std.sys.Fs } {
+                    mut path_conflict_edits: Set<u64>, mut unapplied_pre_shas: Map<u64, str>,
+                    mut observed_absent: Set<u64>, mut errors: Vec<Refusal>) needs { std.sys.Fs } {
     if g.edits.is_empty() { return }
     let src: [u8] = g.file.bytes
     let lines = Lines.of(src)
@@ -1453,11 +1497,11 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
         }
     }
     if accepted_edits.is_empty() {
-        if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+        if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas, mut observed_absent) }
         return
     }
     try { settle(mut accepted_spans, lines)? } catch { r => {
-        if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+        if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas, mut observed_absent) }
         r.file = g.file.rel.clone()
         errors.push(move r)
         return
@@ -1466,7 +1510,7 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
     let check_err: Option<Refusal> = try { validate_result(g.file.rel, bytes, opt, remove)?; .None } catch { r => .Some(r) }
     if check_err is .Some(r) {
         if create || remove || per_edit.len() <= 1 {
-            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas, mut observed_absent) }
             r.edit = accepted_edits[0]
             r.file = g.file.rel.clone()
             errors.push(move r)
@@ -1474,13 +1518,13 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
         }
         let (kept_edits, kept_spans) = isolate_edits(src, lines, g.file.rel, per_edit, opt, mut errors)
         if kept_edits.is_empty() {
-            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas, mut observed_absent) }
             return
         }
         accepted_edits = kept_edits
         accepted_spans = kept_spans
         try { settle(mut accepted_spans, lines)? } catch { r => {
-            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas, mut observed_absent) }
             r.file = g.file.rel.clone()
             errors.push(move r)
             return
@@ -1546,6 +1590,10 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
     }
     let path = g.file.rel.clone()
     let rec_first = accepted_edits[0]
+    let rec_pre: Option<str> = if opt.partial && !g.fresh {
+        .Some(if g.sha256 != "" { g.sha256.clone() } else { digest(g.file.bytes) })
+    } else { .None }
+    let rec_fresh = g.fresh
     g.edits = accepted_edits
     let local_tx = Transaction { out: Outcome { dry_run: opt.dry } }
     try {
@@ -1568,24 +1616,46 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
                 file_conflicts: move file_conflicts, file_modified, orig_hints: move orig_hints,
             })
         }
-    } catch { r => { r.edit = rec_first; r.file = path; errors.push(move r) } }
+    } catch { r => {
+        if opt.partial {
+            if rec_fresh {
+                for idx in group_edits { let _ = observed_absent.insert(idx) }
+            } else if rec_pre is .Some(pre) {
+                for idx in group_edits { unapplied_pre_shas.insert(idx, pre.clone()) }
+            }
+        }
+        r.edit = rec_first; r.file = path; errors.push(move r)
+    } }
 }
 
 /// Records a full partial-mode rollback after `commit_partial` fails: restores any pre-edit hints,
-/// preserves all pre-batch on-disk SHA-256 digests from rolled-back planned groups, and adds the
-/// primary commit error plus explicit `rolled_back` entries for every other non-failed edit.
+/// preserves all pre-batch on-disk SHA-256 digests (and absent observations) from rolled-back
+/// planned groups, preserves earlier commit errors, and emits `not_restored` (with recovery detail)
+/// for any already-modified file rollback could not restore vs `rolled_back` for cleanly restored edits.
 fn record_partial_commit_rollback(move commit_err: Refusal, move planned: Vec<PlannedGroup>,
                                   items: Vec<BatchEntry>, resolved_file: Map<u64, str>, checked: u64,
-                                  mut unapplied_pre_shas: Map<u64, str>, mut errors: Vec<Refusal>) {
+                                  not_restored: Map<u64, str>,
+                                  mut unapplied_pre_shas: Map<u64, str>, mut observed_absent: Set<u64>,
+                                  mut errors: Vec<Refusal>) {
+    let not_restored_edits = Map.new<u64, str>()
     for p in move planned {
         for (pos, near) in move p.orig_hints {
             if pos < errors.len() { errors[pos].near = near }
         }
+        if p.change_idx is .Some(ci) {
+            if not_restored.lookup(ci) is .Some(detail) {
+                for idx in p.group_edits { not_restored_edits.insert(idx, detail.clone()) }
+            }
+        }
         if p.result.sha256_before != "" {
             for idx in p.group_edits {
-                if !unapplied_pre_shas.contains(idx) {
+                if !unapplied_pre_shas.contains(idx) && !observed_absent.contains(idx) {
                     unapplied_pre_shas.insert(idx, p.result.sha256_before.clone())
                 }
+            }
+        } else {
+            for idx in p.group_edits {
+                if !unapplied_pre_shas.contains(idx) { let _ = observed_absent.insert(idx) }
             }
         }
     }
@@ -1599,7 +1669,11 @@ fn record_partial_commit_rollback(move commit_err: Refusal, move planned: Vec<Pl
     for idx in 0..checked {
         if existing_failed.contains(idx) { continue }
         let file = resolved_file.get(idx) ?? (if items[idx].edit is .Some(e) { e.file.clone() } else { "" })
-        let rb = Refusal.new("rolled_back", "rolled back because commit failed at edit $fail_edit ($fail_file): $fail_msg")
+        let rb = if not_restored_edits.lookup(idx) is .Some(detail) {
+            Refusal.new("not_restored", "rollback incomplete; not restored: $detail (commit failed at edit $fail_edit ($fail_file))")
+        } else {
+            Refusal.new("rolled_back", "rolled back because commit failed at edit $fail_edit ($fail_file): $fail_msg")
+        }
         rb.edit = idx
         rb.file = file
         errors.push(move rb)
@@ -1620,6 +1694,8 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let ci_cache = Map.new<str, bool>()
     let resolved_file = Map.new<u64, str>()
     let grouped = Set.new<u64>()
+    let unapplied_pre_shas = Map.new<u64, str>()
+    let observed_absent = Set.new<u64>()
     for item in items {
         if item.err is .Some(r) {
             let err = r.clone()
@@ -1631,12 +1707,19 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
                 }
             }
             errors.push(move err)
+            if opt.partial {
+                snapshot_item_pre_sha(a, item.raw, item.index, by_name, groups, mut unapplied_pre_shas, mut observed_absent)
+            }
             continue
         }
         let .Some(e) = item.edit else { continue }
         let idx = item.index
+        let before_group = true
+        let loaded_group = false
+        let loaded_idx: u64 = 0
         try {
             check_edit(e)?
+            before_group = false
             let g = by_name.get(e.file) ?? checked
             if g == checked || e.op is .Create {
                 let loaded = group_for(a, e)?
@@ -1650,6 +1733,8 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
                 }
                 by_name.insert(e.file.clone(), g)
             }
+            loaded_group = true
+            loaded_idx = g
             if groups[g].edits.len() > 0 {
                 let first = groups[g].edits[0]
                 let first_create = if items[first].edit is .Some(fe) { fe.op is .Create | .Remove } else { false }
@@ -1666,7 +1751,23 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             resolved_file.insert(idx, groups[g].file.rel.clone())
             groups[g].edits.push(idx)
             let _ = grouped.insert(idx)
-        } catch { r => { r.edit = idx; r.file = e.file.clone(); errors.push(move r) } }
+        } catch { r => {
+            if opt.partial {
+                if loaded_group {
+                    if groups[loaded_idx].fresh {
+                        let _ = observed_absent.insert(idx)
+                    } else {
+                        if groups[loaded_idx].sha256 == "" { groups[loaded_idx].sha256 = digest(groups[loaded_idx].file.bytes) }
+                        unapplied_pre_shas.insert(idx, groups[loaded_idx].sha256.clone())
+                    }
+                } else if before_group || r.code == "read_only" || r.code == "not_text" {
+                    snapshot_item_pre_sha(a, item.raw, idx, by_name, groups, mut unapplied_pre_shas, mut observed_absent)
+                } else {
+                    let _ = observed_absent.insert(idx)
+                }
+            }
+            r.edit = idx; r.file = e.file.clone(); errors.push(move r)
+        } }
     }
     if opt.partial {
         for item in items {
@@ -1674,6 +1775,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             let matched = Set.new<u64>()
             for raw_file in raw_file_values(item.raw) {
                 if resolve_group(a, raw_file, by_name, by_path, by_canon, by_id, by_ci, mut ci_cache) is .Some(g) {
+                    if observed_absent.contains(item.index) && !groups[g].fresh { continue }
                     if matched.insert(g) { groups[g].extra_failed.push(item.index) }
                 }
             }
@@ -1684,9 +1786,8 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let definitions = Map.new<str, str>()
     let path_tree = PathTree.new()
     let path_conflict_edits = Set.new<u64>()
-    let unapplied_pre_shas = Map.new<u64, str>()
     for g in move groups {
-        plan_batch_group(mut tx.changes, mut planned, move g, items, opt, mut definitions, mut path_tree, mut ci_cache, mut path_conflict_edits, mut unapplied_pre_shas, mut errors)
+        plan_batch_group(mut tx.changes, mut planned, move g, items, opt, mut definitions, mut path_tree, mut ci_cache, mut path_conflict_edits, mut unapplied_pre_shas, mut observed_absent, mut errors)
     }
     if !opt.partial {
         errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
@@ -1705,16 +1806,17 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
         return out
     }
     if !errors.is_empty() {
-        snapshot_pre_disk_shas(a, items, errors, mut unapplied_pre_shas)
+        snapshot_pre_disk_shas(a, items, errors, observed_absent, mut unapplied_pre_shas)
     }
     let at: u64 = 0
     let skipped_changes = Set.new<u64>()
     let skipped_edits = Set.new<u64>()
     let commit_errors: Vec<Refusal> = []
+    let not_restored = Map.new<u64, str>()
     let commit_failed: Option<Refusal> = .None
     if !tx.out.dry_run && !tx.changes.is_empty() {
         commit_failed = try {
-            commit_partial(mut tx.changes, mut at, mut skipped_changes, mut skipped_edits, mut commit_errors)?
+            commit_partial(mut tx.changes, mut at, mut skipped_changes, mut skipped_edits, mut commit_errors, mut not_restored)?
             .None
         } catch { r => {
             if at < tx.changes.len() {
@@ -1729,9 +1831,10 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let retry_touch_counts = Map.new<u64, u64>()
     let committed_targets: Vec<CommittedTarget> = []
     if commit_failed is .Some(commit_err) {
+        for ce in move commit_errors { errors.push(move ce) }
         skipped_edits = Set.new<u64>()
         record_partial_commit_rollback(move commit_err, move planned, items, resolved_file, checked,
-            mut unapplied_pre_shas, mut errors)
+            not_restored, mut unapplied_pre_shas, mut observed_absent, mut errors)
     } else {
         for ce in move commit_errors { errors.push(move ce) }
         merge_planned_groups(move planned, skipped_changes, mut skipped_edits, mut tx, mut committed_targets, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
@@ -1757,7 +1860,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
     let (ok_idx, bad_idx) = partition_indices(checked, errors)
     if !committed_targets.is_empty() && !bad_idx.is_empty() {
-        resolve_post_commit_aliases(a, committed_targets, items, bad_idx, mut retry_overrides, mut retry_conflicts)
+        resolve_post_commit_aliases(a, committed_targets, items, bad_idx, observed_absent, mut retry_overrides, mut retry_conflicts)
         guard_path_conflict_retries(a, committed_targets, items, bad_idx, mut ci_cache, mut retry_overrides, mut retry_conflicts)
     }
     for idx in skipped_edits.items_view() {

@@ -23,7 +23,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 - Use `expected_sha256` for full pre-image hashes and `expected_matches` for exact positive replacement counts. Pass `check_syntax`, `show_whitespace` and `outline` per call. CLI uses hyphens.
 - `check_syntax` parses JSON and checks balance in TOML and recognized code. Match extensions without regard to case. Skip unknown formats. Keep JSX contractions and TOML literal backslashes intact.
 - Save applied `--json` receipts privately for `bedit undo FILE`. MCP takes the `structuredContent` object as `receipt` in `bedit_undo`. Verify roots, modes, both hashes and every inverse before writing. Undo removes created files and leaves parent directories.
-- `bedit_batch` accepts mixed creates, replacements, line edits, symbol edits and renames. Give each rename target its own edit. Pass `partial: true` to apply valid non-overlapping edits and receive per-edit status plus `retry_spec` for failed entries only.
+- `bedit_batch` accepts mixed creates, replacements, line edits, symbol edits and renames. Give each rename target its own edit. Pass `partial: true` to apply valid non-overlapping edits and receive per-edit status plus `retry_spec` for failed entries only. On a commit-time rollback, cleanly restored edits report `rolled_back` (exit 2) while any already-modified file that rollback could not restore reports `not_restored` (exit 5) with its displaced original path; unexchanged leftover staging files are never labeled as originals.
 - `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large. Pass the current SHA-256 prefix back as `sha256` on apply. Default atomic failures report `ok_indices` and `failed_indices`; pass `--partial` (or `--continue-on-error`) for best-effort application with `retry_spec`.
 - Exit 2 with `closest:` shows the real lines. Copy them. Exit 4 means: read the file again. Exit 3 is final.
 
@@ -90,7 +90,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 131/131
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 134/134
 blood build --release -o ./bedit && ./bedit torture-check --all    # 59/59, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings
