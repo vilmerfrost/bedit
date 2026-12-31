@@ -4443,3 +4443,110 @@ test "undo withdrawal preserves externally modified displaced created file via o
         assert kept_n == 1
     }
 }
+
+test "mixed outside and not_restored partial batch exits 5 in CLI, receipt and MCP" {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-exit5-prec")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let a_path = tmp.join("a.txt")?
+        let b_path = tmp.join("b.txt")?
+        let spec_path = tmp.join("spec.json")?
+        let spec = r#"[{"op":"replace","file":"../outside.txt","old":"x","new":"y"},{"op":"replace","file":"a.txt","old":"old\n","new":"new\n"},{"op":"replace","file":"b.txt","old":"old\n","new":"new\n"}]"#
+        std.sys.Fs.write_atomic(spec_path, spec)?
+
+        // 1. Direct execute_batch: outside (3) + not_restored (5) + changed (4) -> receipt exit 5.
+        std.sys.Fs.write_atomic(a_path, "old\n")?
+        std.sys.Fs.write_atomic(b_path, "old\n")?
+        let out = provide { SameMtimeAfterExchange(a_path.clone(), "EXT\n", b_path.clone(), std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        }
+        assert !out.ok && out.exit == Option.Some(5u8) && out.errors.len() == 3
+        assert out.errors[0].code == "outside" && out.errors[0].exit == 3
+        assert out.errors[1].code == "not_restored" && out.errors[1].exit == 5
+        assert out.errors[2].code == "io" && out.errors[2].exit == 5
+        assert std.sys.Fs.read_text(a_path)? == "EXT\n"
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.path()}/${ent.name}")? }
+        }
+
+        // 2. CLI `run` process exit status AND JSON receipt `exit` are both 5 while preserving all errors.
+        std.sys.Fs.write_atomic(a_path, "old\n")?
+        std.sys.Fs.write_atomic(b_path, "old\n")?
+        let (cli_code, cli_stdout) = provide { std.sys.Stdio.Capture } {
+            let code = provide { SameMtimeAfterExchange(a_path.clone(), "EXT\n", b_path.clone(), std.sync.Atomic.new(0u64)) } {
+                run(["batch", spec_path.clone(), "--partial", "--json", "--root", tmp.path().clone()])?
+            }
+            (code, std.sys.Stdio.Capture.stdout_text()?)
+        }
+        assert cli_code == 5u8
+        let j = std.json.Value.parse(cli_stdout.trim())?
+        assert (j.get("ok") ?? .Null).as_bool() == Option.Some(false)
+        assert (j.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+        let jerrs = j.get("errors") ?? .Null
+        assert jerrs.len() == 3
+        assert ((jerrs.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("outside")
+        assert ((jerrs.at(0) ?? .Null).get("exit") ?? .Null).as_u64() == Option.Some(3u64)
+        assert ((jerrs.at(1) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+        assert ((jerrs.at(1) ?? .Null).get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+        assert ((jerrs.at(2) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("io")
+        assert ((jerrs.at(2) ?? .Null).get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.path()}/${ent.name}")? }
+        }
+
+        // 3. MCP bedit_batch receipt `exit` is also 5 with all 3 individual errors preserved.
+        std.sys.Fs.write_atomic(a_path, "old\n")?
+        std.sys.Fs.write_atomic(b_path, "old\n")?
+        let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":$spec}}}"
+        let mcp_ans = provide { SameMtimeAfterExchange(a_path.clone(), "EXT\n", b_path.clone(), std.sync.Atomic.new(0u64)) } {
+            respond(a, mcp_req)
+        }
+        let sc = ((std.json.Value.parse(mcp_ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert mcp_ans.failed && (sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+        assert (sc.get("errors") ?? .Null).len() == 3
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${tmp.path()}/${ent.name}")? }
+        }
+    }
+}
+
+test "MCP tools/call returns -32602 for unknown tools and non-object arguments" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-mcp-32602")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        // Unknown tool returns JSON-RPC -32602 error envelope (no result, no telemetry label).
+        let unk = respond(a, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"absent","arguments":{}}}"#)
+        assert unk.failed && unk.label == ""
+        let ujson = std.json.Value.parse(unk.text)?
+        assert (ujson.get("id") ?? .Null).as_u64() == Option.Some(2u64)
+        assert ((ujson.get("error") ?? .Null).get("code") ?? .Null).as_i64() == Option.Some(-32602)
+        assert ujson.get_view("result").is_none()
+
+        // Non-object arguments ([], "bad", 123, true, null) return JSON-RPC -32602 error envelopes.
+        for bad_args in ["[]", "\"bad\"", "123", "true", "null"] {
+            let ans = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":$bad_args}}")
+            assert ans.failed && ans.label == ""
+            let j = std.json.Value.parse(ans.text)?
+            assert (j.get("id") ?? .Null).as_u64() == Option.Some(3u64)
+            assert ((j.get("error") ?? .Null).get("code") ?? .Null).as_i64() == Option.Some(-32602)
+            assert j.get_view("result").is_none()
+        }
+
+        // Omitted arguments defaults to {} and flows into tool validation (result.isError: true, not -32602).
+        let omitted = respond(a, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_batch"}}"#)
+        assert omitted.failed && omitted.label == "mcp-batch"
+        let oj = std.json.Value.parse(omitted.text)?
+        assert oj.get_view("error").is_none()
+        assert ((oj.get("result") ?? .Null).get("isError") ?? .Null).as_bool() == Option.Some(true)
+
+        // Real tool execution error with object arguments stays result.isError: true.
+        let tool_err = respond(a, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"missing.txt","old":"a","new":"b"}}}"#)
+        assert tool_err.failed && tool_err.label == "mcp-replace"
+        let tj = std.json.Value.parse(tool_err.text)?
+        assert tj.get_view("error").is_none()
+        assert ((tj.get("result") ?? .Null).get("isError") ?? .Null).as_bool() == Option.Some(true)
+    }
+}

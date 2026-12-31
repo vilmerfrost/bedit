@@ -3399,6 +3399,7 @@ priv fn run_live_open_fd_cleanup_repro(mut c: Case, sub: str, partial: bool, use
     edits_buf.push_str("]")
     let spec_str = edits_buf.to_str() ?? ""
     let a_full = "$work/a"
+    let mid_full = "$work/f20"
     let last_full = "$work/f127"
 
     let verified = for _ in 0..6 {
@@ -3439,7 +3440,7 @@ priv fn run_live_open_fd_cleanup_repro(mut c: Case, sub: str, partial: bool, use
         if werr is .Some(e) { child.abort(); fail e }
 
         let landed_mid_batch = for _ in 0..20000 {
-            if (std.sys.Fs.read_text(a_full) ?? "") == "new" {
+            if read_prefix(mid_full, 3) == "new" {
                 let wrote = try { let _ = std.sys.Fs.write_at(open_fd, 0, std.bytes.of_str("EXT"))?; true } catch { std.sys.IoError { .. } => false }
                 if wrote && read_prefix(last_full, 3) == "old" { break true }
                 break false
@@ -3571,4 +3572,78 @@ priv fn partial_batch_displaced_cleanup_regressions(mut c: Case) needs { std.sys
     run_live_open_fd_cleanup_repro(mut c, "dc_cli_part", true, false)?
     run_live_open_fd_cleanup_repro(mut c, "dc_mcp_atom", false, true)?
     run_live_open_fd_cleanup_repro(mut c, "dc_mcp_part", true, true)?
+
+    // 38. Cold Stress #15 regressions: exit 5 precedence over exit 3 + MCP -32602 protocol errors.
+    cold_stress15_regressions(mut c)?
+}
+
+/// Check 59 Cold Stress #15 regressions:
+/// 38a) Mixed `outside` (exit 3) + `not_restored` (exit 5) + `changed` (exit 4) partial batch exits 5
+///      in both receipt `exit` and process status while keeping every individual per-file error.
+/// 38b) Live stdio MCP `tools/call` returns JSON-RPC `-32602` error envelopes for unknown tools and
+///      non-object `arguments`, while treating omitted `arguments` as `{}` and keeping real tool
+///      execution errors as `result.isError: true`.
+priv fn cold_stress15_regressions(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "cs15 access"); return }
+    let a_path = "${c.dir}/cs15_a"
+    let b_path = "${c.dir}/cs15_b"
+    let spec = r#"[{"op":"replace","file":"../cs15_outside","old":"x","new":"y"},{"op":"replace","file":"cs15_a","old":"old\n","new":"new\n"},{"op":"replace","file":"cs15_b","old":"old\n","new":"new\n"}]"#
+
+    // 38a. Mixed outside (exit 3) + not_restored (exit 5) + changed (exit 4) via execute_batch & MCP.
+    c.put("cs15_a", "old\n")?
+    c.put("cs15_b", "old\n")?
+    let out_opt: Option<Outcome> = provide { SameMtimeAfterExchange(a_path.clone(), "EXT\n", b_path.clone(), std.sync.Atomic.new(0u64)) } {
+        try { .Some(execute_batch(a, parse_batch_items(spec) ?? [], Options { partial: true })?) } catch { Rejected { .. } => .None }
+    }
+    let .Some(out) = out_opt else { c.expect(false, "cs15 execute_batch failed"); return }
+    c.expect(!out.ok && out.exit == Option.Some(5u8) && out.errors.len() == 3, "cs15 exit=${out.exit ?? 0} errs=${out.errors.len()}")
+    if out.errors.len() == 3 {
+        c.expect(out.errors[0].code == "outside" && out.errors[0].exit == 3, "cs15 err0: ${out.errors[0].code}")
+        c.expect(out.errors[1].code == "not_restored" && out.errors[1].exit == 5, "cs15 err1: ${out.errors[1].code}")
+        c.expect(out.errors[2].code == "io" && out.errors[2].exit == 5, "cs15 err2: ${out.errors[2].code}")
+    }
+    c.same("cs15_a", "EXT\n")?
+    for ent in std.sys.Fs.list(c.dir)? {
+        if ent.name.starts_with(".bedit-") { let _ = remove_quiet("${c.dir}/${ent.name}") }
+    }
+
+    c.put("cs15_a", "old\n")?
+    c.put("cs15_b", "old\n")?
+    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":150,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":$spec}}}"
+    let mcp_ans = provide { SameMtimeAfterExchange(a_path.clone(), "EXT\n", b_path.clone(), std.sync.Atomic.new(0u64)) } {
+        respond(a, mcp_req)
+    }
+    let mcp_sc = ((std.json.Value.parse(mcp_ans.text) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect(mcp_ans.failed && (mcp_sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64), "cs15 mcp exit: ${mcp_ans.text}")
+    c.expect((mcp_sc.get("errors") ?? .Null).len() == 3, "cs15 mcp errors: ${mcp_ans.text}")
+    for ent in std.sys.Fs.list(c.dir)? {
+        if ent.name.starts_with(".bedit-") { let _ = remove_quiet("${c.dir}/${ent.name}") }
+    }
+    let _ = remove_quiet(a_path)
+    let _ = remove_quiet(b_path)
+
+    // 38b. Live stdio MCP tools/call -32602 for unknown tools and non-object arguments.
+    let frames = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"absent","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_batch","arguments":[]}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_batch","arguments":"bad"}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bedit_batch","arguments":123}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bedit_batch","arguments":true}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bedit_batch","arguments":null}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bedit_batch"}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"no_such_cs15","old":"a","new":"b"}}}"#
+    let rows = mcp_calls(c, ".", frames)?
+    c.expect(rows.len() == 8, "cs15 mcp rows=${rows.len()}")
+    if rows.len() != 8 { return }
+    for i in 0..6u64 {
+        let v = std.json.Value.parse(rows[i]) ?? .Null
+        let err = v.get("error") ?? .Null
+        c.expect((v.get("id") ?? .Null).as_u64() == Option.Some(i + 2), "cs15 row $i id: ${rows[i]}")
+        c.expect((err.get("code") ?? .Null).as_i64() == Option.Some(-32602), "cs15 row $i code: ${rows[i]}")
+        c.expect(v.get_view("result").is_none(), "cs15 row $i unexpected result: ${rows[i]}")
+    }
+    for i in 6..8u64 {
+        let v = std.json.Value.parse(rows[i]) ?? .Null
+        let res = v.get("result") ?? .Null
+        c.expect(v.get_view("error").is_none() && (res.get("isError") ?? .Null).as_bool() == Option.Some(true), "cs15 row $i tool error: ${rows[i]}")
+    }
 }

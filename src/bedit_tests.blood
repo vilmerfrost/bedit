@@ -350,7 +350,10 @@ fn worst(codes: Vec<str>) -> u8 { Rejected { errors: [Refusal.new(c, "") for c i
 test "the worst error decides the exit status" {
     assert worst(["not_found"]) == 2
     assert worst(["not_found", "sha256_mismatch"]) == 4
-    assert worst(["io", "secret", "changed"]) == 3
+    assert worst(["secret", "changed"]) == 3
+    assert worst(["changed", "secret"]) == 3
+    assert worst(["io", "secret", "changed"]) == 5
+    assert worst(["outside", "not_restored"]) == 5
     assert worst(["io"]) == 5
 }
 
@@ -625,7 +628,8 @@ test "MCP answers" {
         assert respond(a, "nonsense").text.contains("-32700")
         assert respond(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}").text == ""
         assert respond(a, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").text.contains("-32600")
-        assert respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rm\"}}").text.contains("\"isError\":true")
+        let unk = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rm\"}}")
+        assert unk.failed && unk.label == "" && unk.text.contains("-32602") && !unk.text.contains("\"result\"")
     }
 }
 

@@ -40,13 +40,14 @@ fn format_error_detail(e: ErrorJson, multi: bool) -> str {
     out
 }
 
-/// Off limits weighs most, then a disk error, then a stale file.
+/// A disk error or incomplete rollback weighs most, then off limits, then a stale file.
 pub fn Rejected.exit(r: Rejected) -> u8 {
     let worst: u8 = 2
     for e in r.errors {
         let code = e.exit()
-        if code == 3 { return 3 }
-        if code > worst { worst = code }
+        if code == 5 { return 5 }
+        if code == 3 { worst = 3 }
+        else if worst != 3 && code > worst { worst = code }
     }
     worst
 }

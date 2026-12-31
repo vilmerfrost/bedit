@@ -183,7 +183,7 @@ Usage: bedit mcp [--root DIR]... [--json]
 Use bedit_symbol with op, bedit_batch for rename or mixed edits, bedit_undo with a receipt object.
 Pass check_syntax, show_whitespace and outline as booleans. Replies include structuredContent.
 MCP takes inline content/new. File and stdin input flags are CLI only. See bedit batch --help.
-One JSON-RPC message per line. A tools/call request needs params.name (error -32602).
+One JSON-RPC message per line. Unknown tools, missing params.name or non-object params.arguments return error -32602.
 "#
 
 // A JSON receipt can include hexadecimal original bytes and several targets.

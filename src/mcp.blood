@@ -102,10 +102,20 @@ fn respond(a: Access, frame: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock, 
         "tools/list" => all_tools(),
         "tools/call" => {
             let name = (params.get("name") ?? .Null).as_str() ?? ""
-            if name == "" { return Answer { text: rpc_error(id, -32602, "tools/call needs a tool name") } }
+            if name == "" { return Answer { text: rpc_error(id, -32602, "tools/call needs a tool name"), failed: true } }
             label = tool_label(name)
+            if label == "" { return Answer { text: rpc_error(id, -32602, "Invalid params: unknown tool ${std.json.encode(name)}"), failed: true } }
+            let tool_args = if params.get_view("arguments").is_some() {
+                let raw_args = params.get("arguments") ?? .Null
+                if !raw_args.is_object() {
+                    return Answer { text: rpc_error(id, -32602, "Invalid params: tools/call arguments must be a JSON object"), failed: true }
+                }
+                raw_args
+            } else {
+                std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+            }
             let (text, data) = try {
-                let out = call_tool(a, name, params.get("arguments") ?? .Null)?
+                let out = call_tool(a, name, tool_args)?
                 failed = !out.ok
                 (out.text.clone(), out.data.clone())
             } catch { r => { failed = true; (report_errors(r, false), report_errors(r, true).trim()) } }
