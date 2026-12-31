@@ -141,7 +141,7 @@ fn original_bytes(path: str, file: Loaded) -> bool needs { std.sys.Fs } {
 }
 
 fn write_new(f: Folder, temp: str, c: Change) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
-    if c.fresh { return write_temp(f, temp, c.bytes, 0)? }
+    if c.fresh || c.remove { return write_temp(f, temp, c.bytes, 0)? }
     // Asking to write the original finds a missing permission that a rename would step over.
     let probe = std.sys.Fs.open("${f.path}/${std.path.file_name(c.file.path) ?? ""}", .WriteOnlyNoFollow)?
     std.sys.Fs.close_quiet(move probe)
@@ -328,7 +328,7 @@ fn release(move held: Vec<Folder>) needs { std.sys.Fs } { held.drain_with { move
 /// that could not be restored in `not_restored`, and reports unlinked staging files separately
 /// without ever mislabeling rejected staged bytes as an original.
 fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusal,
-        mut not_restored: Map<u64, str>) needs { std.sys.Fs } {
+        mut not_restored: Map<u64, str>, atomic: bool) needs { std.sys.Fs } {
     let stuck: Vec<str> = []
     let leftovers: Vec<str> = []
     for back in 1..=staged.len() {
@@ -345,7 +345,10 @@ fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut why: Refusa
             },
         }
     }
-    if stuck.len() > 0 { why.code = "io"; why.message.push(". Not restored: ${std.text.join(stuck, ", ")}") }
+    if stuck.len() > 0 {
+        why.code = if atomic { "not_restored" } else { "io" }
+        why.message.push(". Not restored: ${std.text.join(stuck, ", ")}")
+    }
     if leftovers.len() > 0 {
         let label = if leftovers.len() == 1 { "Leftover staging file" } else { "Leftover staging files" }
         why.message.push(". $label (target unchanged): ${std.text.join(leftovers, ", ")}")
@@ -374,11 +377,12 @@ fn cleanup_staged(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut w
 
 /// Writes every change, or fails with the disk as it was. `at` tells which change failed.
 pub fn commit(changes: Vec<Change>, mut at: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
+    let work = changes.clone()
     let warnings: Vec<Warning> = []
-    commit_with_warnings(changes, mut at, mut warnings)?
+    commit_with_warnings(mut work, mut at, mut warnings)?
 }
 
-fn commit_with_warnings(changes: Vec<Change>, mut at: u64, mut warnings: Vec<Warning>)
+fn commit_with_warnings(mut changes: Vec<Change>, mut at: u64, mut warnings: Vec<Warning>)
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
     let slots = Vec.filled<u64>(changes.len(), 0)
     let held = lock_folders(changes, mut slots, mut at)?
@@ -393,13 +397,18 @@ fn commit_with_warnings(changes: Vec<Change>, mut at: u64, mut warnings: Vec<War
             at = i
             let k = slots[i]
             if !is_folder(staged[i].dir, held[k].id) { fail Refusal.new("changed", "the folder changed before exchange") }
-            let c = changes[i]
-            if c.strict && (std.sys.Fs.resolve(c.file.dir) ?? "") != c.file.dir { fail Refusal.new("changed", "folder moved before publication") }
-            if c.fresh { publish(held[k], mut staged[i])? }
-            else if c.remove { withdraw(held[k], mut staged[i], c.file)? }
-            else { swap_in(held[k], mut staged[i], c.file, c.strict)? }
+            let fresh = changes[i].fresh
+            let remove = changes[i].remove
+            let strict = changes[i].strict
+            if strict && (std.sys.Fs.resolve(changes[i].file.dir) ?? "") != changes[i].file.dir { fail Refusal.new("changed", "folder moved before publication") }
+            if fresh {
+                publish(held[k], mut staged[i])?
+                changes[i].file.stat = staged[i].new
+            }
+            else if remove { withdraw(held[k], mut staged[i], changes[i].file)? }
+            else { swap_in(held[k], mut staged[i], changes[i].file, strict)? }
         }
-    } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, mut e, mut nr); fail e } }
+    } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, mut e, mut nr, true); fail e } }
     cleanup_staged(held, slots, staged, mut warnings)
 }
 
@@ -420,7 +429,7 @@ fn commit_all(mut changes: Vec<Change>, mut at: u64, mut warnings: Vec<Warning>)
             changes[i].file.folder = id
         }
     }
-    commit_with_warnings(changes, mut at, mut warnings)?
+    commit_with_warnings(mut changes, mut at, mut warnings)?
 }
 
 /// Partial-mode commit: uses the OS kernel `(dev, ino)` `FileId` as the ground-truth oracle for
@@ -506,6 +515,7 @@ fn commit_partial(mut changes: Vec<Change>, mut at: u64,
                 }
                 if staged[i].new.file_id() is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
                 if stat_file_id(c.file.path) is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
+                changes[i].file.stat = staged[i].new
             } else if c.remove {
                 withdraw(held[k], mut staged[i], c.file)?
             } else {
@@ -514,7 +524,7 @@ fn commit_partial(mut changes: Vec<Change>, mut at: u64,
                 if stat_file_id(c.file.path) is .Some(fid) { committed_ids.insert(fid, c.first_edit) }
             }
         }
-    } catch { e => { undo(held, slots, staged, mut e, mut not_restored); fail e } }
+    } catch { e => { undo(held, slots, staged, mut e, mut not_restored, false); if not_restored.contains(at) { e.code = "not_restored" }; fail e } }
     cleanup_staged(held, slots, staged, mut warnings)
     if !skipped.is_empty() && !made.is_empty() {
         for back in 1..=made.len() {

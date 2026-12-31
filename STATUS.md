@@ -14,7 +14,7 @@
 
 ## Gate
 
-The same commands on macOS arm64 and Linux x86_64: 138 unit tests, 59 torture checks, no findings from `blood lint`, `bsynth` or
+The same commands on macOS arm64 and Linux x86_64: 140 unit tests, 59 torture checks, no findings from `blood lint`, `bsynth` or
 `blint`. [AGENTS.md](AGENTS.md) lists them.
 
 ## Known limits

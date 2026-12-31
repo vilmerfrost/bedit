@@ -143,6 +143,18 @@ fn clip_diff(mut tx: Transaction) {
     } else { tx.out.diff = std.text.from_utf8_lossy(tx.diff) }
 }
 
+fn sync_created_modes(mut results: Vec<FileResult>, changes: Vec<Change>, skipped: Set<u64>) {
+    for i in 0..changes.len() {
+        if skipped.contains(i) || !changes[i].fresh { continue }
+        let actual_mode = changes[i].file.stat.mode & MODE_BITS
+        for j in 0..results.len() {
+            if results[j].created == Option.Some(true) && results[j].root == changes[i].file.root && results[j].file == changes[i].file.rel {
+                results[j].mode = actual_mode
+            }
+        }
+    }
+}
+
 fn finish_with_files(move tx: Transaction, move errors: Vec<Refusal>, checked: u64,
                      always_indices: bool) -> Outcome
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
@@ -167,6 +179,7 @@ fn finish_with_files(move tx: Transaction, move errors: Vec<Refusal>, checked: u
             }
             fail Rejected { errors: [move r], checked }
         } }
+        sync_created_modes(mut tx.out.results, tx.changes, Set.new<u64>())
     }
     clip_diff(mut tx)
     let Transaction { out, .. } = move tx
@@ -1838,6 +1851,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     } else {
         for ce in move commit_errors { errors.push(move ce) }
         merge_planned_groups(move planned, skipped_changes, mut skipped_edits, mut tx, mut committed_targets, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
+        if !tx.out.dry_run { sync_created_modes(mut tx.out.results, tx.changes, skipped_changes) }
         for idx in retry_touch_counts.keys() {
             if (retry_touch_counts.lookup(idx) ?? 0u64) > 1 {
                 retry_overrides.insert(idx, pin_conflict_sentinel(items[idx].raw))
@@ -2007,6 +2021,15 @@ fn restore_bytes(r: FileResult, src: [u8]) -> Vec<u8> fails { Refusal } {
     out.into_vec()
 }
 
+fn format_mode(mode: u16) -> str {
+    if mode > MODE_BITS { return "$mode" }
+    let d3 = (mode >> 9) & 7
+    let d2 = (mode >> 6) & 7
+    let d1 = (mode >> 3) & 7
+    let d0 = mode & 7
+    "$d3$d2$d1$d0"
+}
+
 /// The receipt cannot grant access. Resolve each path against the caller's
 /// current roots, then require an exact root, name and post-image digest.
 fn reverse_receipt(a: Access, text: str, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
@@ -2023,14 +2046,19 @@ fn reverse_receipt(a: Access, text: str, opt: Options) -> Outcome needs { std.sy
             let path = child_path(r.root, r.file)
             let d = destination(a, path)?
             if d.rel != r.file || d.root.real != r.root || !seen.insert(path.clone()) { fail usage("receipt root or path mismatch, or duplicate target") }
-            let file = load(a, path)?
+            let file = load_file(a, path, false)?
             if file.path != path { fail Refusal.new("outside", "undo refuses links") }
             let actual = digest(file.bytes)
-            if actual != r.sha256_after || actual != r.sha256 || (file.stat.mode & 4095) != r.mode {
-                fail Refusal.new("sha256_mismatch", "file drift since edit: expected ${r.sha256_after} and mode ${r.mode}, found $actual and mode ${file.stat.mode & 4095}")
+            let actual_mode = file.stat.mode & MODE_BITS
+            if actual != r.sha256_after || actual != r.sha256 {
+                fail Refusal.new("sha256_mismatch", "file drift since edit: expected ${r.sha256_after}, found $actual")
+            }
+            if actual_mode != r.mode {
+                fail Refusal.new("changed", "file permission mode changed since edit: expected ${format_mode(r.mode)}, found ${format_mode(actual_mode)}")
             }
             let remove = r.created ?? false
             if r.deleted || remove != (r.sha256_before == "") || (remove && !r.inverse.is_empty()) { fail usage("inconsistent receipt") }
+            if !remove && file.stat.mode != 0 && (file.stat.mode & 146) == 0 { fail Refusal.new("read_only", "the file is read-only") }
             let bytes = if remove { [] } else { restore_bytes(r, file.bytes)? }
             let lines = Lines.of(file.bytes)
             let group = Group { file, edits: [i], sha256: actual }

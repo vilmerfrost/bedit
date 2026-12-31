@@ -2574,4 +2574,87 @@ priv fn partial_batch_stress10_regressions(mut c: Case) needs { std.sys.Fs, std.
         }
         let _ = remove_quiet("${c.dir}/cs10_z/big")
     }
+    partial_batch_v0701_regressions(mut c)?
+}
+
+/// Check 59 v0.7.0.1 polish regressions (CLI + live stdio MCP):
+/// 32) Atomic rollback emits `not_restored` (exit 5) when an already-exchanged file cannot be restored.
+/// 33) Undo preflight distinguishes mode-only drift (`changed`, exit 4) from content drift (`sha256_mismatch`, exit 4).
+/// 34) Restrictive `umask 0277` creation receipts record actual `0400` (`256`) mode and immediate undo removes `0400` files.
+priv fn partial_batch_v0701_regressions(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "v0701 access"); return }
+
+    // 32. Atomic rollback (CLI + MCP) emits `not_restored` (exit 5) preserving external mode & displaced original.
+    c.put("v7a/f", "old\n")?
+    c.put("v7z/f", "old\n")?
+    chmod_test_file("${c.dir}/v7a/f", 420u32)?
+    chmod_test_file("${c.dir}/v7z/f", 420u32)?
+    let atom_spec = r#"[{"op":"replace","file":"v7a/f","old":"old","new":"new"},{"op":"replace","file":"v7z/f","old":"old","new":"new"}]"#
+    let a_code = provide { ChmodOnExchange("${c.dir}/v7a/f", 384u32, 1, 1, std.sync.Atomic.new(0u64)) } {
+        try { let _ = execute_batch(a, parse_batch_items(atom_spec) ?? [], Options {})?; "ok" }
+        catch { r => if r.exit() == 5 && r.errors[0].message.contains("Not restored: v7a/f (original in ") { r.errors[0].code.clone() } else { "bad" } }
+    }
+    c.expect(a_code == "not_restored", "v0701 atomic rollback code: $a_code")
+    c.expect((std.sys.Fs.lstat("${c.dir}/v7a/f")?.mode & 4095) == 384u16, "v0701 atomic rollback mode")
+    for ent in std.sys.Fs.list("${c.dir}/v7a")? {
+        if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/v7a/${ent.name}")? }
+    }
+
+    c.put("v7a/f", "old\n")?
+    c.put("v7z/f", "old\n")?
+    chmod_test_file("${c.dir}/v7a/f", 420u32)?
+    chmod_test_file("${c.dir}/v7z/f", 420u32)?
+    let ma = provide { ChmodOnExchange("${c.dir}/v7a/f", 384u32, 1, 1, std.sync.Atomic.new(0u64)) } {
+        respond(a, r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"op":"replace","file":"v7a/f","old":"old","new":"new"},{"op":"replace","file":"v7z/f","old":"old","new":"new"}]}}}"#)
+    }
+    let ma_sc = ((std.json.Value.parse(ma.text) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect(ma.failed && (ma_sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64), "v0701 mcp atomic exit: ${ma.text}")
+    c.expect((((ma_sc.get("errors") ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored"), "v0701 mcp atomic code: ${ma.text}")
+    for ent in std.sys.Fs.list("${c.dir}/v7a")? {
+        if ent.name.starts_with(".bedit-") { std.sys.Fs.remove("${c.dir}/v7a/${ent.name}")? }
+    }
+
+    // 33. Undo preflight mode-only drift (`0644 -> 0600`) emits `changed` (exit 4) on CLI and live stdio MCP.
+    c.put("v7_x", "OLD\n")?
+    let _ = c.command(["/bin/chmod", "644", "v7_x"], [])?
+    let rep_r = c.want(0, "\"mode\":420", ["replace", "v7_x", "--old", "OLD", "--new", "NEW", "--json"])?
+    c.put("v7_rcpt.json", rep_r.out)?
+    let _ = c.command(["/bin/chmod", "600", "v7_x"], [])?
+    let u_drift = c.want(4, "\"code\":\"changed\"", ["undo", "v7_rcpt.json", "--json"])?
+    c.expect(u_drift.out.contains("0644") && u_drift.out.contains("0600"), "v0701 cli undo mode msg: ${u_drift.out}")
+    c.expect((std.sys.Fs.lstat("${c.dir}/v7_x")?.mode & 4095) == 384u16, "v0701 cli undo kept 0600")
+    let m_drift_rows = mcp_calls(c, ".", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_undo\",\"arguments\":{\"receipt\":${rep_r.out.trim()}}}}")?
+    c.expect(m_drift_rows.len() == 1 && m_drift_rows[0].contains("\"exit\":4") && m_drift_rows[0].contains("\"code\":\"changed\"") && m_drift_rows[0].contains("0644") && m_drift_rows[0].contains("0600"), "v0701 mcp undo mode: ${std.text.join(m_drift_rows, "\n")}")
+    c.expect((std.sys.Fs.lstat("${c.dir}/v7_x")?.mode & 4095) == 384u16, "v0701 mcp undo kept 0600")
+
+    // 34. Restrictive `umask 0277`: CLI & live stdio MCP create record `0400` (256) and immediate undo removes file.
+    let um_cli = c.command(["/bin/sh", "-c", "umask 0277; \"$$0\" create v7_y --content abc --json", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(um_cli.code == 0 && um_cli.out.contains("\"mode\":256"), "v0701 umask cli create: ${um_cli.code} ${um_cli.out} ${um_cli.err}")
+    c.expect((std.sys.Fs.lstat("${c.dir}/v7_y")?.mode & 4095) == 256u16, "v0701 umask cli stat")
+    c.put("v7_y_rcpt.json", um_cli.out)?
+    let um_undo = c.want(0, "\"deleted\":true", ["undo", "v7_y_rcpt.json", "--json"])?
+    c.expect(um_undo.out.contains("\"ok\":true") && !std.sys.Fs.exists("${c.dir}/v7_y")?, "v0701 umask cli undo: ${um_undo.out}")
+
+    c.put("v7_mcp_create", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_create","arguments":{"file":"v7_my","content":"abc"}}}"#)?
+    let um_mc = c.command(["/bin/sh", "-c", "umask 0277; \"$$0\" mcp --root . < v7_mcp_create", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(um_mc.code == 0 && um_mc.out.contains("\"isError\":false") && um_mc.out.contains("\"mode\":256"), "v0701 umask mcp create: ${um_mc.code} ${um_mc.out} ${um_mc.err}")
+    c.expect((std.sys.Fs.lstat("${c.dir}/v7_my")?.mode & 4095) == 256u16, "v0701 umask mcp stat")
+    let um_mc_sc = ((std.json.Value.parse(um_mc.out.trim()) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let um_mu_rows = mcp_calls(c, ".", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_undo\",\"arguments\":{\"receipt\":${um_mc_sc.encode()}}}}")?
+    c.expect(um_mu_rows.len() == 1 && um_mu_rows[0].contains("\"isError\":false") && !std.sys.Fs.exists("${c.dir}/v7_my")?, "v0701 umask mcp undo: ${std.text.join(um_mu_rows, "\n")}")
+
+    // Undo of a 0400 created file in a read-only parent directory (non-root) still refuses with `read_only` (exit 2).
+    let is_root = c.command(["/usr/bin/id", "-u"], [])?.out.trim() == "0"
+    if !is_root {
+        std.sys.Fs.make_dir_all("${c.dir}/v7_rodir")?
+        let ro_cr = c.command(["/bin/sh", "-c", "umask 0277; \"$$0\" create v7_rodir/y --content abc --json", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+        c.expect(ro_cr.code == 0 && ro_cr.out.contains("\"mode\":256"), "v0701 rodir create: ${ro_cr.out}")
+        c.put("v7_rodir_rcpt.json", ro_cr.out)?
+        let _ = c.command(["/bin/chmod", "555", "v7_rodir"], [])?
+        let ro_u = c.want(2, "\"code\":\"read_only\"", ["undo", "v7_rodir_rcpt.json", "--json"])?
+        c.expect(ro_u.out.contains("\"exit\":2"), "v0701 rodir undo: ${ro_u.out}")
+        let _ = c.command(["/bin/chmod", "755", "v7_rodir"], [])?
+        let _ = c.want(0, "\"deleted\":true", ["undo", "v7_rodir_rcpt.json", "--json"])?
+        c.expect(!std.sys.Fs.exists("${c.dir}/v7_rodir/y")?, "v0701 rodir cleanup")
+    }
 }

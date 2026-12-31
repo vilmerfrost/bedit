@@ -183,6 +183,10 @@ fn read_target(a: Access, root: str, rel: str) -> bsafe.pinned.SafeFile needs { 
 }
 
 fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
+    load_file(a, file, true)?
+}
+
+fn load_file(a: Access, file: str, require_writable: bool) -> Loaded needs { std.sys.Fs } fails { Refusal } {
     let (root, rel) = if a.selected {
         let d = destination(a, file)?
         let path = child_path(d.dir, d.name)
@@ -194,7 +198,7 @@ fn load(a: Access, file: str) -> Loaded needs { std.sys.Fs } fails { Refusal } {
     let f = read_target(a, root, rel)?
     if a.selected && f.path != child_path(root, rel) { fail Refusal.new("outside", "the file moved outside the selected path") }
     no_secret(a, f.path)?
-    if f.stat.mode != 0 && (f.stat.mode & 146) == 0 { fail Refusal.new("read_only", "the file is read-only") }
+    if require_writable && f.stat.mode != 0 && (f.stat.mode & 146) == 0 { fail Refusal.new("read_only", "the file is read-only") }
     if has_byte(f.bytes, 0) { fail Refusal.new("not_text", "the file is binary") }
     let dir = std.path.parent(f.path) ?? "/"
     let st = std.sys.Fs.lstat(dir) ?? fail Refusal.new("changed", "the folder of the file is gone")
