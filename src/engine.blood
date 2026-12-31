@@ -296,12 +296,9 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 enum RawGuard { Absent, Matched, Mismatched }
 
 @derive(Copy, Eq)
-enum RetryConflict { None, Overlap, Unprovable, LineBoundary }
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous }
 
-struct RetryTouch {
-    pre_shas: Vec<str> = [],
-    after_shas: Vec<str> = [],
-}
+const CONFLICT_SENTINEL_SHA: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
 fn raw_file_values(v: std.json.Value) -> Vec<str> {
     let std.json.Value.Object { keys, values } = v else { return [] }
@@ -325,50 +322,19 @@ fn count_key(v: std.json.Value, key: str) -> u64 {
     count
 }
 
-fn hex_matches_any(s: str, targets: Vec<str>) -> bool {
-    let low = std.text.ascii_lower_str(s)
-    for t in targets {
-        if t.starts_with(low) { return true }
-    }
-    false
-}
-
-fn pick_fail_closed_sha(pre_shas: Vec<str>, after_shas: Vec<str>) -> str {
-    for p in pre_shas {
-        if !after_shas.contains(p) { return p.clone() }
-    }
-    let cand = digest("bedit-duplicate-file-conflict:${std.text.join(after_shas, ",")}")
-    while after_shas.contains(cand) {
-        cand = digest(cand)
-    }
-    cand
-}
-
-fn pin_conflict_sha(raw: std.json.Value, pin: str, after_shas: Vec<str>) -> std.json.Value {
+fn pin_conflict_sentinel(raw: std.json.Value) -> std.json.Value {
     let n_sha = count_key(raw, "sha256")
     let n_exp = count_key(raw, "expected_sha256")
     if n_sha == 0 && n_exp == 0 {
-        return json_upsert_str(raw, "sha256", pin)
+        return json_upsert_str(raw, "sha256", CONFLICT_SENTINEL_SHA)
     }
     if n_sha > 0 && n_exp > 0 {
-        return json_set_str(json_set_str(raw, "sha256", pin), "expected_sha256", pin)
+        return json_set_str(json_set_str(raw, "sha256", CONFLICT_SENTINEL_SHA), "expected_sha256", CONFLICT_SENTINEL_SHA)
     }
-    if n_sha == 1 {
-        if (raw.get("sha256") ?? .Null).as_str() is .Some(s) {
-            if hex_prefix(s) && !hex_matches_any(s, after_shas) { return raw.clone() }
-        }
-        return json_set_str(raw, "sha256", pin)
+    if n_sha > 0 {
+        return json_set_str(raw, "sha256", CONFLICT_SENTINEL_SHA)
     }
-    if n_sha > 1 {
-        return json_set_str(raw, "sha256", pin)
-    }
-    if n_exp == 1 {
-        if (raw.get("expected_sha256") ?? .Null).as_str() is .Some(s) {
-            if s.len() == 64 && hex_prefix(s) && !hex_matches_any(s, after_shas) { return raw.clone() }
-        }
-        return json_set_str(raw, "expected_sha256", pin)
-    }
-    json_set_str(raw, "expected_sha256", pin)
+    json_set_str(raw, "expected_sha256", CONFLICT_SENTINEL_SHA)
 }
 
 fn has_duplicate_keys(v: std.json.Value) -> bool {
@@ -552,7 +518,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
                     planned_overlapped: bool) -> (std.json.Value, RetryConflict) {
     let std.json.Value.Object { .. } = raw else { return (raw.clone(), .None) }
     if has_duplicate_keys(raw) {
-        return (pin_conflict_sha(raw, pre_sha, [after_sha.clone()]), .Unprovable)
+        return (pin_conflict_sentinel(raw), .Ambiguous)
     }
     let guard = inspect_raw_guard(raw, pre_sha)
     if guard is .Mismatched { return (raw.clone(), .None) }
@@ -564,6 +530,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
     }
     let by_text_delete = op == "delete" && raw.get_view("old").is_some()
     let out = raw.clone()
+    let shifted = false
 
     if op == "lines" || (op == "delete" && !by_text_delete) {
         let .Some(s) = (raw.get("start") ?? .Null).as_u64() else {
@@ -580,6 +547,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
         let .Some((new_start, new_end)) = remapped else {
             return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
         }
+        if new_start != s || new_end != e { shifted = true }
         out = json_set_u64(out, "start", new_start)
         out = json_set_u64(out, "end", new_end)
     } else if op == "insert" {
@@ -596,6 +564,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             let .Some(new_start) = remapped else {
                 return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
             }
+            if new_start != s { shifted = true }
             out = json_set_u64(out, "start", new_start)
         } else {
             let .Some(e) = (raw.get("end") ?? .Null).as_u64() else {
@@ -605,6 +574,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             let .Some(new_end) = remapped else {
                 return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
             }
+            if new_end != e { shifted = true }
             out = json_set_u64(out, "end", new_end)
         }
     } else if by_text_delete || op == "replace" {
@@ -637,6 +607,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             }
             orig_ln = ln
             mapped_ln = new_line
+            if new_line != ln { shifted = true }
             out = json_set_u64(out, "line", new_line)
         }
         if replace_touches_applied(old_str, src, orig_lines, new_bytes, new_lines, spans, orig_ln, mapped_ln) {
@@ -650,6 +621,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
         let .Some((new_line, _)) = remapped else {
             return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
         }
+        if new_line != ln { shifted = true }
         out = json_set_u64(out, "line", new_line)
     } else if op == "replace-symbol" || op == "delete-symbol" || op == "after-symbol" ||
               op == "before-symbol" || op == "append-to-symbol" {
@@ -669,6 +641,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
                 return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
             }
             orig_ln = ln
+            if new_line != ln { shifted = true }
             out = json_set_u64(out, "line", new_line)
         }
         let sym_conflict = try {
@@ -686,6 +659,8 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
     if guard is .Matched {
         out = json_set_str(out, "sha256", after_sha)
         out = json_set_str(out, "expected_sha256", after_sha)
+    } else if shifted {
+        out = json_upsert_str(out, "sha256", after_sha)
     }
     (out, .None)
 }
@@ -725,7 +700,7 @@ fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str,
 
 fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, opt: Options,
                     mut definitions: Map<str, str>, mut errors: Vec<Refusal>, mut retry_overrides: Map<u64, std.json.Value>,
-                    mut retry_conflicts: Map<u64, RetryConflict>, mut retry_touches: Map<u64, RetryTouch>) {
+                    mut retry_conflicts: Map<u64, RetryConflict>, mut retry_touch_counts: Map<u64, u64>) {
     if g.edits.is_empty() { return }
     let src: [u8] = g.file.bytes
     let lines = Lines.of(src)
@@ -799,19 +774,16 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     if !opt.partial && errors.len() > 0 { return }
     let file_retries = Map.new<u64, std.json.Value>()
     let file_conflicts = Map.new<u64, RetryConflict>()
-    let recorded_pre: str = ""
-    let recorded_after: str = ""
+    let file_modified = false
     if opt.partial && !opt.dry && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
         refresh_hints(bytes, g.file.path, missed, mut errors)
         let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
         if !create {
-            recorded_pre = pre_sha.clone()
-            recorded_after = digest(bytes)
+            file_modified = true
             build_retry_overrides(src, g.file.path, lines, bytes, accepted_spans, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, false, mut file_retries, mut file_conflicts)
         } else if !g.fresh {
-            recorded_pre = pre_sha.clone()
-            recorded_after = digest(bytes)
+            file_modified = true
             let whole: Vec<Span> = [Span { from: 0, to: src.len(), text: bytes.clone() }]
             build_retry_overrides(src, g.file.path, lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, true, mut file_retries, mut file_conflicts)
@@ -824,11 +796,9 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
         record(mut tx, move g, lines, move bytes, opt, create, remove)?
         for idx in file_retries.keys() {
             if file_retries.lookup(idx) is .Some(v) { retry_overrides.insert(idx, v) }
-            if recorded_pre != "" {
-                let touch = retry_touches.get(idx) ?? RetryTouch {}
-                touch.pre_shas.push(recorded_pre.clone())
-                touch.after_shas.push(recorded_after.clone())
-                retry_touches.insert(idx, move touch)
+            if file_modified {
+                let n = (retry_touch_counts.get(idx) ?? 0u64) + 1
+                retry_touch_counts.insert(idx, n)
             }
         }
         for idx in file_conflicts.keys() {
@@ -905,16 +875,21 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let definitions = Map.new<str, str>()
     let retry_overrides = Map.new<u64, std.json.Value>()
     let retry_conflicts = Map.new<u64, RetryConflict>()
-    let retry_touches = Map.new<u64, RetryTouch>()
+    let retry_touch_counts = Map.new<u64, u64>()
     for g in move groups {
-        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors, mut retry_overrides, mut retry_conflicts, mut retry_touches)
+        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
     }
-    for idx in retry_touches.keys() {
-        if retry_touches.lookup(idx) is .Some(t) {
-            if t.after_shas.len() > 1 {
-                let pin = pick_fail_closed_sha(t.pre_shas, t.after_shas)
-                retry_overrides.insert(idx, pin_conflict_sha(items[idx].raw, pin, t.after_shas))
-                retry_conflicts.insert(idx, .Unprovable)
+    for idx in retry_touch_counts.keys() {
+        if (retry_touch_counts.lookup(idx) ?? 0u64) > 1 {
+            retry_overrides.insert(idx, pin_conflict_sentinel(items[idx].raw))
+            retry_conflicts.insert(idx, .Ambiguous)
+        }
+    }
+    if opt.partial && !opt.dry {
+        for item in items {
+            if item.err.is_some() && !retry_overrides.contains(item.index) && has_duplicate_keys(item.raw) {
+                retry_overrides.insert(item.index, pin_conflict_sentinel(item.raw))
+                retry_conflicts.insert(item.index, .Ambiguous)
             }
         }
     }
@@ -925,6 +900,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
                     .Overlap => ". Target span overlapped an applied edit on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
                     .LineBoundary => ". An applied edit merged or altered the target line boundary on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
                     .Unprovable => ". Target coordinates could not be proven disjoint from applied edits on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
+                    .Ambiguous => ". Target could not be proven disjoint across duplicate JSON keys; retry_spec is pinned to a conflict sentinel sha256, so fix the entry and re-read the file before retrying",
                     .None => "",
                 }
                 if note != "" { errors[i].message.push(note) }

@@ -686,7 +686,6 @@ fn partial_batch_retry_invariants(mut c: Case) needs { std.sys.Fs, std.sys.Proce
 /// `"file": null`, `"file": ""`, `"file": "other.json"`, and two-modified-files collision.
 fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let orig3 = "[\n1,\n2,\n3\n]\n"
-    let pre3 = digest(orig3)
     let after3 = "[\n2,\n3\n]\n"
 
     // 6a. Exact repro ("file": null, "file": "", "file": "other.json") via CLI.
@@ -699,7 +698,7 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
     let df1_retry = (df1_v.get("retry_spec") ?? .Null)
     for i in 0..3u64 {
         let item = df1_retry.at(i) ?? .Null
-        c.expect((item.get("sha256") ?? .Null).as_str() == Option.Some(pre3.clone()), "dup file pin $i: ${item.encode()}")
+        c.expect((item.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "dup file pin $i: ${item.encode()}")
     }
     let df1_fixed = df1_retry.encode().replace(",\"file\":null", "").replace(",\"file\":\"\"", "").replace(",\"file\":\"df_other.json\"", "")
     c.put("df1_retry.json", df1_fixed)?
@@ -710,7 +709,7 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
     c.put("m/df1.json", orig3)?
     let mdf1 = rpc_call(15, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"df1.json","op":"delete","start":2,"end":2},{"file":"df1.json","file":null,"op":"delete","start":2,"end":2}]}"#)
     let mdf_rows1 = mcp_calls(c, "m", mdf1)?
-    c.expect(mdf_rows1.len() == 1 && mdf_rows1[0].contains("\"isError\":true") && mdf_rows1[0].contains(pre3), "mcp dup file null 1: ${std.text.join(mdf_rows1, "\n")}")
+    c.expect(mdf_rows1.len() == 1 && mdf_rows1[0].contains("\"isError\":true") && mdf_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp dup file null 1: ${std.text.join(mdf_rows1, "\n")}")
     if c.wrong != "" { return }
     let mdf_sc = ((std.json.Value.parse(mdf_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
     let mdf_fixed = (mdf_sc.get("retry_spec") ?? .Null).encode().replace(",\"file\":null", "")
@@ -721,7 +720,6 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
 
     // 6c. Two modified files with pre_a == post_b via CLI + MCP: removing either "file" key refuses with sha256_mismatch.
     let orig4 = "[\n0,\n1,\n2,\n3\n]\n"
-    let pre4 = digest(orig4)
     c.put("dfa.json", orig3)?
     c.put("dfb.json", orig4)?
     c.put("dfab_spec.json", r#"[{"file":"dfa.json","op":"delete","start":2,"end":2},{"file":"dfb.json","op":"delete","start":2,"end":2},{"file":"dfa.json","file":"dfb.json","op":"delete","start":2,"end":2}]"#)?
@@ -730,7 +728,7 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
     c.same("dfb.json", orig3)?
     let dfab_v = std.json.Value.parse(dfab.out) ?? .Null
     let dfab_r0 = (dfab_v.get("retry_spec") ?? .Null).at(0) ?? .Null
-    c.expect((dfab_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre4.clone()), "two modified files pin: ${dfab_r0.encode()}")
+    c.expect((dfab_r0.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "two modified files pin: ${dfab_r0.encode()}")
     let dfab_enc = (dfab_v.get("retry_spec") ?? .Null).encode()
     c.put("dfab_a.json", dfab_enc.replace(",\"file\":\"dfb.json\"", ""))?
     c.put("dfab_b.json", dfab_enc.replace("\"file\":\"dfa.json\",", ""))?
@@ -743,7 +741,7 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
     c.put("m/dfb.json", orig4)?
     let mtw1 = rpc_call(17, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"dfa.json","op":"delete","start":2,"end":2},{"file":"dfb.json","op":"delete","start":2,"end":2},{"file":"dfa.json","file":"dfb.json","op":"delete","start":2,"end":2}]}"#)
     let mtw_rows1 = mcp_calls(c, "m", mtw1)?
-    c.expect(mtw_rows1.len() == 1 && mtw_rows1[0].contains(pre4), "mcp two modified 1: ${std.text.join(mtw_rows1, "\n")}")
+    c.expect(mtw_rows1.len() == 1 && mtw_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp two modified 1: ${std.text.join(mtw_rows1, "\n")}")
     if c.wrong != "" { return }
     let mtw_sc = ((std.json.Value.parse(mtw_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
     let mtw_enc = (mtw_sc.get("retry_spec") ?? .Null).encode()
@@ -755,4 +753,81 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
     c.expect(mtw_rows_b.len() == 1 && mtw_rows_b[0].contains("sha256_mismatch"), "mcp two modified b: ${std.text.join(mtw_rows_b, "\n")}")
     c.same("m/dfa.json", after3)?
     c.same("m/dfb.json", orig3)?
+
+    partial_batch_retry_sentinel_and_shift(mut c)?
+}
+
+/// Check 59 cold-stress invariants (CLI + MCP):
+/// 1) Duplicate-"file" entries referencing an identical untouched sibling pin the conflict sentinel SHA.
+/// 2) Shifted retry_spec entries without original sha256 pin after_sha so intervening external edits exit 4.
+fn partial_batch_retry_sentinel_and_shift(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let orig = "one\ntwo\nthree\nfour\n"
+    let after_del = "one\nthree\nfour\n"
+    let after_ins = "one\nadded\ntwo\nthree\nfour\n"
+    let after_ins_sha = digest(after_ins)
+    let ext = "external\n$after_ins"
+
+    // 7a. Identical f & g with duplicate "file" keys (CLI): replay keeping last "file":"g" exits 4, g untouched.
+    c.put("sf", orig)?
+    c.put("sg", orig)?
+    c.put("sfg_spec.json", r#"[{"file":"sf","op":"delete","start":2,"end":2},{"file":"sf","file":"sg","op":"delete","start":2,"end":2}]"#)?
+    let sfg = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "sfg_spec.json", "--partial", "--json"])?
+    c.same("sf", after_del)?
+    c.same("sg", orig)?
+    let sfg_v = std.json.Value.parse(sfg.out) ?? .Null
+    let sfg_enc = (sfg_v.get("retry_spec") ?? .Null).encode()
+    c.put("sfg_retry_g.json", sfg_enc.replace("\"file\":\"sf\",", ""))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "sfg_retry_g.json", "--json"])?
+    c.same("sg", orig)?
+    c.same("sf", after_del)?
+
+    // 7b. Identical f & g via MCP bedit_batch.
+    c.put("m/sf", orig)?
+    c.put("m/sg", orig)?
+    let msfg1 = rpc_call(20, "bedit_batch", r#"{"partial":true,"edits":[{"file":"sf","op":"delete","start":2,"end":2},{"file":"sf","file":"sg","op":"delete","start":2,"end":2}]}"#)
+    let msfg_rows1 = mcp_calls(c, "m", msfg1)?
+    c.expect(msfg_rows1.len() == 1 && msfg_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp sentinel sib 1: ${std.text.join(msfg_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let msfg_sc = ((std.json.Value.parse(msfg_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let msfg_g = (msfg_sc.get("retry_spec") ?? .Null).encode().replace("\"file\":\"sf\",", "")
+    let msfg2 = rpc_call(21, "bedit_batch", "{\"partial\":true,\"edits\":$msfg_g}")
+    let msfg_rows2 = mcp_calls(c, "m", msfg2)?
+    c.expect(msfg_rows2.len() == 1 && msfg_rows2[0].contains("sha256_mismatch"), "mcp sentinel sib 2: ${std.text.join(msfg_rows2, "\n")}")
+    c.same("m/sf", after_del)?
+    c.same("m/sg", orig)?
+
+    // 8a. Shifted retry_spec without original sha256 (CLI): blocks external edit with exit 4, succeeds cleanly without one.
+    c.put("shf", orig)?
+    c.put("shf_spec.json", r#"[{"file":"shf","op":"insert","start":2,"new":"added"},{"file":"shf","op":"lines","start":3,"end":3,"new":"THREE","typo":1}]"#)?
+    let shf = c.want(2, after_ins_sha, ["batch", "shf_spec.json", "--partial", "--json"])?
+    c.same("shf", after_ins)?
+    let shf_v = std.json.Value.parse(shf.out) ?? .Null
+    let shf_r0 = (shf_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((shf_r0.get("start") ?? .Null).as_u64() == Option.Some(4u64) && (shf_r0.get("sha256") ?? .Null).as_str() == Option.Some(after_ins_sha.clone()), "shifted pin: ${shf_r0.encode()}")
+    c.put("shf_retry.json", (shf_v.get("retry_spec") ?? .Null).encode().replace(",\"typo\":1", ""))?
+    c.put("shf", ext)?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "shf_retry.json", "--json"])?
+    c.same("shf", ext)?
+    c.put("shf", after_ins)?
+    let _ = c.want(0, "", ["batch", "shf_retry.json"])?
+    c.same("shf", "one\nadded\ntwo\nTHREE\nfour\n")?
+
+    // 8b. Shifted retry_spec without original sha256 via MCP bedit_batch.
+    c.put("m/shf", orig)?
+    let msh1 = rpc_call(22, "bedit_batch", r#"{"partial":true,"edits":[{"file":"shf","op":"insert","start":2,"new":"added"},{"file":"shf","op":"lines","start":3,"end":3,"new":"THREE","typo":1}]}"#)
+    let msh_rows1 = mcp_calls(c, "m", msh1)?
+    c.expect(msh_rows1.len() == 1 && msh_rows1[0].contains("\"start\":4") && msh_rows1[0].contains(after_ins_sha), "mcp shifted pin 1: ${std.text.join(msh_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let msh_sc = ((std.json.Value.parse(msh_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let msh_fixed = (msh_sc.get("retry_spec") ?? .Null).encode().replace(",\"typo\":1", "")
+    c.put("m/shf", ext)?
+    let msh_ext = rpc_call(23, "bedit_batch", "{\"partial\":true,\"edits\":$msh_fixed}")
+    let msh_rows_ext = mcp_calls(c, "m", msh_ext)?
+    c.expect(msh_rows_ext.len() == 1 && msh_rows_ext[0].contains("sha256_mismatch"), "mcp shifted pin ext: ${std.text.join(msh_rows_ext, "\n")}")
+    c.same("m/shf", ext)?
+    c.put("m/shf", after_ins)?
+    let msh_ok = rpc_call(24, "bedit_batch", "{\"partial\":true,\"edits\":$msh_fixed}")
+    let msh_rows_ok = mcp_calls(c, "m", msh_ok)?
+    c.expect(msh_rows_ok.len() == 1 && msh_rows_ok[0].contains("\"isError\":false"), "mcp shifted pin ok: ${std.text.join(msh_rows_ok, "\n")}")
+    c.same("m/shf", "one\nadded\ntwo\nTHREE\nfour\n")?
 }
