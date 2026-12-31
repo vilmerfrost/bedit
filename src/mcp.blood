@@ -77,6 +77,11 @@ fn tool_label(name: str) -> str {
 
 fn respond(a: Access, frame: [u8]) -> Answer needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let v = std.json.Value.parse_bytes(frame) ?? return Answer { text: rpc_error("null", -32700, "Parse error") }
+    if has_duplicate_keys(v) {
+        let raw_id: std.json.Value = if count_key(v, "id") == 1 { v.get("id") ?? .Null } else { .Null }
+        let err_id = if raw_id.is_str() || raw_id.is_number() { raw_id.encode() } else { "null" }
+        return Answer { text: rpc_error(err_id, -32600, "Invalid Request: duplicate JSON key"), failed: true }
+    }
     let method = (v.get("method") ?? .Null).as_str() ?? ""
     let raw_id = v.get("id") ?? .Null
     if (v.get("jsonrpc") ?? .Null).as_str() != Option.Some("2.0") || method == "" || !(raw_id.is_null() || raw_id.is_str() || raw_id.is_number()) { return Answer { text: rpc_error("null", -32600, "Invalid Request") } }

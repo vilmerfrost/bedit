@@ -569,31 +569,46 @@ fn partial_batch_retry_safety(mut c: Case) needs { std.sys.Fs, std.sys.Process }
     c.expect(mmal_rows2.len() == 1 && mmal_rows2[0].contains("\"isError\":false"), "mcp malformed 2: ${std.text.join(mmal_rows2, "\n")}")
     c.same("m/mal.json", "[\n0,\n1,\n22,\n3\n]\n")?
 
-    // 3. --dry-run retry_spec MUST NOT shift coordinates or refresh sha256 (CLI + MCP).
+    // 3. --dry-run --partial retry_spec matches live --partial coordinates & sha256 guards (CLI + MCP).
     let orig4 = "[\n1,\n2,\n3,\n4\n]\n"
     let pre4 = digest(orig4)
+    let after4 = "[\n0,\n1,\n2,\n3,\n4\n]\n"
+    let after4_sha = digest(after4)
     c.put("dry.json", orig4)?
     c.put("dry_spec.json", "[{\"file\":\"dry.json\",\"op\":\"insert\",\"start\":2,\"new\":\"0,\",\"sha256\":\"$pre4\"},{\"file\":\"dry.json\",\"op\":\"lines\",\"start\":3,\"end\":3,\"new\":\"bad,\",\"sha256\":\"$pre4\"}]")?
-    let dry = c.want(2, "\"start\":3", ["batch", "dry_spec.json", "--partial", "--dry-run", "--check-syntax", "--json"])?
+    let dry = c.want(2, "\"start\":4", ["batch", "dry_spec.json", "--partial", "--dry-run", "--check-syntax", "--json"])?
     c.same("dry.json", orig4)?
     let dry_v = std.json.Value.parse(dry.out) ?? .Null
     let dry_r0 = (dry_v.get("retry_spec") ?? .Null).at(0) ?? .Null
-    c.expect((dry_r0.get("start") ?? .Null).as_u64() == Option.Some(3u64) && (dry_r0.get("end") ?? .Null).as_u64() == Option.Some(3u64) && (dry_r0.get("sha256") ?? .Null).as_str() == Option.Some(pre4.clone()), "dry-run retry untouched: ${dry_r0.encode()}")
+    c.expect((dry_r0.get("start") ?? .Null).as_u64() == Option.Some(4u64) && (dry_r0.get("end") ?? .Null).as_u64() == Option.Some(4u64) && (dry_r0.get("sha256") ?? .Null).as_str() == Option.Some(after4_sha.clone()), "dry-run retry parity: ${dry_r0.encode()}")
     c.put("dry_retry.json", (dry_v.get("retry_spec") ?? .Null).encode().replace("bad,", "22,"))?
+    // Replaying corrected preview retry_spec BEFORE live --partial fails closed (exit 4).
+    let _ = c.want(4, "sha256_mismatch", ["batch", "dry_retry.json", "--check-syntax", "--json"])?
+    c.same("dry.json", orig4)?
+    // Applying live --partial emits identical retry_spec and then replay produces [0,1,22,3,4].
+    let live4 = c.want(2, "\"start\":4", ["batch", "dry_spec.json", "--partial", "--check-syntax", "--json"])?
+    let live4_v = std.json.Value.parse(live4.out) ?? .Null
+    c.expect((dry_v.get("retry_spec") ?? .Null).encode() == (live4_v.get("retry_spec") ?? .Null).encode(), "dry vs live retry_spec parity")
     let _ = c.want(0, "", ["batch", "dry_retry.json", "--check-syntax"])?
-    c.same("dry.json", "[\n1,\n22,\n3,\n4\n]\n")?
+    c.same("dry.json", "[\n0,\n1,\n22,\n3,\n4\n]\n")?
 
     c.put("m/dry.json", orig4)?
     let mdry1 = rpc_call(9, "bedit_batch", "{\"partial\":true,\"dry_run\":true,\"check_syntax\":true,\"edits\":[{\"file\":\"dry.json\",\"op\":\"insert\",\"start\":2,\"new\":\"0,\"},{\"file\":\"dry.json\",\"op\":\"lines\",\"start\":3,\"end\":3,\"new\":\"bad,\",\"sha256\":\"$pre4\"}]}")
     let mdry_rows1 = mcp_calls(c, "m", mdry1)?
-    c.expect(mdry_rows1.len() == 1 && mdry_rows1[0].contains("\"start\":3") && mdry_rows1[0].contains(pre4), "mcp dry 1: ${std.text.join(mdry_rows1, "\n")}")
+    c.expect(mdry_rows1.len() == 1 && mdry_rows1[0].contains("\"start\":4") && mdry_rows1[0].contains(after4_sha), "mcp dry 1: ${std.text.join(mdry_rows1, "\n")}")
     if c.wrong != "" { return }
     let mdry_sc = ((std.json.Value.parse(mdry_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
     let mdry_fixed = (mdry_sc.get("retry_spec") ?? .Null).encode().replace("bad,", "22,")
-    let mdry2 = rpc_call(10, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mdry_fixed}")
+    let mdry_pre = rpc_call(10, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mdry_fixed}")
+    let mdry_rows_pre = mcp_calls(c, "m", mdry_pre)?
+    c.expect(mdry_rows_pre.len() == 1 && mdry_rows_pre[0].contains("sha256_mismatch"), "mcp dry pre: ${std.text.join(mdry_rows_pre, "\n")}")
+    c.same("m/dry.json", orig4)?
+    let mdry_live = rpc_call(101, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":[{\"file\":\"dry.json\",\"op\":\"insert\",\"start\":2,\"new\":\"0,\"},{\"file\":\"dry.json\",\"op\":\"lines\",\"start\":3,\"end\":3,\"new\":\"bad,\",\"sha256\":\"$pre4\"}]}")
+    let _ = mcp_calls(c, "m", mdry_live)?
+    let mdry2 = rpc_call(102, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mdry_fixed}")
     let mdry_rows2 = mcp_calls(c, "m", mdry2)?
     c.expect(mdry_rows2.len() == 1 && mdry_rows2[0].contains("\"isError\":false"), "mcp dry 2: ${std.text.join(mdry_rows2, "\n")}")
-    c.same("m/dry.json", "[\n1,\n22,\n3,\n4\n]\n")?
+    c.same("m/dry.json", "[\n0,\n1,\n22,\n3,\n4\n]\n")?
 
     partial_batch_retry_invariants(mut c)?
 }
@@ -705,9 +720,15 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
     let _ = c.want(4, "sha256_mismatch", ["batch", "df1_retry.json", "--partial", "--check-syntax", "--json"])?
     c.same("df1.json", after3)?
 
-    // 6b. Exact repro ("file": null) via MCP bedit_batch.
+    // 6b. Exact repro ("file": null) via MCP bedit_batch: raw JSON-RPC rejects (-32600, zero writes);
+    //     string-encoded edits pins CONFLICT_SENTINEL_SHA.
     c.put("m/df1.json", orig3)?
-    let mdf1 = rpc_call(15, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"df1.json","op":"delete","start":2,"end":2},{"file":"df1.json","file":null,"op":"delete","start":2,"end":2}]}"#)
+    let mdf1_raw = rpc_call(15, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"df1.json","op":"delete","start":2,"end":2},{"file":"df1.json","file":null,"op":"delete","start":2,"end":2}]}"#)
+    let mdf_raw_rows = mcp_calls(c, "m", mdf1_raw)?
+    c.expect(mdf_raw_rows.len() == 1 && mdf_raw_rows[0].contains("-32600") && mdf_raw_rows[0].contains("duplicate"), "mcp dup file null raw: ${std.text.join(mdf_raw_rows, "\n")}")
+    c.same("m/df1.json", orig3)?
+    let mdf1_str = std.json.encode(r#"[{"file":"df1.json","op":"delete","start":2,"end":2},{"file":"df1.json","file":null,"op":"delete","start":2,"end":2}]"#)
+    let mdf1 = rpc_call(15, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mdf1_str}")
     let mdf_rows1 = mcp_calls(c, "m", mdf1)?
     c.expect(mdf_rows1.len() == 1 && mdf_rows1[0].contains("\"isError\":true") && mdf_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp dup file null 1: ${std.text.join(mdf_rows1, "\n")}")
     if c.wrong != "" { return }
@@ -739,7 +760,13 @@ fn partial_batch_retry_dup_file(mut c: Case) needs { std.sys.Fs, std.sys.Process
 
     c.put("m/dfa.json", orig3)?
     c.put("m/dfb.json", orig4)?
-    let mtw1 = rpc_call(17, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"dfa.json","op":"delete","start":2,"end":2},{"file":"dfb.json","op":"delete","start":2,"end":2},{"file":"dfa.json","file":"dfb.json","op":"delete","start":2,"end":2}]}"#)
+    let mtw1_raw = rpc_call(17, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"dfa.json","op":"delete","start":2,"end":2},{"file":"dfb.json","op":"delete","start":2,"end":2},{"file":"dfa.json","file":"dfb.json","op":"delete","start":2,"end":2}]}"#)
+    let mtw_raw_rows = mcp_calls(c, "m", mtw1_raw)?
+    c.expect(mtw_raw_rows.len() == 1 && mtw_raw_rows[0].contains("-32600") && mtw_raw_rows[0].contains("duplicate"), "mcp two modified raw: ${std.text.join(mtw_raw_rows, "\n")}")
+    c.same("m/dfa.json", orig3)?
+    c.same("m/dfb.json", orig4)?
+    let mtw1_str = std.json.encode(r#"[{"file":"dfa.json","op":"delete","start":2,"end":2},{"file":"dfb.json","op":"delete","start":2,"end":2},{"file":"dfa.json","file":"dfb.json","op":"delete","start":2,"end":2}]"#)
+    let mtw1 = rpc_call(17, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mtw1_str}")
     let mtw_rows1 = mcp_calls(c, "m", mtw1)?
     c.expect(mtw_rows1.len() == 1 && mtw_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp two modified 1: ${std.text.join(mtw_rows1, "\n")}")
     if c.wrong != "" { return }
@@ -781,10 +808,16 @@ fn partial_batch_retry_sentinel_and_shift(mut c: Case) needs { std.sys.Fs, std.s
     c.same("sg", orig)?
     c.same("sf", after_del)?
 
-    // 7b. Identical f & g via MCP bedit_batch.
+    // 7b. Identical f & g via MCP bedit_batch: raw JSON-RPC rejects (-32600, zero writes); string edits pins sentinel.
     c.put("m/sf", orig)?
     c.put("m/sg", orig)?
-    let msfg1 = rpc_call(20, "bedit_batch", r#"{"partial":true,"edits":[{"file":"sf","op":"delete","start":2,"end":2},{"file":"sf","file":"sg","op":"delete","start":2,"end":2}]}"#)
+    let msfg1_raw = rpc_call(20, "bedit_batch", r#"{"partial":true,"edits":[{"file":"sf","op":"delete","start":2,"end":2},{"file":"sf","file":"sg","op":"delete","start":2,"end":2}]}"#)
+    let msfg_raw_rows = mcp_calls(c, "m", msfg1_raw)?
+    c.expect(msfg_raw_rows.len() == 1 && msfg_raw_rows[0].contains("-32600") && msfg_raw_rows[0].contains("duplicate"), "mcp sentinel sib raw: ${std.text.join(msfg_raw_rows, "\n")}")
+    c.same("m/sf", orig)?
+    c.same("m/sg", orig)?
+    let msfg1_str = std.json.encode(r#"[{"file":"sf","op":"delete","start":2,"end":2},{"file":"sf","file":"sg","op":"delete","start":2,"end":2}]"#)
+    let msfg1 = rpc_call(20, "bedit_batch", "{\"partial\":true,\"edits\":$msfg1_str}")
     let msfg_rows1 = mcp_calls(c, "m", msfg1)?
     c.expect(msfg_rows1.len() == 1 && msfg_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp sentinel sib 1: ${std.text.join(msfg_rows1, "\n")}")
     if c.wrong != "" { return }
@@ -893,10 +926,14 @@ fn partial_batch_retry_unconditional(mut c: Case) needs { std.sys.Fs, std.sys.Pr
     c.same("da", abc)?
     c.same("db", abc)?
 
-    // 10b. --dry-run duplicate "file" keys a/b via MCP bedit_batch.
+    // 10b. --dry-run duplicate "file" keys a/b via MCP bedit_batch: raw JSON-RPC rejects (-32600); string edits pins sentinel.
     c.put("m/da", abc)?
     c.put("m/db", abc)?
-    let mdab1 = rpc_call(28, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"file":"da","op":"delete","start":1,"end":1},{"file":"da","file":"db","op":"delete","start":2,"end":2}]}"#)
+    let mdab1_raw = rpc_call(28, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"file":"da","op":"delete","start":1,"end":1},{"file":"da","file":"db","op":"delete","start":2,"end":2}]}"#)
+    let mdab_raw_rows = mcp_calls(c, "m", mdab1_raw)?
+    c.expect(mdab_raw_rows.len() == 1 && mdab_raw_rows[0].contains("-32600") && mdab_raw_rows[0].contains("duplicate"), "mcp dry dup raw: ${std.text.join(mdab_raw_rows, "\n")}")
+    let mdab1_str = std.json.encode(r#"[{"file":"da","op":"delete","start":1,"end":1},{"file":"da","file":"db","op":"delete","start":2,"end":2}]"#)
+    let mdab1 = rpc_call(28, "bedit_batch", "{\"partial\":true,\"dry_run\":true,\"edits\":$mdab1_str}")
     let mdab_rows1 = mcp_calls(c, "m", mdab1)?
     c.expect(mdab_rows1.len() == 1 && mdab_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp dry dup 1: ${std.text.join(mdab_rows1, "\n")}")
     if c.wrong != "" { return }
@@ -981,9 +1018,14 @@ fn partial_batch_retry_fresh_create_and_nested_dup(mut c: Case) needs { std.sys.
     let _ = c.want(4, "sha256_mismatch", ["batch", "nd_retry.json", "--json"])?
     c.same("nd", "a")?
 
-    // 12b. Exact Astra repro #2 via MCP bedit_batch (dry_run: true).
+    // 12b. Exact Astra repro #2 via MCP bedit_batch (dry_run: true): raw JSON-RPC rejects (-32600); string edits pins sentinel.
     c.put("m/nd", "a")?
-    let mnd1 = rpc_call(33, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}},{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":[{"\u0078":1,"x":2}]}]}"#)
+    let mnd1_raw = rpc_call(33, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}},{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":[{"\u0078":1,"x":2}]}]}"#)
+    let mnd_raw_rows = mcp_calls(c, "m", mnd1_raw)?
+    c.expect(mnd_raw_rows.len() == 1 && mnd_raw_rows[0].contains("-32600") && mnd_raw_rows[0].contains("duplicate"), "mcp nested dup raw: ${std.text.join(mnd_raw_rows, "\n")}")
+    c.same("m/nd", "a")?
+    let mnd1_str = std.json.encode(r#"[{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}},{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":[{"\u0078":1,"x":2}]}]"#)
+    let mnd1 = rpc_call(33, "bedit_batch", "{\"partial\":true,\"dry_run\":true,\"edits\":$mnd1_str}")
     let mnd_rows1 = mcp_calls(c, "m", mnd1)?
     c.expect(mnd_rows1.len() == 1 && mnd_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp nested dup 1: ${std.text.join(mnd_rows1, "\n")}")
     if c.wrong != "" { return }
@@ -1323,4 +1365,96 @@ fn partial_batch_retry_apfs_unicode_and_ancestor(mut c: Case, case_insensitive: 
         c.same("m/${e_nfc}", "a")?
         c.same("m/${e_nfd}", "b")?
     }
+
+    partial_batch_dry_run_and_mcp_dup_envelope(mut c)?
+}
+
+/// Check 59 Cold Stress #3 regressions (CLI + MCP):
+/// 17) `--dry-run --partial` emits byte-for-byte identical `retry_spec` coordinates and `after_sha` /
+///     `CONFLICT_SENTINEL_SHA` guards as live `--partial`, and dry-run overwrite creates never clobber
+///     files created externally in between.
+/// 18) MCP JSON-RPC rejects duplicate keys anywhere in the request envelope (`params`, `params.name`,
+///     `method`, `arguments`, `id`, Unicode-escaped keys) with `-32600` and zero file mutations.
+fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // 17a. Exact Sol 6.1 Finding 1 repro (CLI): q.json preview vs live parity + replay before/after/external.
+    let orig = "[\n1,\n2,\n3\n]\n"
+    let after_ins = "[\n0,\n1,\n2,\n3\n]\n"
+    let after_sha = digest(after_ins)
+    let ext = "[\n99,\n0,\n1,\n2,\n3\n]\n"
+    c.put("cs3_q.json", orig)?
+    c.put("cs3_spec.json", r#"[{"file":"cs3_q.json","op":"insert","start":2,"new":"0,"},{"file":"cs3_q.json","op":"lines","start":3,"end":3,"new":"bad,"}]"#)?
+    let dry = c.want(2, after_sha, ["batch", "cs3_spec.json", "--partial", "--check-syntax", "--dry-run", "--json"])?
+    c.same("cs3_q.json", orig)?
+    let dry_v = std.json.Value.parse(dry.out) ?? .Null
+    let dry_r0 = (dry_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((dry_r0.get("start") ?? .Null).as_u64() == Option.Some(4u64) && (dry_r0.get("end") ?? .Null).as_u64() == Option.Some(4u64) && (dry_r0.get("sha256") ?? .Null).as_str() == Option.Some(after_sha.clone()), "cs3 dry pin: ${dry_r0.encode()}")
+    let dry_fixed = (dry_v.get("retry_spec") ?? .Null).encode().replace("bad,", "22,")
+    c.put("cs3_retry.json", dry_fixed)?
+    // Replay BEFORE live --partial -> exit 4, disk untouched.
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs3_retry.json", "--check-syntax", "--json"])?
+    c.same("cs3_q.json", orig)?
+    // Live --partial emits byte-for-byte identical retry_spec.
+    let live = c.want(2, after_sha, ["batch", "cs3_spec.json", "--partial", "--check-syntax", "--json"])?
+    let live_v = std.json.Value.parse(live.out) ?? .Null
+    c.expect((dry_v.get("retry_spec") ?? .Null).encode() == (live_v.get("retry_spec") ?? .Null).encode(), "cs3 dry==live retry_spec")
+    c.same("cs3_q.json", after_ins)?
+    // Replay AFTER external edit -> exit 4, disk untouched.
+    c.put("cs3_q.json", ext)?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs3_retry.json", "--check-syntax", "--json"])?
+    c.same("cs3_q.json", ext)?
+    // Replay AFTER live --partial -> [0,1,22,3], exit 0.
+    c.put("cs3_q.json", after_ins)?
+    let _ = c.want(0, "", ["batch", "cs3_retry.json", "--check-syntax"])?
+    c.same("cs3_q.json", "[\n0,\n1,\n22,\n3\n]\n")?
+
+    // 17b. Dry-run overwrite create guard (CLI + MCP): sibling conflict AND standalone non-existent overwrite create.
+    c.put("cs3_ow_sib.json", r#"[{"file":"cs3_sib.txt","op":"create","content":"first\n"},{"file":"cs3_sib.txt","op":"create","content":"second\n","overwrite":true}]"#)?
+    let ow_sib = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs3_ow_sib.json", "--partial", "--dry-run", "--json"])?
+    c.expect(!std.sys.Fs.exists("${c.dir}/cs3_sib.txt")?, "dry-run wrote cs3_sib.txt")
+    let ow_sib_v = std.json.Value.parse(ow_sib.out) ?? .Null
+    c.put("cs3_ow_sib_retry.json", (ow_sib_v.get("retry_spec") ?? .Null).encode())?
+    c.put("cs3_sib.txt", "external\n")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs3_ow_sib_retry.json", "--json"])?
+    c.same("cs3_sib.txt", "external\n")?
+
+    c.put("cs3_ow_solo.json", r#"[{"file":"cs3_new.json","op":"create","content":"{bad","overwrite":true}]"#)?
+    let ow_solo = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs3_ow_solo.json", "--partial", "--check-syntax", "--dry-run", "--json"])?
+    c.expect(!std.sys.Fs.exists("${c.dir}/cs3_new.json")?, "dry-run wrote cs3_new.json")
+    let ow_solo_v = std.json.Value.parse(ow_solo.out) ?? .Null
+    c.put("cs3_ow_solo_retry.json", (ow_solo_v.get("retry_spec") ?? .Null).encode().replace("{bad", "{}"))?
+    c.put("cs3_new.json", "{\"keep\":true}\n")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs3_ow_solo_retry.json", "--check-syntax", "--json"])?
+    c.same("cs3_new.json", "{\"keep\":true}\n")?
+
+    let mow_dry = rpc_call(49, "bedit_batch", r#"{"partial":true,"dry_run":true,"check_syntax":true,"edits":[{"file":"cs3_mnew.json","op":"create","content":"{bad","overwrite":true}]}"#)
+    let mow_rows = mcp_calls(c, "m", mow_dry)?
+    c.expect(mow_rows.len() == 1 && mow_rows[0].contains(CONFLICT_SENTINEL_SHA), "mcp dry ow: ${std.text.join(mow_rows, "\n")}")
+    if c.wrong != "" { return }
+    let mow_sc = ((std.json.Value.parse(mow_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mow_fixed = (mow_sc.get("retry_spec") ?? .Null).encode().replace("{bad", "{}")
+    c.put("m/cs3_mnew.json", "{\"keep\":1}\n")?
+    let mow_rep = rpc_call(50, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$mow_fixed}")
+    let mow_rep_rows = mcp_calls(c, "m", mow_rep)?
+    c.expect(mow_rep_rows.len() == 1 && mow_rep_rows[0].contains("sha256_mismatch"), "mcp dry ow rep: ${std.text.join(mow_rep_rows, "\n")}")
+    c.same("m/cs3_mnew.json", "{\"keep\":1}\n")?
+
+    // 18. Exact Sol 6.1 Finding 2 repros over `bedit mcp` binary: duplicate keys anywhere in JSON-RPC envelope.
+    c.put("m/dup_env.txt", "old\n")?
+    let dup_frames = std.text.join([
+        r#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"FIRST"}},"params":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"SECOND"}}}"#,
+        r#"{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"bedit_replace","name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"SECOND"}}}"#,
+        r#"{"jsonrpc":"2.0","id":53,"method":"ping","method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"SECOND"}}}"#,
+        r#"{"jsonrpc":"2.0","id":54,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"FIRST"},"arguments":{"file":"dup_env.txt","old":"old","new":"SECOND"}}}"#,
+        r#"{"jsonrpc":"2.0","id":55,"id":56,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"SECOND"}}}"#,
+        r#"{"jsonrpc":"2.0","id":57,"method":"tools/call","\u0070arams":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"FIRST"}},"params":{"name":"bedit_replace","arguments":{"file":"dup_env.txt","old":"old","new":"SECOND"}}}"#,
+    ], "\n")
+    let dup_rows = mcp_calls(c, "m", dup_frames)?
+    c.expect(dup_rows.len() == 6, "mcp dup env count: ${dup_rows.len()}")
+    for i in 0..dup_rows.len() {
+        c.expect(dup_rows[i].contains("-32600") && dup_rows[i].contains("duplicate"), "mcp dup env $i: ${dup_rows[i]}")
+    }
+    c.same("m/dup_env.txt", "old\n")?
+    let clean_rows = mcp_calls(c, "m", rpc_call(58, "bedit_replace", r#"{"file":"dup_env.txt","old":"old","new":"CLEAN"}"#))?
+    c.expect(clean_rows.len() == 1 && clean_rows[0].contains("\"isError\":false"), "mcp clean after dup: ${std.text.join(clean_rows, "\n")}")
+    c.same("m/dup_env.txt", "CLEAN\n")?
 }

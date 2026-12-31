@@ -39,6 +39,7 @@ The 14 tools are `bedit_create`, `bedit_replace`, `bedit_lines`, `bedit_symbol`,
 `bedit_edit_table_cell`, `bedit_split_string` and `bedit_scratch`. The last eight take the flags of their commands as
 fields, with `_` in place of `-`.
 Send one JSON-RPC message per line. Blank lines and notifications have no reply.
+Duplicate JSON keys anywhere in a request are rejected with error `-32600` before execution.
 If `tools/call` lacks a nonempty string in `params.name`, the server returns error `-32602` with the request ID.
 
 All tools accept an optional `root` string for one call. Relative roots start at the server's first root.
@@ -491,7 +492,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (117 tests), then `./bedit torture-check --all` (59 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (119 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

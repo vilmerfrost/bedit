@@ -296,7 +296,7 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 enum RawGuard { Absent, Matched, Mismatched }
 
 @derive(Copy, Eq)
-enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict }
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict, OverwriteGuard }
 
 const CONFLICT_SENTINEL_SHA: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -958,11 +958,16 @@ fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: 
     let by_path = Map.new<str, u64>()
     let by_canon = Map.new<str, u64>()
     let by_id = Map.new<std.sys.FileId, u64>()
+    let by_ci = Map.new<str, u64>()
+    let ci_cache = Map.new<str, bool>()
     for ti in 0..targets.len() {
         let p = targets[ti].path
         by_path.insert(p.clone(), ti)
         if resolve_opt(p) is .Some(canon) { by_canon.insert(canon, ti) }
         if stat_file_id(p) is .Some(fid) { by_id.insert(fid, ti) }
+        if targets[ti].fresh {
+            if ci_path_key(p, mut ci_cache) is .Some(ci) { by_ci.insert(ci, ti) }
+        }
     }
     for idx in bad_idx {
         if retry_overrides.contains(idx) { continue }
@@ -980,7 +985,12 @@ fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: 
                 if ident.id is .Some(fid) { hit = by_id.lookup(fid) }
             }
             if hit.is_none() {
-                if ident.norm is .Some(n) { hit = by_path.lookup(n) }
+                if ident.norm is .Some(n) {
+                    hit = by_path.lookup(n)
+                    if hit.is_none() && !by_ci.is_empty() {
+                        if ci_path_key(n, mut ci_cache) is .Some(ci) { hit = by_ci.lookup(ci) }
+                    }
+                }
             }
             if hit is .Some(ti) {
                 if seen.insert(ti) { matched.push(ti) }
@@ -1008,6 +1018,57 @@ fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: 
     }
 }
 
+fn has_valid_raw_guard(raw: std.json.Value) -> bool {
+    let has_legacy = raw.get_view("sha256").is_some()
+    let has_expected = raw.get_view("expected_sha256").is_some()
+    if has_legacy == has_expected { return false }
+    if has_legacy {
+        let .Some(s) = (raw.get("sha256") ?? .Null).as_str() else { return false }
+        return hex_prefix(s)
+    }
+    let .Some(s) = (raw.get("expected_sha256") ?? .Null).as_str() else { return false }
+    s.len() == 64 && hex_prefix(s)
+}
+
+/// Ensures failed standalone `create` entries with `overwrite: true` cannot silently clobber
+/// a file created or modified externally between a partial run (live or dry-run) and replay.
+fn guard_failed_overwrite_creates(a: Access, items: Vec<BatchEntry>, bad_idx: Vec<u64>,
+                                  mut retry_overrides: Map<u64, std.json.Value>,
+                                  mut retry_conflicts: Map<u64, RetryConflict>) needs { std.sys.Fs } {
+    for idx in bad_idx {
+        if retry_overrides.contains(idx) { continue }
+        let raw = items[idx].raw
+        let std.json.Value.Object { .. } = raw else { continue }
+        if (raw.get("op") ?? .Null).as_str() != Option.Some("create") { continue }
+        if (raw.get("overwrite") ?? .Null).as_bool() != Option.Some(true) { continue }
+        if has_valid_raw_guard(raw) { continue }
+        let file = (raw.get("file") ?? .Null).as_str() ?? ""
+        let existing_sha: Option<str> = if file != "" {
+            try {
+                let d = destination(a, file)?
+                let made: Vec<Made> = []
+                let id = create_folder(d, false, true, mut made)?
+                if id.is_some() {
+                    let f = open_folder(d.dir, id, true)?
+                    defer leave(move f)
+                    if original(a, d, f, true)? is .Some(old) { .Some(digest(old.bytes)) } else { .None }
+                } else { .None }
+            } catch { Refusal { .. } => .None }
+        } else { .None }
+        if existing_sha is .Some(pre_sha) {
+            if count_key(raw, "sha256") > 0 || count_key(raw, "expected_sha256") > 0 {
+                retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+                retry_conflicts.insert(idx, .OverwriteGuard)
+            } else {
+                retry_overrides.insert(idx, json_upsert_str(raw, "sha256", pre_sha))
+            }
+        } else {
+            retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+            retry_conflicts.insert(idx, .OverwriteGuard)
+        }
+    }
+}
+
 fn append_retry_conflict_notes(mut errors: Vec<Refusal>, retry_conflicts: Map<u64, RetryConflict>) {
     if retry_conflicts.is_empty() { return }
     for i in 0..errors.len() {
@@ -1019,6 +1080,7 @@ fn append_retry_conflict_notes(mut errors: Vec<Refusal>, retry_conflicts: Map<u6
                 .Ambiguous => ". Target could not be proven disjoint across duplicate JSON keys; retry_spec is pinned to a conflict sentinel sha256, so fix the entry and re-read the file before retrying",
                 .CreateConflict => ". Target file was created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
                 .SentinelConflict => ". Target conflicted with an applied edit on this file; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
+                .OverwriteGuard => ". Overwrite create had no existing file sha256 guard; retry_spec is pinned to a conflict sentinel sha256 so replay cannot clobber a file created in between",
                 .None => "",
             }
             if note != "" { errors[i].message.push(note) }
@@ -1147,7 +1209,7 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
     let file_conflicts = Map.new<u64, RetryConflict>()
     let file_modified = false
     let target_info: Option<CommittedTarget> = .None
-    if opt.partial && !opt.dry && !remove {
+    if opt.partial && !remove {
         if !(std.bytes.cmp(src, bytes) is .Equal) {
             refresh_hints(bytes, g.file.path, missed, mut errors)
         }
@@ -1259,7 +1321,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             let _ = grouped.insert(idx)
         } catch { r => { r.edit = idx; r.file = e.file.clone(); errors.push(move r) } }
     }
-    if opt.partial && !opt.dry {
+    if opt.partial {
         for item in items {
             if grouped.contains(item.index) { continue }
             let matched = Set.new<u64>()
@@ -1320,7 +1382,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     }
     errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
     let (ok_idx, bad_idx) = partition_indices(checked, errors)
-    if !opt.dry && !committed_targets.is_empty() && !bad_idx.is_empty() {
+    if !committed_targets.is_empty() && !bad_idx.is_empty() {
         resolve_post_commit_aliases(a, committed_targets, items, bad_idx, mut retry_overrides, mut retry_conflicts)
     }
     for idx in skipped_edits.items_view() {
@@ -1329,6 +1391,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             retry_conflicts.insert(idx, .CreateConflict)
         }
     }
+    guard_failed_overwrite_creates(a, items, bad_idx, mut retry_overrides, mut retry_conflicts)
     append_retry_conflict_notes(mut errors, retry_conflicts)
     clip_diff(mut tx)
     let Transaction { out, .. } = move tx
