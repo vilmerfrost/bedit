@@ -830,4 +830,81 @@ fn partial_batch_retry_sentinel_and_shift(mut c: Case) needs { std.sys.Fs, std.s
     let msh_rows_ok = mcp_calls(c, "m", msh_ok)?
     c.expect(msh_rows_ok.len() == 1 && msh_rows_ok[0].contains("\"isError\":false"), "mcp shifted pin ok: ${std.text.join(msh_rows_ok, "\n")}")
     c.same("m/shf", "one\nadded\ntwo\nTHREE\nfour\n")?
+
+    partial_batch_retry_unconditional(mut c)?
+}
+
+/// Check 59 unconditional retry_spec guards (CLI + MCP):
+/// 9) Unshifted failed edit on a modified file STILL pins after_sha (blocks external edit with exit 4).
+/// 10) Duplicate JSON keys under --dry-run STILL pin CONFLICT_SENTINEL_SHA (replay exits 4, sibling untouched).
+fn partial_batch_retry_unconditional(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let orig = "[\n1,\n2,\n3\n]\n"
+    let after_ins = "[\n1,\n2,\n4,\n3\n]\n"
+    let after_sha = digest(after_ins)
+    let ext = "[\n99,\n1,\n2,\n4,\n3\n]\n"
+
+    // 9a. Unshifted lines 3..3 ("oops,") after insert 4 ("4,") + external edit at line 2 -> exit 4 (CLI).
+    c.put("unsh.json", orig)?
+    c.put("unsh_spec.json", r#"[{"file":"unsh.json","op":"insert","start":4,"new":"4,"},{"file":"unsh.json","op":"lines","start":3,"end":3,"new":"oops,"}]"#)?
+    let unsh = c.want(2, after_sha, ["batch", "unsh_spec.json", "--partial", "--check-syntax", "--json"])?
+    c.same("unsh.json", after_ins)?
+    let unsh_v = std.json.Value.parse(unsh.out) ?? .Null
+    let unsh_r0 = (unsh_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((unsh_r0.get("start") ?? .Null).as_u64() == Option.Some(3u64) && (unsh_r0.get("end") ?? .Null).as_u64() == Option.Some(3u64) && (unsh_r0.get("sha256") ?? .Null).as_str() == Option.Some(after_sha.clone()), "unshifted pin: ${unsh_r0.encode()}")
+    c.put("unsh_retry.json", (unsh_v.get("retry_spec") ?? .Null).encode().replace("oops,", "22,"))?
+    c.put("unsh.json", ext)?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "unsh_retry.json", "--check-syntax", "--json"])?
+    c.same("unsh.json", ext)?
+    c.put("unsh.json", after_ins)?
+    let _ = c.want(0, "", ["batch", "unsh_retry.json", "--check-syntax"])?
+    c.same("unsh.json", "[\n1,\n22,\n4,\n3\n]\n")?
+
+    // 9b. Unshifted lines 3..3 after insert 4 via MCP bedit_batch.
+    c.put("m/unsh.json", orig)?
+    let munsh1 = rpc_call(25, "bedit_batch", r#"{"partial":true,"check_syntax":true,"edits":[{"file":"unsh.json","op":"insert","start":4,"new":"4,"},{"file":"unsh.json","op":"lines","start":3,"end":3,"new":"oops,"}]}"#)
+    let munsh_rows1 = mcp_calls(c, "m", munsh1)?
+    c.expect(munsh_rows1.len() == 1 && munsh_rows1[0].contains("\"start\":3") && munsh_rows1[0].contains(after_sha), "mcp unshifted 1: ${std.text.join(munsh_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let munsh_sc = ((std.json.Value.parse(munsh_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let munsh_fixed = (munsh_sc.get("retry_spec") ?? .Null).encode().replace("oops,", "22,")
+    c.put("m/unsh.json", ext)?
+    let munsh_ext = rpc_call(26, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$munsh_fixed}")
+    let munsh_rows_ext = mcp_calls(c, "m", munsh_ext)?
+    c.expect(munsh_rows_ext.len() == 1 && munsh_rows_ext[0].contains("sha256_mismatch"), "mcp unshifted ext: ${std.text.join(munsh_rows_ext, "\n")}")
+    c.same("m/unsh.json", ext)?
+    c.put("m/unsh.json", after_ins)?
+    let munsh_ok = rpc_call(27, "bedit_batch", "{\"partial\":true,\"check_syntax\":true,\"edits\":$munsh_fixed}")
+    let munsh_rows_ok = mcp_calls(c, "m", munsh_ok)?
+    c.expect(munsh_rows_ok.len() == 1 && munsh_rows_ok[0].contains("\"isError\":false"), "mcp unshifted ok: ${std.text.join(munsh_rows_ok, "\n")}")
+    c.same("m/unsh.json", "[\n1,\n22,\n4,\n3\n]\n")?
+
+    // 10a. --dry-run duplicate "file" keys a/b -> pins CONFLICT_SENTINEL_SHA; replay keeping b exits 4, b untouched (CLI).
+    let abc = "a\nb\nc\n"
+    c.put("da", abc)?
+    c.put("db", abc)?
+    c.put("dab_spec.json", r#"[{"file":"da","op":"delete","start":1,"end":1},{"file":"da","file":"db","op":"delete","start":2,"end":2}]"#)?
+    let dab = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "dab_spec.json", "--partial", "--dry-run", "--json"])?
+    c.same("da", abc)?
+    c.same("db", abc)?
+    let dab_v = std.json.Value.parse(dab.out) ?? .Null
+    let dab_enc = (dab_v.get("retry_spec") ?? .Null).encode()
+    c.put("dab_retry_b.json", dab_enc.replace("\"file\":\"da\",", ""))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "dab_retry_b.json", "--json"])?
+    c.same("da", abc)?
+    c.same("db", abc)?
+
+    // 10b. --dry-run duplicate "file" keys a/b via MCP bedit_batch.
+    c.put("m/da", abc)?
+    c.put("m/db", abc)?
+    let mdab1 = rpc_call(28, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"file":"da","op":"delete","start":1,"end":1},{"file":"da","file":"db","op":"delete","start":2,"end":2}]}"#)
+    let mdab_rows1 = mcp_calls(c, "m", mdab1)?
+    c.expect(mdab_rows1.len() == 1 && mdab_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp dry dup 1: ${std.text.join(mdab_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mdab_sc = ((std.json.Value.parse(mdab_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mdab_b = (mdab_sc.get("retry_spec") ?? .Null).encode().replace("\"file\":\"da\",", "")
+    let mdab2 = rpc_call(29, "bedit_batch", "{\"partial\":true,\"edits\":$mdab_b}")
+    let mdab_rows2 = mcp_calls(c, "m", mdab2)?
+    c.expect(mdab_rows2.len() == 1 && mdab_rows2[0].contains("sha256_mismatch"), "mcp dry dup 2: ${std.text.join(mdab_rows2, "\n")}")
+    c.same("m/da", abc)?
+    c.same("m/db", abc)?
 }

@@ -530,7 +530,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
     }
     let by_text_delete = op == "delete" && raw.get_view("old").is_some()
     let out = raw.clone()
-    let shifted = false
 
     if op == "lines" || (op == "delete" && !by_text_delete) {
         let .Some(s) = (raw.get("start") ?? .Null).as_u64() else {
@@ -547,7 +546,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
         let .Some((new_start, new_end)) = remapped else {
             return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
         }
-        if new_start != s || new_end != e { shifted = true }
         out = json_set_u64(out, "start", new_start)
         out = json_set_u64(out, "end", new_end)
     } else if op == "insert" {
@@ -564,7 +562,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             let .Some(new_start) = remapped else {
                 return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
             }
-            if new_start != s { shifted = true }
             out = json_set_u64(out, "start", new_start)
         } else {
             let .Some(e) = (raw.get("end") ?? .Null).as_u64() else {
@@ -574,7 +571,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             let .Some(new_end) = remapped else {
                 return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
             }
-            if new_end != e { shifted = true }
             out = json_set_u64(out, "end", new_end)
         }
     } else if by_text_delete || op == "replace" {
@@ -607,7 +603,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             }
             orig_ln = ln
             mapped_ln = new_line
-            if new_line != ln { shifted = true }
             out = json_set_u64(out, "line", new_line)
         }
         if replace_touches_applied(old_str, src, orig_lines, new_bytes, new_lines, spans, orig_ln, mapped_ln) {
@@ -621,7 +616,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
         let .Some((new_line, _)) = remapped else {
             return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
         }
-        if new_line != ln { shifted = true }
         out = json_set_u64(out, "line", new_line)
     } else if op == "replace-symbol" || op == "delete-symbol" || op == "after-symbol" ||
               op == "before-symbol" || op == "append-to-symbol" {
@@ -641,7 +635,6 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
                 return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
             }
             orig_ln = ln
-            if new_line != ln { shifted = true }
             out = json_set_u64(out, "line", new_line)
         }
         let sym_conflict = try {
@@ -659,7 +652,7 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
     if guard is .Matched {
         out = json_set_str(out, "sha256", after_sha)
         out = json_set_str(out, "expected_sha256", after_sha)
-    } else if shifted {
+    } else {
         out = json_upsert_str(out, "sha256", after_sha)
     }
     (out, .None)
@@ -885,9 +878,9 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             retry_conflicts.insert(idx, .Ambiguous)
         }
     }
-    if opt.partial && !opt.dry {
+    if opt.partial {
         for item in items {
-            if item.err.is_some() && !retry_overrides.contains(item.index) && has_duplicate_keys(item.raw) {
+            if !retry_overrides.contains(item.index) && has_duplicate_keys(item.raw) {
                 retry_overrides.insert(item.index, pin_conflict_sentinel(item.raw))
                 retry_conflicts.insert(item.index, .Ambiguous)
             }
