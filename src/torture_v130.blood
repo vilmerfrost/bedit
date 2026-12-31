@@ -1101,4 +1101,77 @@ fn partial_batch_retry_aliases(mut c: Case) needs { std.sys.Fs, std.sys.Process 
         c.expect(mci_rows_ext.len() == 1 && mci_rows_ext[0].contains("sha256_mismatch"), "mcp case alias ext: ${std.text.join(mci_rows_ext, "\n")}")
         c.same("m/mcf", "external")?
     }
+
+    partial_batch_retry_noop_and_ci_create(mut c, case_insensitive)?
+}
+
+/// Check 59 QA Re-Check #6 regressions (CLI + MCP):
+/// 14) No-op accepted create overwrite ("a" -> "a") + conflicting sibling create ("b") still pins
+///     CONFLICT_SENTINEL_SHA so replay exits 4 both immediately and after external writes.
+/// 15) Case-equivalent fresh creates (`g` + `f` + `F`) under `--partial`: on case-insensitive FS (APFS)
+///     commits `g` and `f` cleanly with a guarded `retry_spec` for `F`; on case-sensitive FS (ext4) commits all 3.
+fn partial_batch_retry_noop_and_ci_create(mut c: Case, case_insensitive: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // 14a. Exact Astra repro #1 (CLI): no-op create overwrite + conflicting sibling create.
+    c.put("noop_f", "a")?
+    c.put("noop_spec.json", r#"[{"op":"create","file":"noop_f","content":"a","overwrite":true},{"op":"create","file":"noop_f","content":"b","overwrite":true}]"#)?
+    let noop = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "noop_spec.json", "--partial", "--json"])?
+    c.same("noop_f", "a")?
+    let noop_v = std.json.Value.parse(noop.out) ?? .Null
+    let noop_r0 = (noop_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((noop_r0.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "noop overwrite pin: ${noop_r0.encode()}")
+    c.put("noop_retry.json", (noop_v.get("retry_spec") ?? .Null).encode())?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "noop_retry.json", "--partial", "--json"])?
+    c.same("noop_f", "a")?
+    c.put("noop_f", "external")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "noop_retry.json", "--partial", "--json"])?
+    c.same("noop_f", "external")?
+
+    // 14b. Exact Astra repro #1 via MCP bedit_batch.
+    c.put("m/noop_f", "a")?
+    let mnp1 = rpc_call(42, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"noop_f","content":"a","overwrite":true},{"op":"create","file":"noop_f","content":"b","overwrite":true}]}"#)
+    let mnp_rows1 = mcp_calls(c, "m", mnp1)?
+    c.expect(mnp_rows1.len() == 1 && mnp_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp noop overwrite 1: ${std.text.join(mnp_rows1, "\n")}")
+    if c.wrong != "" { return }
+    c.same("m/noop_f", "a")?
+    let mnp_sc = ((std.json.Value.parse(mnp_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mnp_retry = (mnp_sc.get("retry_spec") ?? .Null).encode()
+    c.put("m/noop_f", "external")?
+    let mnp_ext = rpc_call(43, "bedit_batch", "{\"partial\":true,\"edits\":$mnp_retry}")
+    let mnp_rows_ext = mcp_calls(c, "m", mnp_ext)?
+    c.expect(mnp_rows_ext.len() == 1 && mnp_rows_ext[0].contains("sha256_mismatch"), "mcp noop overwrite ext: ${std.text.join(mnp_rows_ext, "\n")}")
+    c.same("m/noop_f", "external")?
+
+    // 15a. Exact Astra repro #2 (CLI): fresh create g + f + F under --partial.
+    c.put("cic_spec.json", r#"[{"op":"create","file":"cic_g","content":"g"},{"op":"create","file":"cic_f","content":"a"},{"op":"create","file":"CIC_F","content":"b"}]"#)?
+    if case_insensitive {
+        let cic = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cic_spec.json", "--partial", "--json"])?
+        c.same("cic_g", "g")?
+        c.same("cic_f", "a")?
+        let cic_v = std.json.Value.parse(cic.out) ?? .Null
+        let cic_r0 = (cic_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+        c.expect((cic_r0.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "ci create pin: ${cic_r0.encode()}")
+        let cic_ow = (cic_v.get("retry_spec") ?? .Null).encode().replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+        c.put("cic_retry_ow.json", cic_ow)?
+        let _ = c.want(4, "sha256_mismatch", ["batch", "cic_retry_ow.json", "--json"])?
+        c.same("cic_f", "a")?
+    } else {
+        let _ = c.want(0, "", ["batch", "cic_spec.json", "--partial", "--json"])?
+        c.same("cic_g", "g")?
+        c.same("cic_f", "a")?
+        c.same("CIC_F", "b")?
+    }
+
+    // 15b. Exact Astra repro #2 via MCP bedit_batch.
+    let mcic1 = rpc_call(44, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"mcic_g","content":"g"},{"op":"create","file":"mcic_f","content":"a"},{"op":"create","file":"MCIC_F","content":"b"}]}"#)
+    let mcic_rows1 = mcp_calls(c, "m", mcic1)?
+    if case_insensitive {
+        c.expect(mcic_rows1.len() == 1 && mcic_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp ci create 1: ${std.text.join(mcic_rows1, "\n")}")
+        c.same("m/mcic_g", "g")?
+        c.same("m/mcic_f", "a")?
+    } else {
+        c.expect(mcic_rows1.len() == 1 && mcic_rows1[0].contains("\"isError\":false"), "mcp ci create 1 cs: ${std.text.join(mcic_rows1, "\n")}")
+        c.same("m/mcic_g", "g")?
+        c.same("m/mcic_f", "a")?
+        c.same("m/MCIC_F", "b")?
+    }
 }

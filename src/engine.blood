@@ -296,7 +296,7 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 enum RawGuard { Absent, Matched, Mismatched }
 
 @derive(Copy, Eq)
-enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict }
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict }
 
 const CONFLICT_SENTINEL_SHA: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -394,6 +394,14 @@ fn pin_pre_edit_sha(raw: std.json.Value, guard: RawGuard, pre_sha: str, after_sh
         }
     }
     raw.clone()
+}
+
+fn pin_conflict(raw: std.json.Value, guard: RawGuard, pre_sha: str, after_sha: str,
+                kind: RetryConflict) -> (std.json.Value, RetryConflict) {
+    if pre_sha == after_sha {
+        return (pin_conflict_sentinel(raw), .SentinelConflict)
+    }
+    (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), kind)
 }
 
 fn map_byte_offset(off: u64, spans: Vec<Span>, failed_idx: u64, failed_is_insert: bool) -> u64 {
@@ -546,28 +554,28 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
     let guard = inspect_raw_guard(raw, pre_sha)
     if guard is .Mismatched { return (raw.clone(), .None) }
     let .Some(op) = (raw.get("op") ?? .Null).as_str() else {
-        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
     }
-    if planned_overlapped || ((op == "create" || op == "remove") && !spans.is_empty()) {
-        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Overlap)
+    if planned_overlapped || op == "create" || op == "remove" {
+        return pin_conflict(raw, guard, pre_sha, after_sha, .Overlap)
     }
     let by_text_delete = op == "delete" && raw.get_view("old").is_some()
     let out = raw.clone()
 
     if op == "lines" || (op == "delete" && !by_text_delete) {
         let .Some(s) = (raw.get("start") ?? .Null).as_u64() else {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         let e = s
         if raw.get_view("end").is_some() {
             let .Some(ev) = (raw.get("end") ?? .Null).as_u64() else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             e = ev
         }
         let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, s, e, idx)
         let .Some((new_start, new_end)) = remapped else {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+            return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
         }
         out = json_set_u64(out, "start", new_start)
         out = json_set_u64(out, "end", new_end)
@@ -575,87 +583,87 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
         let has_start = raw.get_view("start").is_some()
         let has_end = raw.get_view("end").is_some()
         if has_start == has_end {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         if has_start {
             let .Some(s) = (raw.get("start") ?? .Null).as_u64() else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             let (remapped, conflict) = remap_insert_point(src, orig_lines, new_lines, new_bytes, spans, s, true, idx)
             let .Some(new_start) = remapped else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+                return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
             }
             out = json_set_u64(out, "start", new_start)
         } else {
             let .Some(e) = (raw.get("end") ?? .Null).as_u64() else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             let (remapped, conflict) = remap_insert_point(src, orig_lines, new_lines, new_bytes, spans, e, false, idx)
             let .Some(new_end) = remapped else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+                return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
             }
             out = json_set_u64(out, "end", new_end)
         }
     } else if by_text_delete || op == "replace" {
         if by_text_delete && (raw.get_view("start").is_some() || raw.get_view("end").is_some()) {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         let .Some(old_str) = (raw.get("old") ?? .Null).as_str() else {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         if old_str == "" {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         if raw.get_view("symbol").is_some() {
             let .Some(sym) = (raw.get("symbol") ?? .Null).as_str() else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             if sym == "" {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
         }
         let orig_ln: u64 = 0
         let mapped_ln: u64 = 0
         if raw.get_view("line").is_some() {
             let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
             let .Some((new_line, _)) = remapped else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+                return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
             }
             orig_ln = ln
             mapped_ln = new_line
             out = json_set_u64(out, "line", new_line)
         }
         if replace_touches_applied(old_str, src, orig_lines, new_bytes, new_lines, spans, orig_ln, mapped_ln) {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Overlap)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Overlap)
         }
     } else if op == "split-string" {
         let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
         let .Some((new_line, _)) = remapped else {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+            return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
         }
         out = json_set_u64(out, "line", new_line)
     } else if op == "replace-symbol" || op == "delete-symbol" || op == "after-symbol" ||
               op == "before-symbol" || op == "append-to-symbol" {
         let .Some(sym) = (raw.get("symbol") ?? .Null).as_str() else {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         if sym == "" {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         let orig_ln: u64 = 0
         if raw.get_view("line").is_some() {
             let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
             let .Some((new_line, _)) = remapped else {
-                return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), conflict)
+                return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
             }
             orig_ln = ln
             out = json_set_u64(out, "line", new_line)
@@ -666,10 +674,10 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             if range_overlaps_spans(sfrom, sto, spans) { RetryConflict.Overlap } else { RetryConflict.None }
         } catch { Refusal { .. } => RetryConflict.Unprovable }
         if !(sym_conflict is .None) {
-            return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), sym_conflict)
+            return pin_conflict(raw, guard, pre_sha, after_sha, sym_conflict)
         }
     } else {
-        return (pin_pre_edit_sha(raw, guard, pre_sha, after_sha), .Unprovable)
+        return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
     }
 
     if guard is .Matched {
@@ -762,6 +770,110 @@ fn stat_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
     try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { std.sys.IoError { .. } => .None }
 }
 
+fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn toggle_ascii_case(name: str) -> Option<str> {
+    let bytes = std.bytes.of_str(name)
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    for b in bytes {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+            changed = true
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            changed = true
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if !changed { return .None }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Detects whether `dir` (or its nearest existing ancestor directory) resides on a
+/// case-insensitive filesystem with zero disk writes, caching results per directory.
+fn dir_case_insensitive(dir: str, mut cache: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    if cache.lookup(dir) is .Some(v) { return v }
+    let anc = dir.clone()
+    let anc_st: Option<std.sys.Stat> = .None
+    loop {
+        if lstat_opt(anc) is .Some(st) {
+            if st.kind is .Dir { anc_st = .Some(st); break }
+        }
+        if anc == "/" { break }
+        let p = std.path.parent(anc) ?? break
+        if p == anc { break }
+        anc = p
+    }
+    if cache.lookup(anc) is .Some(v) {
+        cache.insert(dir.clone(), v)
+        return v
+    }
+    let .Some(base_st) = anc_st else {
+        cache.insert(dir.clone(), false)
+        return false
+    }
+    let dev = base_st.dev
+    let cur = anc.clone()
+    while cur != "/" {
+        let parent = std.path.parent(cur) ?? break
+        let .Some(cur_st) = lstat_opt(cur) else { break }
+        let .Some(par_st) = lstat_opt(parent) else { break }
+        if par_st.dev != dev { break }
+        let name = std.path.file_name(cur) ?? ""
+        if toggle_ascii_case(name) is .Some(alt) {
+            let result = if lstat_opt(child_path(parent, alt)) is .Some(alt_st) {
+                alt_st.kind is .Dir && alt_st.file_id().is_some() && alt_st.file_id() == cur_st.file_id()
+            } else { false }
+            cache.insert(anc, result)
+            cache.insert(dir.clone(), result)
+            return result
+        }
+        if parent == cur { break }
+        cur = parent
+    }
+    let entries = try { std.sys.Fs.list(anc)? } catch { std.sys.IoError { .. } => [] }
+    for ent in entries {
+        if toggle_ascii_case(ent.name) is .Some(alt) {
+            let .Some(orig_st) = lstat_opt(child_path(anc, ent.name)) else { continue }
+            if orig_st.file_id().is_none() || orig_st.kind is .Symlink { continue }
+            if !(orig_st.kind is .Dir) && orig_st.nlink != 1 { continue }
+            let result = if lstat_opt(child_path(anc, alt)) is .Some(alt_st) {
+                alt_st.kind == orig_st.kind && alt_st.file_id() == orig_st.file_id()
+            } else { false }
+            cache.insert(anc, result)
+            cache.insert(dir.clone(), result)
+            return result
+        }
+    }
+    cache.insert(anc, false)
+    cache.insert(dir.clone(), false)
+    false
+}
+
+fn ci_path_key(path: str, mut ci_cache: Map<str, bool>) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? return .None
+    let anc = dir.clone()
+    let anc_st: Option<std.sys.Stat> = .None
+    loop {
+        if lstat_opt(anc) is .Some(st) {
+            if st.kind is .Dir { anc_st = .Some(st); break }
+        }
+        if anc == "/" { break }
+        let p = std.path.parent(anc) ?? break
+        if p == anc { break }
+        anc = p
+    }
+    let .Some(_) = anc_st else { return .None }
+    if !dir_case_insensitive(anc, mut ci_cache) { return .None }
+    let start = under(anc, path) ?? return .None
+    let anc_real = resolve_opt(anc) ?? anc.clone()
+    .Some(child_path(anc_real, std.text.ascii_lower_str(path[start..].clone())))
+}
+
 fn path_identity(a: Access, file: str) -> PathIdentity needs { std.sys.Fs } {
     if file == "" { return PathIdentity {} }
     let full = if file.starts_with("/") { file.clone() } else { child_path(a.base, file) }
@@ -773,9 +885,14 @@ fn path_identity(a: Access, file: str) -> PathIdentity needs { std.sys.Fs } {
 }
 
 fn lookup_group_for_loaded(loaded: Group, by_path: Map<str, u64>, by_canon: Map<str, u64>,
-                           by_id: Map<std.sys.FileId, u64>) -> Option<u64> needs { std.sys.Fs } {
+                           by_id: Map<std.sys.FileId, u64>, by_ci: Map<str, u64>,
+                           mut ci_cache: Map<str, bool>) -> Option<u64> needs { std.sys.Fs } {
     if by_path.lookup(loaded.file.path) is .Some(g) { return .Some(g) }
-    if !loaded.fresh {
+    if loaded.fresh {
+        if ci_path_key(loaded.file.path, mut ci_cache) is .Some(ci) {
+            if by_ci.lookup(ci) is .Some(g) { return .Some(g) }
+        }
+    } else {
         if loaded.file.stat.file_id() is .Some(fid) {
             if by_id.lookup(fid) is .Some(g) { return .Some(g) }
         }
@@ -787,9 +904,14 @@ fn lookup_group_for_loaded(loaded: Group, by_path: Map<str, u64>, by_canon: Map<
 }
 
 fn index_group(g: Group, idx: u64, mut by_path: Map<str, u64>, mut by_canon: Map<str, u64>,
-               mut by_id: Map<std.sys.FileId, u64>) needs { std.sys.Fs } {
+               mut by_id: Map<std.sys.FileId, u64>, mut by_ci: Map<str, u64>,
+               mut ci_cache: Map<str, bool>) needs { std.sys.Fs } {
     by_path.insert(g.file.path.clone(), idx)
-    if !g.fresh {
+    if g.fresh {
+        if ci_path_key(g.file.path, mut ci_cache) is .Some(ci) {
+            by_ci.insert(ci, idx)
+        }
+    } else {
         if g.file.stat.file_id() is .Some(fid) { by_id.insert(fid, idx) }
         if resolve_opt(g.file.path) is .Some(canon) {
             by_canon.insert(canon, idx)
@@ -798,12 +920,18 @@ fn index_group(g: Group, idx: u64, mut by_path: Map<str, u64>, mut by_canon: Map
 }
 
 fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str, u64>,
-                 by_canon: Map<str, u64>, by_id: Map<std.sys.FileId, u64>) -> Option<u64> needs { std.sys.Fs } {
+                 by_canon: Map<str, u64>, by_id: Map<std.sys.FileId, u64>,
+                 by_ci: Map<str, u64>, mut ci_cache: Map<str, bool>) -> Option<u64> needs { std.sys.Fs } {
     if file == "" { return .None }
     if by_name.lookup(file) is .Some(g) { return .Some(g) }
     let ident = path_identity(a, file)
     if ident.norm is .Some(p) {
         if by_path.lookup(p) is .Some(g) { return .Some(g) }
+        if !by_ci.is_empty() {
+            if ci_path_key(p, mut ci_cache) is .Some(ci) {
+                if by_ci.lookup(ci) is .Some(g) { return .Some(g) }
+            }
+        }
     }
     if ident.canon is .Some(c) {
         if by_canon.lookup(c) is .Some(g) { return .Some(g) }
@@ -864,8 +992,9 @@ fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: 
         } else {
             let guard = inspect_raw_guard(raw, target.pre_sha)
             if !(guard is .Mismatched) {
-                retry_overrides.insert(idx, pin_pre_edit_sha(raw, guard, target.pre_sha, target.after_sha))
-                retry_conflicts.insert(idx, .Unprovable)
+                let (pinned, conflict) = pin_conflict(raw, guard, target.pre_sha, target.after_sha, .Unprovable)
+                retry_overrides.insert(idx, pinned)
+                retry_conflicts.insert(idx, conflict)
             }
         }
     }
@@ -881,6 +1010,7 @@ fn append_retry_conflict_notes(mut errors: Vec<Refusal>, retry_conflicts: Map<u6
                 .Unprovable => ". Target coordinates could not be proven disjoint from applied edits on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
                 .Ambiguous => ". Target could not be proven disjoint across duplicate JSON keys; retry_spec is pinned to a conflict sentinel sha256, so fix the entry and re-read the file before retrying",
                 .CreateConflict => ". Target file was created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
+                .SentinelConflict => ". Target conflicted with an applied edit on this file; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
                 .None => "",
             }
             if note != "" { errors[i].message.push(note) }
@@ -967,8 +1097,10 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     let file_conflicts = Map.new<u64, RetryConflict>()
     let file_modified = false
     let target_info: Option<CommittedTarget> = .None
-    if opt.partial && !opt.dry && !remove && (g.fresh || !(std.bytes.cmp(src, bytes) is .Equal)) {
-        refresh_hints(bytes, g.file.path, missed, mut errors)
+    if opt.partial && !opt.dry && !remove {
+        if !(std.bytes.cmp(src, bytes) is .Equal) {
+            refresh_hints(bytes, g.file.path, missed, mut errors)
+        }
         let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
         let after_sha = digest(bytes)
         if !create {
@@ -1018,6 +1150,8 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let by_path = Map.new<str, u64>()
     let by_canon = Map.new<str, u64>()
     let by_id = Map.new<std.sys.FileId, u64>()
+    let by_ci = Map.new<str, u64>()
+    let ci_cache = Map.new<str, bool>()
     let resolved_file = Map.new<u64, str>()
     let grouped = Set.new<u64>()
     for item in items {
@@ -1040,13 +1174,13 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             let g = by_name.get(e.file) ?? checked
             if g == checked || e.op is .Create {
                 let loaded = group_for(a, e)?
-                g = lookup_group_for_loaded(loaded, by_path, by_canon, by_id) ?? groups.len()
+                g = lookup_group_for_loaded(loaded, by_path, by_canon, by_id, by_ci, mut ci_cache) ?? groups.len()
                 if g == groups.len() {
-                    index_group(loaded, g, mut by_path, mut by_canon, mut by_id)
+                    index_group(loaded, g, mut by_path, mut by_canon, mut by_id, mut by_ci, mut ci_cache)
                     groups.push(move loaded)
                 } else if groups[g].edits.is_empty() {
                     groups[g] = move loaded
-                    index_group(groups[g], g, mut by_path, mut by_canon, mut by_id)
+                    index_group(groups[g], g, mut by_path, mut by_canon, mut by_id, mut by_ci, mut ci_cache)
                 }
                 by_name.insert(e.file.clone(), g)
             }
@@ -1073,7 +1207,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             if grouped.contains(item.index) { continue }
             let matched = Set.new<u64>()
             for raw_file in raw_file_values(item.raw) {
-                if resolve_group(a, raw_file, by_name, by_path, by_canon, by_id) is .Some(g) {
+                if resolve_group(a, raw_file, by_name, by_path, by_canon, by_id, by_ci, mut ci_cache) is .Some(g) {
                     if matched.insert(g) { groups[g].extra_failed.push(item.index) }
                 }
             }
@@ -1166,6 +1300,8 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
     let by_path = Map.new<str, u64>()
     let by_canon = Map.new<str, u64>()
     let by_id = Map.new<std.sys.FileId, u64>()
+    let by_ci = Map.new<str, u64>()
+    let ci_cache = Map.new<str, bool>()
     for i in 0..edits.len() {
         let e = edits[i]
         try {
@@ -1173,13 +1309,13 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
             let g = by_name.get(e.file) ?? edits.len()
             if g == edits.len() || e.op is .Create {
                 let item = group_for(a, e)?
-                g = lookup_group_for_loaded(item, by_path, by_canon, by_id) ?? groups.len()
+                g = lookup_group_for_loaded(item, by_path, by_canon, by_id, by_ci, mut ci_cache) ?? groups.len()
                 if g == groups.len() {
-                    index_group(item, g, mut by_path, mut by_canon, mut by_id)
+                    index_group(item, g, mut by_path, mut by_canon, mut by_id, mut by_ci, mut ci_cache)
                     groups.push(move item)
                 } else if groups[g].edits.is_empty() {
                     groups[g] = move item
-                    index_group(groups[g], g, mut by_path, mut by_canon, mut by_id)
+                    index_group(groups[g], g, mut by_path, mut by_canon, mut by_id, mut by_ci, mut ci_cache)
                 }
                 by_name.insert(e.file.clone(), g)
             }

@@ -1440,7 +1440,9 @@ test "partial batch existing file aliases unify and pin retry_spec" {
         by_path.insert(hf_path.clone(), 0)
         by_canon.insert(hf_path.clone(), 0)
         if hf_id is .Some(fid) { by_id.insert(fid, 0) }
-        assert resolve_group(a, "hlink", by_name, by_path, by_canon, by_id) == Option.Some(0u64)
+        let by_ci = Map.new<str, u64>()
+        let ci_cache = Map.new<str, bool>()
+        assert resolve_group(a, "hlink", by_name, by_path, by_canon, by_id, by_ci, mut ci_cache) == Option.Some(0u64)
         let hitems = parse_batch_items(r#"[{"op":"lines","file":"hlink","start":1,"end":1,"new":"A"}]"#)?
         let hov = Map.new<u64, std.json.Value>()
         let hconf = Map.new<u64, RetryConflict>()
@@ -1511,5 +1513,168 @@ test "partial batch case-insensitive alias pins retry_spec" {
         let uout = execute_batch(a, parse_batch_items(uspec)?, Options { partial: true })?
         assert uout.ok && uout.applied == Option.Some(2u64)
         assert std.sys.Fs.read_text(tmp.join("uf")?)? == "one\nadded\ntwo\nTHREE\nfour\n"
+    }
+}
+
+test "partial batch no-op accepted sibling still pins retry_spec sha256" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-noop-guard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        // 1a. Exact Astra repro #1 (CLI): no-op create overwrite "a" + conflicting sibling create "b".
+        std.sys.Fs.write_atomic(tmp.join("f")?, "a")?
+        let spec = r#"[{"op":"create","file":"f","content":"a","overwrite":true},{"op":"create","file":"f","content":"b","overwrite":true}]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        assert !out.ok && out.applied == Option.Some(1u64) && out.failed == Option.Some(1u64)
+        assert out.edits[1].code == "overlap" && out.edits[1].reason.contains("conflict sentinel sha256")
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "a"
+        let .Some(retry) = out.retry_spec else { assert false; return }
+        assert retry.len() == 1
+        assert (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let retry_json = std.json.encode(retry)
+        // Immediate blind replay against unchanged "a" MUST exit 4 and keep "a".
+        let rej_same = try { let _ = execute_batch(a, parse_batch_items(retry_json)?, Options {})?; assert false; return } catch { r => r }
+        assert rej_same.exit() == 4 && rej_same.errors[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "a"
+        // External write -> replay MUST exit 4 (both atomic and partial) and leave f="external".
+        std.sys.Fs.write_atomic(tmp.join("f")?, "external")?
+        let rej_ext = try { let _ = execute_batch(a, parse_batch_items(retry_json)?, Options {})?; assert false; return } catch { r => r }
+        assert rej_ext.exit() == 4 && rej_ext.errors[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "external"
+        let rej_part = execute_batch(a, parse_batch_items(retry_json)?, Options { partial: true })?
+        assert !rej_part.ok && rej_part.exit == Option.Some(4u8) && rej_part.edits[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "external"
+
+        // 1b. Exact Astra repro #1 via MCP bedit_batch.
+        std.sys.Fs.write_atomic(tmp.join("mf")?, "a")?
+        let m1 = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"mf","content":"a","overwrite":true},{"op":"create","file":"mf","content":"b","overwrite":true}]}}}"#)
+        assert m1.failed && m1.text.contains(CONFLICT_SENTINEL_SHA)
+        assert std.sys.Fs.read_text(tmp.join("mf")?)? == "a"
+        let sc1 = ((std.json.Value.parse(m1.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mretry = (sc1.get("retry_spec") ?? .Null).encode()
+        std.sys.Fs.write_atomic(tmp.join("mf")?, "external")?
+        let m_ext = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":$mretry}}}")
+        assert m_ext.failed && m_ext.text.contains("sha256_mismatch")
+        assert std.sys.Fs.read_text(tmp.join("mf")?)? == "external"
+
+        // 2. No-op create overwrite + conflicting sibling lines -> pins CONFLICT_SENTINEL_SHA.
+        std.sys.Fs.write_atomic(tmp.join("f2")?, "a\n")?
+        let spec2 = r#"[{"op":"create","file":"f2","content":"a\n","overwrite":true},{"op":"lines","file":"f2","start":1,"end":1,"new":"b"}]"#
+        let out2 = execute_batch(a, parse_batch_items(spec2)?, Options { partial: true })?
+        assert !out2.ok && out2.applied == Option.Some(1u64) && out2.failed == Option.Some(1u64)
+        let .Some(retry2) = out2.retry_spec else { assert false; return }
+        assert (retry2[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+
+        // 3. No-op lines edit + disjoint failed sibling pins after_sha (blocks external edit, succeeds cleanly after fix).
+        let lines_orig = "one\ntwo\nthree\n"
+        let lines_sha = digest(lines_orig)
+        std.sys.Fs.write_atomic(tmp.join("nl")?, lines_orig)?
+        let nl_spec = r#"[{"op":"lines","file":"nl","start":1,"end":1,"new":"one"},{"op":"lines","file":"nl","start":3,"end":3,"new":"THREE","typo":1}]"#
+        let nl_out = execute_batch(a, parse_batch_items(nl_spec)?, Options { partial: true })?
+        assert !nl_out.ok && nl_out.applied == Option.Some(1u64) && nl_out.failed == Option.Some(1u64)
+        let .Some(nl_retry) = nl_out.retry_spec else { assert false; return }
+        assert (nl_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(lines_sha)
+        let nl_fixed = std.json.encode(nl_retry).replace(",\"typo\":1", "")
+        std.sys.Fs.write_atomic(tmp.join("nl")?, "external\n")?
+        let nl_ext = try { let _ = execute_batch(a, parse_batch_items(nl_fixed)?, Options {})?; assert false; return } catch { r => r }
+        assert nl_ext.exit() == 4 && nl_ext.errors[0].code == "sha256_mismatch"
+        std.sys.Fs.write_atomic(tmp.join("nl")?, lines_orig)?
+        let nl_ok = execute_batch(a, parse_batch_items(nl_fixed)?, Options {})?
+        assert nl_ok.ok && std.sys.Fs.read_text(tmp.join("nl")?)? == "one\ntwo\nTHREE\n"
+
+        // 4. No-op add-import + conflicting sibling create -> pins CONFLICT_SENTINEL_SHA.
+        std.sys.Fs.write_atomic(tmp.join("imp.pyi")?, "import os\nprint(os.name)\n")?
+        let imp_spec = r#"[{"op":"add-import","file":"imp.pyi","module":"os"},{"op":"create","file":"imp.pyi","content":"x","overwrite":true}]"#
+        let imp_out = execute_batch(a, parse_batch_items(imp_spec)?, Options { partial: true })?
+        assert !imp_out.ok && imp_out.applied == Option.Some(1u64) && imp_out.failed == Option.Some(1u64)
+        let .Some(imp_retry) = imp_out.retry_spec else { assert false; return }
+        assert (imp_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+    }
+}
+
+test "partial batch case-equivalent fresh creates group on case-insensitive fs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-ci-create")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        std.sys.Fs.write_atomic(tmp.join("ci_probe")?, "x")?
+        let case_insensitive = stat_file_id(tmp.join("ci_probe")?).is_some() &&
+            stat_file_id(tmp.join("ci_probe")?) == stat_file_id(tmp.join("CI_PROBE")?)
+        let ci_cache = Map.new<str, bool>()
+        assert dir_case_insensitive(tmp.path(), mut ci_cache) == case_insensitive
+
+        // Non-alpha directory name still resolves case-insensitivity accurately via ancestor on same device.
+        std.sys.Fs.make_dir_all(tmp.join("12345")?)?
+        assert dir_case_insensitive(tmp.join("12345")?, mut ci_cache) == case_insensitive
+
+        // 1a. Exact Astra repro #2 (CLI): create g + create f + create F under --partial.
+        let spec = r#"[{"op":"create","file":"g","content":"g"},{"op":"create","file":"f","content":"a"},{"op":"create","file":"F","content":"b"}]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        if case_insensitive {
+            assert !out.ok && out.applied == Option.Some(2u64) && out.failed == Option.Some(1u64)
+            assert out.ok_indices == Option.Some([0u64, 1u64]) && out.failed_indices == Option.Some([2u64])
+            assert out.edits[2].code == "overlap" && out.edits[2].reason.contains("conflict sentinel sha256")
+            assert std.sys.Fs.read_text(tmp.join("g")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("f")?)? == "a"
+            let .Some(retry) = out.retry_spec else { assert false; return }
+            assert retry.len() == 1
+            assert (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            // Replay without overwrite refuses with exists (exit 2); with overwrite refuses with sha256_mismatch (exit 4).
+            let r_ex = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(retry))?, Options {})?; assert false; return } catch { r => r }
+            assert r_ex.exit() == 2 && r_ex.errors[0].code == "exists"
+            let r_ow_json = std.json.encode(retry).replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+            let r_ow = try { let _ = execute_batch(a, parse_batch_items(r_ow_json)?, Options {})?; assert false; return } catch { r => r }
+            assert r_ow.exit() == 4 && r_ow.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("f")?)? == "a"
+            std.sys.Fs.write_atomic(tmp.join("f")?, "external")?
+            let r_ow_ext = try { let _ = execute_batch(a, parse_batch_items(r_ow_json)?, Options {})?; assert false; return } catch { r => r }
+            assert r_ow_ext.exit() == 4 && r_ow_ext.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("f")?)? == "external"
+        } else {
+            assert out.ok && out.applied == Option.Some(3u64) && out.failed == Option.Some(0u64)
+            assert std.sys.Fs.read_text(tmp.join("g")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("f")?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join("F")?)? == "b"
+        }
+
+        // 1b. Exact Astra repro #2 via MCP bedit_batch.
+        let m1 = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"mg","content":"g"},{"op":"create","file":"mf","content":"a"},{"op":"create","file":"MF","content":"b"}]}}}"#)
+        if case_insensitive {
+            assert m1.failed && m1.text.contains(CONFLICT_SENTINEL_SHA)
+            assert std.sys.Fs.read_text(tmp.join("mg")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("mf")?)? == "a"
+        } else {
+            assert !m1.failed
+            assert std.sys.Fs.read_text(tmp.join("mg")?)? == "g"
+            assert std.sys.Fs.read_text(tmp.join("mf")?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join("MF")?)? == "b"
+        }
+
+        // 2. Nested mkdir fresh creates: sub/f + SUB/F + h.
+        let sub_spec = r#"[{"op":"create","file":"h","content":"h"},{"op":"create","file":"sub/f","mkdir":true,"content":"a"},{"op":"create","file":"SUB/F","mkdir":true,"content":"b"}]"#
+        let sub_out = execute_batch(a, parse_batch_items(sub_spec)?, Options { partial: true })?
+        if case_insensitive {
+            assert !sub_out.ok && sub_out.applied == Option.Some(2u64) && sub_out.failed == Option.Some(1u64)
+            assert std.sys.Fs.read_text(tmp.join("h")?)? == "h"
+            assert std.sys.Fs.read_text(tmp.join("sub/f")?)? == "a"
+            let .Some(sretry) = sub_out.retry_spec else { assert false; return }
+            assert (sretry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        } else {
+            assert sub_out.ok && sub_out.applied == Option.Some(3u64)
+            assert std.sys.Fs.read_text(tmp.join("h")?)? == "h"
+            assert std.sys.Fs.read_text(tmp.join("sub/f")?)? == "a"
+            assert std.sys.Fs.read_text(tmp.join("SUB/F")?)? == "b"
+        }
+
+        // 3. Atomic mode (partial: false): refuses cleanly before writing on APFS, commits all 3 on Linux ext4.
+        let at_spec = r#"[{"op":"create","file":"ag","content":"g"},{"op":"create","file":"af","content":"a"},{"op":"create","file":"AF","content":"b"}]"#
+        if case_insensitive {
+            let at_rej = try { let _ = execute_batch(a, parse_batch_items(at_spec)?, Options {})?; assert false; return } catch { r => r }
+            assert at_rej.exit() == 2 && at_rej.errors[0].code == "overlap"
+            assert !(std.sys.Fs.exists(tmp.join("ag")?)?) && !(std.sys.Fs.exists(tmp.join("af")?)?)
+        } else {
+            let at_ok = execute_batch(a, parse_batch_items(at_spec)?, Options {})?
+            assert at_ok.ok && std.sys.Fs.read_text(tmp.join("ag")?)? == "g" && std.sys.Fs.read_text(tmp.join("af")?)? == "a" && std.sys.Fs.read_text(tmp.join("AF")?)? == "b"
+        }
     }
 }
