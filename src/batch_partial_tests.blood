@@ -3907,3 +3907,302 @@ test "rollback preserves same-size preserved-mtime overwrite on newly created fi
         assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
     }
 }
+
+/// Fault-injection layer: intercepts rollback's pre-check `read_some_max` on a multi-chunk file,
+/// sleeps briefly so `ctime` advances, and runs `pwrite`+`futimens` at offset 0 BEHIND the read cursor.
+layer MidReadPwriteSameMtime(target_path: str, target_leaf: str, ext_prefix: str, dirty_path: str,
+                             published: std.sync.Atomic<bool>, fired: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.exchange(from, to)?
+        if !published.swap(true, .Relaxed) { std.sys.Fs.write_atomic(dirty_path, "OTHER\n")? }
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(from, to)?
+        if !published.swap(true, .Relaxed) { std.sys.Fs.write_atomic(dirty_path, "OTHER\n")? }
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if got > 0 && at == 0 && published.load(.Relaxed) {
+            let st_t = try std.sys.Fs.lstat(target_path)
+            let st_f = try std.sys.Fs.stat_fd(fd)
+            if st_t is .Ok(t) && st_f is .Ok(f) && t.file_id() == f.file_id() && !fired.swap(true, .Relaxed) {
+                let _ = target_leaf
+                std.sys.Clock.sleep(std.time.millis(5))
+                pwrite_same_mtime(target_path, ext_prefix)?
+            }
+        }
+        got
+    }
+    ..
+}
+
+/// Fault-injection layer: simulates `.Linked` fallback (`ENOSYS` exchange) with clean rollback on file 1.
+layer CleanLinkedRollback(dirty_path: str, calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let _ = from
+        fail std.sys.io_of(std.os.ENOSYS, to)
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.rename(from, to)?
+        if n == 0 { std.sys.Fs.write_atomic(dirty_path, "OTHER\n")? }
+    }
+    ..
+}
+
+test "rollback post-displacement check catches mid-hash pwrite on existing and linked files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-rb-midhash-ex")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let spec = r#"[{"op":"replace","file":"a","old":"one","new":"two"},{"op":"replace","file":"b","old":"one","new":"two"}]"#
+
+        // 1. Existing file (`.Exchanged`): atomic & partial CLI + MCP catch mid-hash `pwrite`+`futimens` post-exchange.
+        for partial in [false, true] {
+            std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+            if !partial {
+                let arej = provide { MidHashExchangeRace(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64), "") } {
+                    try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+                }
+                assert arej.exit() == 5 && arej.errors[0].code == "not_restored"
+                assert arej.errors[0].message.contains("Not restored: a (original in ")
+            } else {
+                let pout = provide { MidHashExchangeRace(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64), "") } {
+                    execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+                }
+                assert !pout.ok && pout.exit == Option.Some(5u8)
+                assert pout.edits[0].code == "not_restored" && pout.errors[0].code == "not_restored" && pout.errors[0].exit == 5
+            }
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+            let kept = false
+            for ent in std.sys.Fs.list(tmp.path())? {
+                if ent.name.starts_with(".bedit-") {
+                    kept = true
+                    assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                    std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+                }
+            }
+            assert kept
+
+            std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+            let pf = if partial { "\"partial\":true," } else { "" }
+            let ans = provide { MidHashExchangeRace(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64), "") } {
+                respond(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pf}\"edits\":[{\"op\":\"replace\",\"file\":\"a\",\"old\":\"one\",\"new\":\"two\"},{\"op\":\"replace\",\"file\":\"b\",\"old\":\"one\",\"new\":\"two\"}]}}}")
+            }
+            assert ans.failed
+            let sc = ((std.json.Value.parse(ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+            assert (sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+            let key = if partial { "edits" } else { "errors" }
+            assert (((sc.get(key) ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+            for ent in std.sys.Fs.list(tmp.path())? {
+                if ent.name.starts_with(".bedit-") {
+                    assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                    std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+                }
+            }
+        }
+
+        // 2. If `target` is replaced by a third writer before swap-back, `temp` holding `ext` stays preserved on disk.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let brej = provide { MidHashExchangeRace(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64), tmp.join("a")?) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert brej.exit() == 5 && brej.errors[0].code == "not_restored"
+        assert brej.errors[0].message.contains("modified copy in ")
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "third\n"
+        let kept_ext = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept_ext = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "ext"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept_ext
+
+        // 3. Post-displacement unreadable `temp` (`EACCES`) on `.Exchanged`: never unlinks, swaps back cleanly, exits 5.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let rrej = provide { FailPostDisplaceRead(tmp.join("b")?, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert rrej.exit() == 5 && rrej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "two"
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+
+        // 4. `.Linked` fallback: mid-hash `pwrite`+`futimens` preserves `ext` at `a` and original in `.old`.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let lrej = provide { MidHashLinkedRace(tmp.join("a")?, "ext", tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert lrej.exit() == 5 && lrej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+        let kept_old = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.ends_with(".old") {
+                kept_old = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "one"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            } else {
+                assert !ent.name.starts_with(".bedit-")
+            }
+        }
+        assert kept_old
+
+        // 5. `.Linked` fallback clean rollback: restores original inode and leaves zero `.bedit-*` files.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "one")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let orig_ino = std.sys.Fs.lstat(tmp.join("a")?)?.inode
+        let crej = provide { CleanLinkedRollback(tmp.join("b")?, std.sync.Atomic.new(0u64)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert crej.exit() == 4 && crej.errors[0].code == "changed"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "one"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.inode == orig_ino
+        for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+    }
+}
+
+test "rollback post-displacement check catches mid-hash pwrite and replace on created files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-rb-midhash-cr")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let spec = r#"[{"op":"create","file":"a","content":"two"},{"op":"replace","file":"b","old":"one","new":"two"}]"#
+
+        // 1. Created file (`.Published`): atomic & partial CLI + MCP catch mid-hash `pwrite`+`futimens` post-displace.
+        for partial in [false, true] {
+            let _ = remove_quiet(tmp.join("a")?)
+            std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+            if !partial {
+                let arej = provide { MidHashPublishRace(tmp.join("a")?, "ext", tmp.join("b")?, false, false, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+                    try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+                }
+                assert arej.exit() == 5 && arej.errors[0].code == "not_restored"
+                assert arej.errors[0].message.contains("Not restored: a (created file could not be removed)")
+            } else {
+                let pout = provide { MidHashPublishRace(tmp.join("a")?, "ext", tmp.join("b")?, false, false, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+                    execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+                }
+                assert !pout.ok && pout.exit == Option.Some(5u8)
+                assert pout.edits[0].code == "not_restored" && pout.errors[0].code == "not_restored" && pout.errors[0].exit == 5
+            }
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+            assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+            for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+
+            let _ = remove_quiet(tmp.join("a")?)
+            std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+            let pf = if partial { "\"partial\":true," } else { "" }
+            let ans = provide { MidHashPublishRace(tmp.join("a")?, "ext", tmp.join("b")?, false, false, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+                respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pf}\"edits\":[{\"op\":\"create\",\"file\":\"a\",\"content\":\"two\"},{\"op\":\"replace\",\"file\":\"b\",\"old\":\"one\",\"new\":\"two\"}]}}}")
+            }
+            assert ans.failed
+            let sc = ((std.json.Value.parse(ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+            assert (sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64)
+            let key = if partial { "edits" } else { "errors" }
+            assert (((sc.get(key) ?? .Null).at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("not_restored")
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "ext"
+            assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+            for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+        }
+
+        // 2. Atomic inode replacement (`rename(I2, a)`) right before `.Published` displace: `I2` is preserved!
+        let _ = remove_quiet(tmp.join("a")?)
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let irej = provide { MidHashPublishRace(tmp.join("a")?, "brand_new_inode\n", tmp.join("b")?, true, false, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert irej.exit() == 5 && irej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "brand_new_inode\n"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+        for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+
+        // 3. Relink blocked (`EEXIST` at `a` during post-displace check): both `a` and displaced `temp` (`ext`) preserved!
+        let _ = remove_quiet(tmp.join("a")?)
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let brej = provide { MidHashPublishRace(tmp.join("a")?, "ext", tmp.join("b")?, false, true, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert brej.exit() == 5 && brej.errors[0].code == "not_restored"
+        assert brej.errors[0].message.contains("modified copy in ")
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "other\n"
+        let kept_ext = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept_ext = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "ext"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept_ext
+
+        // 4. Post-displacement unreadable `temp` (`EACCES`) on `.Published`: never unlinks, relinks back cleanly, exits 5.
+        let _ = remove_quiet(tmp.join("a")?)
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let rrej = provide { FailPostDisplaceRead(tmp.join("b")?, std.sync.Atomic.new(false), std.sync.Atomic.new(false)) } {
+            try { let _ = execute_batch(a, parse_batch_items(spec)?, Options {})?; assert false; return } catch { r => r }
+        }
+        assert rrej.exit() == 5 && rrej.errors[0].code == "not_restored"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "two"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+        for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+    }
+}
+
+fn run_midread_pwrite_batch(a: Access, spec: str, target_path: str, dirty_path: str,
+                            fired: std.sync.Atomic<bool>) -> Option<Rejected>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    provide { MidReadPwriteSameMtime(target_path, "a", "EXT", dirty_path, std.sync.Atomic.new(false), fired) } {
+        try { let _ = execute_batch(a, parse_batch_items(spec) ?? [], Options {})?; .None } catch { r => .Some(r) }
+    }
+}
+
+test "rollback pre-check ctime guard catches mid-read pwrite preserving mtime" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-rb-midread-ctime")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let tail = std.text.repeat("x", 262144) // 256 KiB forces multi-chunk reads
+        let old_body = "OLD$tail"
+        let new_body = "NEW$tail"
+
+        // 1. Existing file: mid-read `pwrite("EXT", 0)`+`futimens` behind read cursor is caught without losing `EXT`.
+        std.sys.Fs.write_atomic(tmp.join("a")?, old_body)?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let ex_spec = r#"[{"op":"replace","file":"a","old":"OLD","new":"NEW"},{"op":"replace","file":"b","old":"one","new":"two"}]"#
+        let fired1 = std.sync.Atomic.new(false)
+        let .Some(rej1) = run_midread_pwrite_batch(a, ex_spec, tmp.join("a")?, tmp.join("b")?, fired1) else { assert false; return }
+        assert fired1.load(.Relaxed)
+        assert rej1.exit() == 5 && rej1.errors[0].code == "not_restored"
+        assert read_prefix(tmp.join("a")?, 3) == "EXT"
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                assert read_prefix("${tmp.path()}/${ent.name}", 3) == "OLD"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+
+        // 2. Created file: mid-read `pwrite("EXT", 0)`+`futimens` behind read cursor is caught without unlinking `a`.
+        let _ = remove_quiet(tmp.join("a")?)
+        std.sys.Fs.write_atomic(tmp.join("b")?, "one")?
+        let cr_spec = "[{\"op\":\"create\",\"file\":\"a\",\"content\":\"$new_body\"},{\"op\":\"replace\",\"file\":\"b\",\"old\":\"one\",\"new\":\"two\"}]"
+        let fired2 = std.sync.Atomic.new(false)
+        let .Some(rej2) = run_midread_pwrite_batch(a, cr_spec, tmp.join("a")?, tmp.join("b")?, fired2) else { assert false; return }
+        assert fired2.load(.Relaxed)
+        assert rej2.exit() == 5 && rej2.errors[0].code == "not_restored"
+        assert read_prefix(tmp.join("a")?, 3) == "EXT"
+        assert std.sys.Fs.lstat(tmp.join("a")?)?.nlink == 1u64
+        for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+    }
+}

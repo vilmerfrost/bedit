@@ -130,11 +130,14 @@ fn stands(path: str, st: std.sys.Stat) -> bool needs { std.sys.Fs } {
 
 /// Whether the exact published file still stands at `path`, verified by both metadata and SHA-256.
 /// Metadata alone is insufficient: an external writer can overwrite with same-length bytes and preserve `mtime`.
-fn stands_published(path: str, st: std.sys.Stat, expected: [u8]) -> bool needs { std.sys.Fs } {
-    if !stands(path, st) { return false }
+/// Comparing `changed` (`ctime`) across the read also catches in-place `pwrite`+`futimens` writes mid-hash.
+fn stands_published(path: str, st: std.sys.Stat, expected_len: u64, expected_hash: str) -> bool needs { std.sys.Fs } {
+    let before = std.sys.Fs.lstat(path) ?? return false
+    if !same_content(before, st) { return false }
     let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch { std.sys.IoError { .. } => return false }
-    if now.len() != expected.len() || digest(now) != digest(expected) { return false }
-    stands(path, st)
+    if now.len() != expected_len || digest(now) != expected_hash { return false }
+    let after = std.sys.Fs.lstat(path) ?? return false
+    same_content(after, st) && after.changed == before.changed
 }
 
 /// Whether the file that was read is at `path`, by its bytes. Size, time and inode are not enough: Linux gives the
@@ -235,6 +238,116 @@ enum RestoreOutcome {
     NotRestored { detail: str },
 }
 
+fn published_not_restored(temp: str, s: Staged) -> RestoreOutcome needs { std.sys.Fs } {
+    if remove_quiet(temp) {
+        .NotRestored { detail: "${s.shown} (created file could not be removed)" }
+    } else {
+        .NotRestored { detail: "${s.shown} (created file could not be removed; staging link at ${s.dir}/${s.temp})" }
+    }
+}
+
+fn restore_published(target: str, temp: str, s: Staged, expected: [u8]) -> RestoreOutcome needs { std.sys.Fs } {
+    if !stands(target, s.new) { return published_not_restored(temp, s) }
+    let expected_hash = digest(expected)
+    if !stands_published(target, s.new, expected.len(), expected_hash) {
+        return published_not_restored(temp, s)
+    }
+    // Drop the staging hard link first so `rename(target, temp)` is never a POSIX same-inode no-op,
+    // then atomically displace `target` to `temp` and verify the private copy before unlinking it.
+    if !remove_quiet(temp) {
+        return .NotRestored { detail: "${s.shown} (created file could not be removed; staging link at ${s.dir}/${s.temp})" }
+    }
+    let displaced: Option<std.sys.IoKind> = try { std.sys.Fs.rename(target, temp)?; .None } catch { e => .Some(e.kind) }
+    if displaced is .Some(kind) {
+        if kind is .NotFound { return .Restored }
+        return .NotRestored { detail: "${s.shown} (created file could not be removed)" }
+    }
+    if stands_published(temp, s.new, expected.len(), expected_hash) {
+        return if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
+    }
+    // External write (or replacement) landed before `rename(target, temp)`: never unlink `temp`;
+    // restore it to `target` without clobbering, or keep `temp` preserved on disk.
+    let relinked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target))?; true }
+    catch { std.sys.IoError { .. } => false }
+    if relinked {
+        published_not_restored(temp, s)
+    } else {
+        .NotRestored { detail: "${s.shown} (modified copy in ${s.dir}/${s.temp})" }
+    }
+}
+
+fn restore_exchanged(target: str, temp: str, s: Staged, expected: [u8]) -> RestoreOutcome needs { std.sys.Fs } {
+    // Someone who wrote after the exchange keeps that work; the displaced original stays in temp.
+    if !stands(target, s.new) {
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
+    }
+    let expected_hash = digest(expected)
+    if !stands_published(target, s.new, expected.len(), expected_hash) {
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
+    }
+    let orig_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(temp)?) } catch { std.sys.IoError { .. } => .None }
+    let back = try { std.sys.Fs.exchange(temp, target)?; true } catch { std.sys.IoError { .. } => false }
+    if !back {
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
+    }
+    // After exchanging back, verify the displaced private copy in `temp` before any irreversible unlink.
+    if stands_published(temp, s.new, expected.len(), expected_hash) {
+        return if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
+    }
+    // External write landed between pre-check and exchange (or via an open fd): never unlink `temp`;
+    // swap it back to `target` if `target` still holds the original inode, else keep `temp` preserved.
+    let can_swap_back = if orig_st is .Some(ost) { stands(target, ost) } else { false }
+    let swapped_back = can_swap_back && try { std.sys.Fs.exchange(target, temp)?; true } catch { std.sys.IoError { .. } => false }
+    if swapped_back {
+        .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
+    } else {
+        .NotRestored { detail: "${s.shown} (modified copy in ${s.dir}/${s.temp})" }
+    }
+}
+
+fn restore_linked(target: str, temp: str, s: Staged, expected: [u8]) -> RestoreOutcome needs { std.sys.Fs } {
+    // Before the rename the target is still the original.
+    if stands(target, s.old) {
+        let leftover: Vec<str> = []
+        if !remove_quiet("$temp.old") { leftover.push("${s.dir}/${s.temp}.old") }
+        if !remove_quiet(temp) { leftover.push("${s.dir}/${s.temp}") }
+        return if leftover.is_empty() { .Restored } else { .Leftover { paths: leftover } }
+    }
+    if !stands(target, s.new) {
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
+    }
+    let expected_hash = digest(expected)
+    if !stands_published(target, s.new, expected.len(), expected_hash) {
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
+    }
+    // Displace `target` to private `temp` and verify it before restoring `$temp.old` or unlinking.
+    let displaced = try { std.sys.Fs.rename(target, temp)?; true } catch { std.sys.IoError { .. } => false }
+    if !displaced {
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
+    }
+    if !stands_published(temp, s.new, expected.len(), expected_hash) {
+        let relinked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target))?; true }
+        catch { std.sys.IoError { .. } => false }
+        if relinked {
+            if remove_quiet(temp) {
+                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
+            }
+            return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old; staging link at ${s.dir}/${s.temp})" }
+        }
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old; modified copy in ${s.dir}/${s.temp})" }
+    }
+    let back = try { std.sys.Fs.link_os(std.path.OsPath.from_str("$temp.old"), std.path.OsPath.from_str(target))?; true }
+    catch { std.sys.IoError { .. } => false }
+    if !back {
+        let _ = remove_quiet(temp)
+        return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
+    }
+    let leftover: Vec<str> = []
+    if !remove_quiet("$temp.old") { leftover.push("${s.dir}/${s.temp}.old") }
+    if !remove_quiet(temp) { leftover.push("${s.dir}/${s.temp}") }
+    if leftover.is_empty() { .Restored } else { .Leftover { paths: leftover } }
+}
+
 /// Puts one original back, distinguishing untouched staging files from already-exchanged targets
 /// whose displaced original must be preserved.
 fn restore_in(f: Folder, s: Staged, expected: [u8]) -> RestoreOutcome needs { std.sys.Fs } {
@@ -245,49 +358,15 @@ fn restore_in(f: Folder, s: Staged, expected: [u8]) -> RestoreOutcome needs { st
         .Written => {
             if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
         },
-        .Published => {
-            let removed = stands_published(target, s.new, expected) && remove_quiet(target)
-            let temp_gone = remove_quiet(temp)
-            if removed {
-                if temp_gone { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
-            } else if temp_gone {
-                .NotRestored { detail: "${s.shown} (created file could not be removed)" }
-            } else {
-                .NotRestored { detail: "${s.shown} (created file could not be removed; staging link at ${s.dir}/${s.temp})" }
-            }
-        },
+        .Published => restore_published(target, temp, s, expected),
         .Removed => {
             let linked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target))?; true }
             catch { std.sys.IoError { .. } => false }
             if !linked { return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" } }
             if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
         },
-        .Exchanged => {
-            // Someone who wrote after the exchange keeps that work; the displaced original stays in temp.
-            if !stands_published(target, s.new, expected) {
-                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
-            }
-            let back = try { std.sys.Fs.exchange(temp, target)?; true } catch { std.sys.IoError { .. } => false }
-            if !back {
-                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp})" }
-            }
-            // After exchanging back, target holds the original again and temp holds the rejected new bytes.
-            if remove_quiet(temp) { .Restored } else { .Leftover { paths: ["${s.dir}/${s.temp}"] } }
-        },
-        .Linked => {
-            // Before the rename the target is still the original.
-            if stands(target, s.old) {
-                let leftover: Vec<str> = []
-                if !remove_quiet("$temp.old") { leftover.push("${s.dir}/${s.temp}.old") }
-                if !remove_quiet(temp) { leftover.push("${s.dir}/${s.temp}") }
-                return if leftover.is_empty() { .Restored } else { .Leftover { paths: leftover } }
-            }
-            if !stands_published(target, s.new, expected) {
-                return .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" }
-            }
-            let back = try { std.sys.Fs.rename("$temp.old", target)?; true } catch { std.sys.IoError { .. } => false }
-            if back { .Restored } else { .NotRestored { detail: "${s.shown} (original in ${s.dir}/${s.temp}.old)" } }
-        },
+        .Exchanged => restore_exchanged(target, temp, s, expected),
+        .Linked => restore_linked(target, temp, s, expected),
     }
 }
 
