@@ -28,7 +28,7 @@ Commands
   split-string   split a long string, proven to hold the same bytes
   scratch        create, list, move, clean and delete files that expire
   lines          replace, insert or delete lines by number
-  batch          many edits in many files, all or nothing
+  batch          many edits in many files, all or nothing (or --partial for retry_spec)
   mcp            the same edits as 14 tools on standard input and output
   torture-check  test this binary on this machine
 bedit COMMAND --help explains the flags. bedit --version prints the version.
@@ -134,11 +134,15 @@ An insert after an unterminated line adds a separator. Other slices get a missin
 Use --new=--dry-run for literal flag text. New text must be NUL-free and uses the local line endings.
 "#
 
-const BATCH_HELP: str = r#"Many edits in many files, all or nothing.
+const BATCH_HELP: str = r#"Many edits in many files, all or nothing by default, or partial with retry_spec.
   bedit batch edits.json --dry-run
+  bedit batch edits.json --partial --json
   echo '[{"file":"a.c","op":"replace","old":"x","new":"y"}]' | bedit batch -
 
-Usage: bedit batch SPEC.json|- [--dry-run] [--root DIR] [--json]
+Usage: bedit batch SPEC.json|- [--dry-run] [--partial|--continue-on-error] [--root DIR] [--json]
+  --partial, --continue-on-error  apply every valid non-overlapping edit, skip failed edits
+                                  without corrupting files, report per-edit status and emit
+                                  retry_spec containing only the failed edit entries
 SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
   create   content, optional mkdir and overwrite. Only edit of its file.
   replace  old, new, and optional all, expected_matches, line or symbol
@@ -155,8 +159,8 @@ SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
 Every edit refers to the files as they are now, so line numbers do not shift inside a batch.
 Edits are numbered from 0 in errors. Lines count from 1. Omit unused line, symbol and sha256 fields.
 New text cannot contain NUL. expected_sha256 takes a full digest instead of sha256.
-All edits are checked before the first write, and all failures are reported at once.
-When a write fails, every file goes back to what it was.
+By default all edits are checked before the first write, all failures are reported at once with
+ok_indices and failed_indices, and a write error rolls every file back.
 "#
 
 const MCP_HELP: str = r#"Serve the edits over MCP on standard input and output, as 14 tools: bedit_create, bedit_replace, bedit_lines,
@@ -220,7 +224,8 @@ fn flags_of(op: str) -> (str, str) {
         "delete-symbol" => ("--symbol --line --check-sha256 --root", "--dry-run --json --help"),
         "rename" => ("--check-sha256 --root", "--dry-run --json --help"),
         "lines" => ("--start --end --new --new-file --insert-after --insert-before --check-sha256 --root", "--stdin --delete --dry-run --json --help"),
-        "batch" | "undo" => ("--root", "--dry-run --json --help"),
+        "batch" => ("--root", "--dry-run --partial --continue-on-error --json --help"),
+        "undo" => ("--root", "--dry-run --json --help"),
         "mcp" => ("--root", "--json --help"),
         _ => ("", "--all --json --help"),
     }
@@ -254,8 +259,9 @@ fn parse(args: Vec<str>) -> Args fails { Refusal } {
         let cut = word.find("=") ?? word.len()
         let name = word[0..cut].clone()
         if has_word(plain, name) && cut == word.len() {
-            if a.flags.contains(name) { fail usage("the flag $name is there twice") }
-            a.flags.push(name)
+            let flag = if a.op == "batch" && name == "--continue-on-error" { "--partial" } else { name.clone() }
+            if a.flags.contains(flag) { fail usage("the flag $flag is there twice") }
+            a.flags.push(flag)
             continue
         }
         if !has_word(valued, name) {
@@ -423,11 +429,29 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
             return 0 }
         let access = try { Access.open(a.roots, op == "mcp")? } catch { r => fail Rejected { errors: [r], checked: 0 } }
         if op == "mcp" { serve(access)?; return 0 }
-        let opt = Options { dry: a.flags.contains("--dry-run"), visible: a.flags.contains("--show-whitespace"), syntax: a.flags.contains("--check-syntax"), outline: a.flags.contains("--outline") }
+        let opt = Options {
+            dry: a.flags.contains("--dry-run"), visible: a.flags.contains("--show-whitespace"),
+            syntax: a.flags.contains("--check-syntax"), outline: a.flags.contains("--outline"),
+            partial: a.flags.contains("--partial"),
+        }
         if command(op) is .Some(c) {
             let f = try { request_fields(a, c)? } catch { r => fail Rejected { errors: [r], checked: 1 } }
             let answer = perform(access, op, f, opt)?
             std.sys.Stdio.write_out(if json { "${answer.data}\n" } else { answer.text })?
+            return 0
+        }
+        if op == "batch" {
+            let text = try { if a.rest[0] == "-" { stdin_text()? } else { read_input(a.rest[0])? } } catch { r => fail Rejected { errors: [r], checked: 0 } }
+            let done = execute_batch(access, parse_batch_items(text)?, opt)?
+            if done.partial == Option.Some(true) && !done.ok {
+                if json { std.sys.Stdio.write_out(report(done, true))? }
+                else {
+                    std.sys.Stdio.write_out(report(done, false))?
+                    std.sys.Stdio.write_err_bytes(report_partial_errors(done))?
+                }
+                return done.exit ?? 2
+            }
+            std.sys.Stdio.write_out(report(done, json))?
             return 0
         }
         let done = if op == "undo" {
@@ -445,8 +469,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std
         std.sys.Stdio.write_out(report(done, json))?
         0
     } catch {
-        Rejected { errors, checked } => {
-            let r = Rejected { errors: errors.clone(), checked }
+        Rejected { errors, checked, ok_indices, failed_indices } => {
+            let r = Rejected { errors: errors.clone(), checked, ok_indices: ok_indices.clone(), failed_indices: failed_indices.clone() }
             if json { std.sys.Stdio.write_out(report_errors(r, true))? } else { std.sys.Stdio.write_err_bytes(report_errors(r, false))? }
             r.exit()
         },

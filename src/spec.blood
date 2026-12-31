@@ -144,14 +144,43 @@ fn batch_edit(v: std.json.Value, i: u64) -> Edit fails { Refusal } {
     try { line_edit(f.need("file")?, f.guard()?, c)? } catch { r => fail Refusal { message: "$what: ${r.message}", ..r } }
 }
 
-fn batch_edits(v: std.json.Value) -> Vec<Edit> fails { Rejected } {
+struct BatchEntry {
+    index: u64,
+    raw: std.json.Value,
+    edit: Option<Edit> = .None,
+    err: Option<Refusal> = .None,
+}
+
+fn batch_items(v: std.json.Value) -> Vec<BatchEntry> fails { Rejected } {
     if !v.is_array() || v.len() == 0 { fail Rejected { errors: [usage("a batch is a JSON array with at least one edit")], checked: 0 } }
+    let out: Vec<BatchEntry> = []
+    for i in 0..v.len() {
+        let raw = v.at(i) ?? .Null
+        try {
+            let e = batch_edit(raw, i)?
+            out.push(BatchEntry { index: i, raw, edit: .Some(e) })
+        } catch { r => out.push(BatchEntry { index: i, raw, err: .Some(Refusal { edit: i, ..r }) }) }
+    }
+    out
+}
+
+fn parse_batch_items(text: [u8]) -> Vec<BatchEntry> fails { Rejected } {
+    let v = std.json.Value.parse_bytes(text) ?? fail Rejected { errors: [usage("the batch is not valid JSON")], checked: 0 }
+    batch_items(v)?
+}
+
+fn batch_edits(v: std.json.Value) -> Vec<Edit> fails { Rejected } {
+    let items = batch_items(v)?
     let out: Vec<Edit> = []
     let errors: Vec<Refusal> = []
-    for i in 0..v.len() {
-        try { out.push(batch_edit(v.at(i) ?? .Null, i)?) } catch { r => errors.push(Refusal { edit: i, ..r }) }
+    for item in items {
+        if item.edit is .Some(e) { out.push(e.clone()) }
+        else if item.err is .Some(r) { errors.push(r.clone()) }
     }
-    if errors.len() > 0 { fail Rejected { errors, checked: v.len() } }
+    if errors.len() > 0 {
+        let (ok_idx, bad_idx) = partition_indices(items.len(), errors)
+        fail Rejected { errors, checked: items.len(), ok_indices: .Some(ok_idx), failed_indices: .Some(bad_idx) }
+    }
     out
 }
 

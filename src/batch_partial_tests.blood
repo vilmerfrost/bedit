@@ -1,0 +1,217 @@
+namespace bedit
+
+test "batch partial flags parse cleanly and reject invalid combinations" {
+    assert parsed(["batch", "spec.json", "--partial"]) == "ok"
+    assert parsed(["batch", "spec.json", "--continue-on-error"]) == "ok"
+    assert parsed(["batch", "spec.json", "--partial", "--dry-run", "--json"]) == "ok"
+    assert parsed(["batch", "spec.json", "--partial", "--partial"]).contains("twice")
+    assert parsed(["batch", "spec.json", "--partial", "--continue-on-error"]).contains("twice")
+    assert parsed(["replace", "a", "--old", "x", "--new", "y", "--partial"]).contains("unknown flag")
+    assert parsed(["undo", "r.json", "--continue-on-error"]).contains("unknown flag")
+}
+
+test "atomic batch failure reports ok_indices, failed_indices and closest snippet without writing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-atomic-diag")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("a.txt")?, "alpha\n")?
+        std.sys.Fs.write_atomic(tmp.join("b.txt")?, "beta value = 1\n")?
+        std.sys.Fs.write_atomic(tmp.join("c.txt")?, "gamma\n")?
+        let spec = r#"[
+            {"file":"a.txt","op":"replace","old":"alpha","new":"ALPHA"},
+            {"file":"b.txt","op":"replace","old":"beta valeu = 1","new":"beta value = 2"},
+            {"file":"c.txt","op":"replace","old":"gamma","new":"GAMMA"}
+        ]"#
+        let items = parse_batch_items(spec)?
+        let rej = try { let _ = execute_batch(a, items, Options {})?; assert false; return } catch { r => r }
+        assert rej.exit() == 2 && rej.checked == 3 && rej.errors.len() == 1
+        assert rej.ok_indices == Option.Some([0u64, 2])
+        assert rej.failed_indices == Option.Some([1u64])
+        assert rej.errors[0].edit == 1 && rej.errors[0].near.is_some()
+        let txt = report_errors(rej, false)
+        assert txt.contains("1 of 3 edits failed, so nothing was written")
+        assert txt.contains("ok_indices: 0, 2; failed_indices: 1")
+        assert txt.contains("closest: lines 1-1") && txt.contains("beta value = 1")
+        let j = std.json.Value.parse(report_errors(rej, true))?
+        assert (j.get("ok") ?? .Null).as_bool() == Option.Some(false)
+        assert (j.get("ok_indices") ?? .Null).encode() == "[0,2]"
+        assert (j.get("failed_indices") ?? .Null).encode() == "[1]"
+        assert ((j.get("errors") ?? .Null).at(0) ?? .Null).get_view("closest").is_some()
+        // Nothing was written to disk.
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "alpha\n"
+        assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "beta value = 1\n"
+        assert std.sys.Fs.read_text(tmp.join("c.txt")?)? == "gamma\n"
+
+        // Mixed schema failure + file validation failure are reported together.
+        let mixed = r#"[
+            {"file":"a.txt","op":"replace","old":"alpha","new":"ALPHA"},
+            {"file":"b.txt","op":"replace","old":"beta","bogus":1},
+            {"file":"c.txt","op":"replace","old":"missing","new":"GAMMA"}
+        ]"#
+        let rej2 = try { let _ = execute_batch(a, parse_batch_items(mixed)?, Options {})?; assert false; return } catch { r => r }
+        assert rej2.ok_indices == Option.Some([0u64])
+        assert rej2.failed_indices == Option.Some([1u64, 2])
+        assert rej2.errors.len() == 2 && rej2.errors[0].edit == 1 && rej2.errors[1].edit == 2
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "alpha\n"
+    }
+}
+
+test "partial batch applies 2 of 3 edits, emits retry_spec and completes cleanly on retry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-retry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("a.txt")?, "alpha\n")?
+        std.sys.Fs.write_atomic(tmp.join("b.txt")?, "beta value = 1\n")?
+        std.sys.Fs.write_atomic(tmp.join("c.txt")?, "gamma\n")?
+        let spec = r#"[
+            {"file":"a.txt","op":"replace","old":"alpha","new":"ALPHA"},
+            {"file":"b.txt","op":"replace","old":"beta valeu = 1","new":"beta value = 2"},
+            {"file":"c.txt","op":"replace","old":"gamma","new":"GAMMA"}
+        ]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        assert !out.ok && out.partial == Option.Some(true) && out.exit == Option.Some(2u8)
+        assert out.checked == Option.Some(3u64) && out.applied == Option.Some(2u64) && out.failed == Option.Some(1u64)
+        assert out.ok_indices == Option.Some([0u64, 2]) && out.failed_indices == Option.Some([1u64])
+        assert out.files == 2 && out.edits.len() == 3 && out.errors.len() == 1
+        assert out.edits[0].status == "applied" && out.edits[0].file == "a.txt"
+        assert out.edits[1].status == "failed" && out.edits[1].file == "b.txt" && out.edits[1].code == "not_found" && out.edits[1].closest.is_some()
+        assert out.edits[2].status == "applied" && out.edits[2].file == "c.txt"
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "ALPHA\n"
+        assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "beta value = 1\n"
+        assert std.sys.Fs.read_text(tmp.join("c.txt")?)? == "GAMMA\n"
+        let text_out = report(out, false)
+        assert text_out.contains("partial batch: 2 applied (0, 2), 1 failed (1) of 3 edits")
+        assert text_out.contains("retry_spec:\n")
+        assert report_partial_errors(out).contains("1 of 3 edits failed (2 applied); see retry_spec")
+        // Fix the single entry in retry_spec and re-run to reach 3/3 cleanly.
+        let .Some(retry_items) = out.retry_spec else { assert false; return }
+        assert retry_items.len() == 1
+        let fixed_json = std.json.encode(retry_items).replace("beta valeu = 1", "beta value = 1")
+        let done = execute_batch(a, parse_batch_items(fixed_json)?, Options { partial: true })?
+        assert done.ok && done.exit == Option.Some(0u8) && done.applied == Option.Some(1u64) && done.failed == Option.Some(0u64)
+        assert done.retry_spec == Option.Some([])
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "ALPHA\n"
+        assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "beta value = 2\n"
+        assert std.sys.Fs.read_text(tmp.join("c.txt")?)? == "GAMMA\n"
+    }
+}
+
+test "same-file partial edits avoid line-shift corruption, reject overlaps and refresh hints" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-same-file")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("s.txt")?, "L1\nL2\nL3\nL4\nL5 target_real = 42\n")?
+        // Edit 0 expands line 1 into 3 lines (+2 shift); Edit 1 fails not_found;
+        // Edit 2 targets original line 4; Edit 3 overlaps Edit 0 on line 1.
+        let spec = r#"[
+            {"file":"s.txt","op":"lines","start":1,"end":1,"new":"L1a\nL1b\nL1c"},
+            {"file":"s.txt","op":"replace","old":"L5 target_typo = 42","new":"L5 target_real = 99"},
+            {"file":"s.txt","op":"lines","start":4,"end":4,"new":"L4_UPDATED"},
+            {"file":"s.txt","op":"replace","old":"L1","new":"CONFLICT"}
+        ]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        assert !out.ok && out.applied == Option.Some(2u64) && out.failed == Option.Some(2u64)
+        assert out.ok_indices == Option.Some([0u64, 2]) && out.failed_indices == Option.Some([1u64, 3])
+        // Line 4 became L4_UPDATED (not L2!), and overlapping edit 3 did not corrupt line 1.
+        assert std.sys.Fs.read_text(tmp.join("s.txt")?)? == "L1a\nL1b\nL1c\nL2\nL3\nL4_UPDATED\nL5 target_real = 42\n"
+        // Nearest-match hint for edit 1 now points to line 7 (the post-edit line on disk).
+        let .Some(near) = out.edits[1].closest else { assert false; return }
+        assert near.start == 7 && near.end == 7
+        assert out.edits[3].code == "overlap"
+        let .Some(retry) = out.retry_spec else { assert false; return }
+        assert retry.len() == 2
+    }
+}
+
+test "partial batch isolates syntax errors, respects dry_run and secrets, and supports undo" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-edges")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("code.ts")?, "const a = 1;\nconst b = 2;\n")?
+        std.sys.Fs.write_atomic(tmp.join(".env")?, "SECRET=1\n")?
+
+        // Dry run writes nothing.
+        let dry_spec = r#"[
+            {"file":"code.ts","op":"replace","old":"const a = 1;","new":"const a = 10;"},
+            {"file":"code.ts","op":"replace","old":"missing","new":"x"}
+        ]"#
+        let dry = execute_batch(a, parse_batch_items(dry_spec)?, Options { dry: true, partial: true })?
+        assert !dry.ok && dry.dry_run && dry.applied == Option.Some(1u64) && dry.failed == Option.Some(1u64)
+        assert std.sys.Fs.read_text(tmp.join("code.ts")?)? == "const a = 1;\nconst b = 2;\n"
+
+        // Same-file syntax isolation: edit 0 valid, edit 1 breaks syntax, edit 2 hits fenced secret (.env).
+        let syn_spec = r#"[
+            {"file":"code.ts","op":"replace","old":"const a = 1;","new":"const a = 10;"},
+            {"file":"code.ts","op":"replace","old":"const b = 2;","new":"const b = (2;"},
+            {"file":".env","op":"replace","old":"SECRET=1","new":"SECRET=2"}
+        ]"#
+        let out = execute_batch(a, parse_batch_items(syn_spec)?, Options { syntax: true, partial: true })?
+        assert !out.ok && out.exit == Option.Some(3u8)
+        assert out.ok_indices == Option.Some([0u64]) && out.failed_indices == Option.Some([1u64, 2])
+        assert out.edits[1].code == "syntax" && out.edits[2].code == "secret"
+        assert std.sys.Fs.read_text(tmp.join("code.ts")?)? == "const a = 10;\nconst b = 2;\n"
+        assert std.sys.Fs.read_text(tmp.join(".env")?)? == "SECRET=1\n"
+
+        // Partial receipt can be reversed cleanly with undo.
+        let receipt_json = std.json.encode(out)
+        let _ = reverse_receipt(a, receipt_json, Options {})?
+        assert std.sys.Fs.read_text(tmp.join("code.ts")?)? == "const a = 1;\nconst b = 2;\n"
+
+        // All-failed partial batch writes nothing.
+        let all_bad = r#"[{"file":"code.ts","op":"replace","old":"nope1","new":"x"},{"file":"code.ts","op":"replace","old":"nope2","new":"y"}]"#
+        let none = execute_batch(a, parse_batch_items(all_bad)?, Options { partial: true })?
+        assert !none.ok && none.applied == Option.Some(0u64) && none.failed == Option.Some(2u64) && none.files == 0
+        assert std.sys.Fs.read_text(tmp.join("code.ts")?)? == "const a = 1;\nconst b = 2;\n"
+    }
+}
+
+test "MCP bedit_batch supports partial mode with retry_spec and preserves atomic default" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-mcp-partial")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("a.txt")?, "one\n")?
+        std.sys.Fs.write_atomic(tmp.join("b.txt")?, "two = 2\n")?
+        std.sys.Fs.write_atomic(tmp.join("c.txt")?, "three\n")?
+
+        // Schema exposes partial on bedit_batch.
+        let list_ans = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        assert list_ans.text.contains("\"partial\":{\"type\":\"boolean\"")
+
+        // Default atomic MCP batch writes nothing and returns ok_indices / failed_indices.
+        let atomic_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"file":"a.txt","op":"replace","old":"one","new":"ONE"},{"file":"b.txt","op":"replace","old":"twO = 2","new":"two = 22"},{"file":"c.txt","op":"replace","old":"three","new":"THREE"}]}}}"#
+        let atomic_ans = respond(a, atomic_req)
+        assert atomic_ans.failed && atomic_ans.label == "mcp-batch"
+        let atomic_sc = ((std.json.Value.parse(atomic_ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (atomic_sc.get("ok_indices") ?? .Null).encode() == "[0,2]"
+        assert (atomic_sc.get("failed_indices") ?? .Null).encode() == "[1]"
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "one\n"
+
+        // Partial MCP batch applies 2/3 and returns retry_spec.
+        let partial_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"file":"a.txt","op":"replace","old":"one","new":"ONE"},{"file":"b.txt","op":"replace","old":"twO = 2","new":"two = 22"},{"file":"c.txt","op":"replace","old":"three","new":"THREE"}]}}}"#
+        let partial_ans = respond(a, partial_req)
+        assert partial_ans.failed && partial_ans.label == "mcp-batch"
+        let res = (std.json.Value.parse(partial_ans.text)?).get("result") ?? .Null
+        assert (res.get("isError") ?? .Null).as_bool() == Option.Some(true)
+        let sc = res.get("structuredContent") ?? .Null
+        assert (sc.get("partial") ?? .Null).as_bool() == Option.Some(true)
+        assert (sc.get("applied") ?? .Null).as_u64() == Option.Some(2u64)
+        assert (sc.get("failed") ?? .Null).as_u64() == Option.Some(1u64)
+        assert (sc.get("edits") ?? .Null).len() == 3
+        let retry_str = (sc.get("retry_spec") ?? .Null).encode()
+        assert std.sys.Fs.read_text(tmp.join("a.txt")?)? == "ONE\n"
+        assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "two = 2\n"
+        assert std.sys.Fs.read_text(tmp.join("c.txt")?)? == "THREE\n"
+
+        // Re-run fixed retry_spec via MCP (also verifies string-encoded edits).
+        let fixed = retry_str.replace("twO = 2", "two = 2")
+        let retry_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":${std.json.encode(fixed)}}}}"
+        let retry_ans = respond(a, retry_req)
+        assert !retry_ans.failed && retry_ans.text.contains("\"isError\":false")
+        assert std.sys.Fs.read_text(tmp.join("b.txt")?)? == "two = 22\n"
+    }
+}

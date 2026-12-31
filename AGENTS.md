@@ -23,8 +23,8 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 - Use `expected_sha256` for full pre-image hashes and `expected_matches` for exact positive replacement counts. Pass `check_syntax`, `show_whitespace` and `outline` per call. CLI uses hyphens.
 - `check_syntax` parses JSON and checks balance in TOML and recognized code. Match extensions without regard to case. Skip unknown formats. Keep JSX contractions and TOML literal backslashes intact.
 - Save applied `--json` receipts privately for `bedit undo FILE`. MCP takes the `structuredContent` object as `receipt` in `bedit_undo`. Verify roots, modes, both hashes and every inverse before writing. Undo removes created files and leaves parent directories.
-- `bedit_batch` accepts mixed creates, replacements, line edits, symbol edits and renames. Give each rename target its own edit.
-- `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large. Pass the current SHA-256 prefix back as `sha256` on apply.
+- `bedit_batch` accepts mixed creates, replacements, line edits, symbol edits and renames. Give each rename target its own edit. Pass `partial: true` to apply valid non-overlapping edits and receive per-edit status plus `retry_spec` for failed entries only.
+- `bedit batch -` for a change over several files. Try `--dry-run` first when the change is large. Pass the current SHA-256 prefix back as `sha256` on apply. Default atomic failures report `ok_indices` and `failed_indices`; pass `--partial` (or `--continue-on-error`) for best-effort application with `retry_spec`.
 - Exit 2 with `closest:` shows the real lines. Copy them. Exit 4 means: read the file again. Exit 3 is final.
 
 ## Layout
@@ -53,7 +53,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 | `src/commit.blood` | Parent creation, temporary files, folder locks, publication, exchange and rollback. The only production code that writes edits |
 | `src/refusal.blood`, `src/report.blood` | Errors, exit status, text and JSON answers |
 | `src/syntax.blood` | Language selection and opt-in structural checks |
-| `src/torture.blood`, `src/torture_v120.blood`, `src/torture_v130.blood` | The torture suite. Checks 52 to 58 cover 1.3.0 |
+| `src/torture.blood`, `src/torture_v120.blood`, `src/torture_v130.blood` | The torture suite. Checks 52 to 59 cover 1.3.0 and partial batch retry |
 
 ## Rules for changes
 
@@ -89,8 +89,8 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 90/90
-blood build --release -o ./bedit && ./bedit torture-check --all    # 58/58, Git needed for the worktree fixture
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 96/96
+blood build --release -o ./bedit && ./bedit torture-check --all    # 59/59, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings
 blint check --repo . --pack docs                                   # 0 findings

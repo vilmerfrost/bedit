@@ -329,7 +329,14 @@ Use `--delete` to remove the line. It cannot be combined with any text input. MC
 
 Every edit refers to the files as they are before the batch, so line numbers do not shift. Two edits of the same text are an
 error. Unknown fields are an error. Edits are numbered from 0. A write failure names the first edit for the
-affected file, even when its path was normalized. Validation failures are reported together.
+affected file, even when its path was normalized. Validation failures are reported together with `ok_indices` and `failed_indices`
+plus exact reasons and nearest-match snippets so every broken entry can be fixed in one pass.
+
+Pass `--partial` (or `--continue-on-error`) on the command line, or `"partial": true` to `bedit_batch` over MCP, to opt into
+best-effort partial application. Valid non-overlapping edits are committed atomically while failed edits are skipped without
+corrupting files. Both CLI and JSON output report per-edit status (`applied` vs `failed` with index, file, reason and closest
+match) alongside `retry_spec`, an array containing only the failed edit objects ready to fix and re-run without re-applying
+already-applied edits. A partial JSON receipt with applied files can also be reversed with `bedit undo`.
 
 In batch and MCP, omit unused fields. If supplied, `line` starts at 1, `symbol` must be nonempty and `sha256`
 must contain 12 to 64 hex digits. Do not combine `all: true` with `line`. No operation accepts NUL in new text.
@@ -343,6 +350,7 @@ Pass `dry_run`, `show_whitespace`, `check_syntax` and `outline` at the call leve
 
 | Option | Meaning |
 |---|---|
+| `--partial`, `--continue-on-error` | For `batch`, apply valid non-overlapping edits, skip failed edits without corrupting files, report per-edit status and emit `retry_spec` for failed entries only. MCP uses `partial: true` on `bedit_batch`. |
 | `--dry-run` | Shows a unified diff, current and proposed SHA-256 prefixes, and totals. Writes nothing. |
 | `--expected-sha256 HASH` | Require an existing file and its full 64-digit SHA-256. Use `expected_sha256` per target in JSON. Do not mix with the prefix guard. |
 | `--show-whitespace` | Show changed spaces as ·, tabs as → and CR as ␍. Display only. |
@@ -483,7 +491,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (90 tests), then `./bedit torture-check --all` (58 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (96 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

@@ -446,7 +446,7 @@ fn python_all(c: Code, mut out: Vec<Symbol>) {
         let fresh = level == 0 && !joined
         if last > from {
             let note = fresh && text[from] == NOTE
-            if fresh && !note { while open.len() > 0 && open[open.len() - 1].indent >= indent { let _ = open.pop() ?? break } }
+            if fresh && !note { open.retain { o => o.indent < indent } }
             for o in open { if !note || o.indent < indent { out[o.at].to = last } }
             if fresh && !note {
                 let k = if has(text, from, "async ") { from + 6 } else { from }

@@ -319,9 +319,16 @@ fn mirror_of(f: Fields) -> Mirror fails { Refusal } {
 }
 
 /// What a caller gets: a text for people and the JSON.
-struct Reply { text: str, data: str }
+struct Reply { text: str, data: str, ok: bool = true }
 
-fn reply(o: Outcome) -> Reply { Reply { text: report(o, false), data: std.json.encode(o) } }
+fn reply(o: Outcome) -> Reply { Reply { text: report(o, false), data: std.json.encode(o), ok: o.ok } }
+
+fn reply_outcome(o: Outcome) -> Reply {
+    if o.partial == Option.Some(true) && !o.ok {
+        return Reply { text: "${report_partial_errors(o)}${report(o, false)}", data: std.json.encode(o), ok: false }
+    }
+    reply(o)
+}
 
 fn rename_ask(f: Fields) -> RenameAsk fails { Refusal } {
     RenameAsk {

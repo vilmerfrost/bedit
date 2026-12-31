@@ -23,6 +23,18 @@ pub struct Warning { code: str, message: str, @std.Json(omit_empty) file: str = 
 @derive(std.Json)
 pub struct Found { scanned: u64, candidates: u64, from_index: u64, extracted: u64, declarations: Vec<str>, calls: u64 }
 
+/// Per-edit outcome in a partial batch.
+@derive(std.Json)
+pub struct EditStatus {
+    edit: u64,
+    status: str,
+    @std.Json(omit_empty) file: str = "",
+    @std.Json(omit_empty) code: str = "",
+    @std.Json(omit_empty) reason: str = "",
+    @std.Json(omit_empty) lines: Vec<u64> = [],
+    @std.Json(omit_empty) closest: Option<Near> = .None,
+}
+
 @derive(std.Json)
 pub struct Outcome {
     ok: bool = true, dry_run: bool, files: u64 = 0, hunks: u64 = 0, added: u64 = 0, removed: u64 = 0,
@@ -31,12 +43,36 @@ pub struct Outcome {
     @std.Json(omit_empty) diff: str = "",
     @std.Json(omit_empty) warnings: Vec<Warning> = [],
     @std.Json(omit_empty) found: Option<Found> = .None,
+    @std.Json(omit_empty) partial: Option<bool> = .None,
+    @std.Json(omit_empty) exit: Option<u8> = .None,
+    @std.Json(omit_empty) checked: Option<u64> = .None,
+    @std.Json(omit_empty) applied: Option<u64> = .None,
+    @std.Json(omit_empty) failed: Option<u64> = .None,
+    @std.Json(omit_empty) ok_indices: Option<Vec<u64>> = .None,
+    @std.Json(omit_empty) failed_indices: Option<Vec<u64>> = .None,
+    @std.Json(omit_empty) edits: Vec<EditStatus> = [],
+    @std.Json(omit_empty) errors: Vec<ErrorJson> = [],
+    @std.Json(omit_empty) retry_spec: Option<Vec<std.json.Value>> = .None,
 }
 
 @derive(Copy)
-struct Options { dry: bool = false, visible: bool = false, syntax: bool = false, outline: bool = false }
+struct Options { dry: bool = false, visible: bool = false, syntax: bool = false, outline: bool = false, partial: bool = false }
 
-pub struct Rejected { errors: Vec<Refusal>, checked: u64 }
+pub struct Rejected {
+    errors: Vec<Refusal>,
+    checked: u64,
+    ok_indices: Option<Vec<u64>> = .None,
+    failed_indices: Option<Vec<u64>> = .None,
+}
+
+fn partition_indices(checked: u64, errors: Vec<Refusal>) -> (Vec<u64>, Vec<u64>) {
+    let bad_set = Set.new<u64>()
+    for e in errors { if e.edit < checked { let _ = bad_set.insert(e.edit) } }
+    let ok: Vec<u64> = []
+    let bad: Vec<u64> = []
+    for i in 0..checked { if bad_set.contains(i) { bad.push(i) } else { ok.push(i) } }
+    (ok, bad)
+}
 struct Group { file: Loaded, edits: Vec<u64>, sha256: str = "", fresh: bool = false, parents: Option<Destination> = .None }
 struct Transaction { out: Outcome, changes: Vec<Change> = [], diff: std.bytes.Bytes = std.bytes.Bytes.new() }
 
@@ -100,9 +136,20 @@ priv fn record(mut tx: Transaction, move g: Group, lines: Lines, move bytes: Vec
     }
 }
 
+fn clip_diff(mut tx: Transaction) {
+    if !tx.out.dry_run && tx.diff.len() > 65_536 {
+        tx.out.diff = std.text.from_utf8_lossy(tx.diff.view_range(0, 65_536))
+        tx.out.diff.push("\n... diff clipped at 64 KiB. Hunk ranges and counts are complete.\n")
+    } else { tx.out.diff = std.text.from_utf8_lossy(tx.diff) }
+}
+
 fn finish(move tx: Transaction, move errors: Vec<Refusal>, checked: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
     if errors.len() > 0 {
         errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
+        if checked > 1 {
+            let (ok_idx, bad_idx) = partition_indices(checked, errors)
+            fail Rejected { errors, checked, ok_indices: .Some(ok_idx), failed_indices: .Some(bad_idx) }
+        }
         fail Rejected { errors, checked }
     }
     let at: u64 = 0
@@ -113,10 +160,7 @@ fn finish(move tx: Transaction, move errors: Vec<Refusal>, checked: u64) -> Outc
             fail Rejected { errors: [move r], checked }
         } }
     }
-    if !tx.out.dry_run && tx.diff.len() > 65_536 {
-        tx.out.diff = std.text.from_utf8_lossy(tx.diff.view_range(0, 65_536))
-        tx.out.diff.push("\n... diff clipped at 64 KiB. Hunk ranges and counts are complete.\n")
-    } else { tx.out.diff = std.text.from_utf8_lossy(tx.diff) }
+    clip_diff(mut tx)
     let Transaction { out, .. } = move tx
     out
 }
@@ -129,6 +173,233 @@ fn execute(a: Access, edits: Vec<Edit>, opt: Options) -> Outcome needs { std.sys
     let errors: Vec<Refusal> = []
     let tx = prepare(a, edits, opt, mut errors)
     finish(move tx, move errors, edits.len())?
+}
+
+struct EditSpans { edit: u64, spans: Vec<Span> }
+struct MissedHint { err_pos: u64, old: str, symbol: str, line: u64 }
+
+fn validate_result(rel: str, bytes: [u8], opt: Options, remove: bool) fails { Refusal } {
+    if bytes.len() > MAX_FILE { fail Refusal.new("too_large", "result is over 32 MiB") }
+    if opt.syntax && !remove { check_syntax(rel, bytes)? }
+}
+
+/// When a multi-edit file fails size or syntax validation, keep only the edits whose combined bytes validate.
+fn isolate_edits(src: [u8], lines: Lines, rel: str, per_edit: Vec<EditSpans>, opt: Options, mut errors: Vec<Refusal>) -> (Vec<u64>, Vec<Span>) {
+    let kept_edits: Vec<u64> = []
+    let kept_spans: Vec<Span> = []
+    for es in per_edit {
+        let cand: Vec<Span> = []
+        for s in kept_spans { cand.push(s.clone()) }
+        for s in es.spans { cand.push(s.clone()) }
+        try {
+            settle(mut cand, lines)?
+            let bytes = rebuild(src, cand)
+            validate_result(rel, bytes, opt, false)?
+            kept_edits.push(es.edit)
+            for s in es.spans { kept_spans.push(s.clone()) }
+        } catch { r => { r.edit = es.edit; r.file = rel.clone(); errors.push(move r) } }
+    }
+    (kept_edits, kept_spans)
+}
+
+/// Recomputes nearest-match hints against the post-edit bytes when a file was modified in partial mode.
+fn refresh_hints(bytes: [u8], path: str, missed: Vec<MissedHint>, mut errors: Vec<Refusal>) {
+    if missed.is_empty() { return }
+    let lines = Lines.of(bytes)
+    for m in missed {
+        let lo: u64 = 0
+        let hi = bytes.len()
+        if m.symbol != "" {
+            let range = try {
+                let s = find_symbol_indexed(bytes, lines, path, m.symbol, m.line)?
+                symbol_range(bytes, s)
+            } catch { Refusal { .. } => (0u64, bytes.len()) }
+            lo = range.0
+            hi = range.1
+        }
+        if nearest(bytes, lines, lo, hi, m.old) is .Some(n) { errors[m.err_pos].near = .Some(n) }
+    }
+}
+
+fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, opt: Options,
+                    mut definitions: Map<str, str>, mut errors: Vec<Refusal>) {
+    if g.edits.is_empty() { return }
+    let src: [u8] = g.file.bytes
+    let lines = Lines.of(src)
+    let first = g.edits[0]
+    let .Some(first_edit) = items[first].edit else { return }
+    let create = first_edit.op is .Create
+    let remove = first_edit.op is .Remove
+    let accepted_edits: Vec<u64> = []
+    let accepted_spans: Vec<Span> = []
+    let per_edit: Vec<EditSpans> = []
+    let missed: Vec<MissedHint> = []
+    let destinations = Set.new<str>()
+    if create || remove {
+        accepted_edits.push(first)
+    } else {
+        for idx in g.edits {
+            let .Some(e) = items[idx].edit else { continue }
+            let defs_try = definitions.clone()
+            try {
+                if e.op is .Rename && destinations.contains(e.text) {
+                    fail Refusal.new("rename_collision", "another rename in this file already targets ${e.text}")
+                }
+                let edit_spans: Vec<Span> = []
+                for s in move plan_edit(src, g.file.path, lines, e, mut defs_try)? { s.edit = idx; edit_spans.push(move s) }
+                if span_conflict(accepted_spans, edit_spans, lines) is .Some(conflict) { fail conflict }
+                definitions = move defs_try
+                if e.op is .Rename { let _ = destinations.insert(e.text.clone()) }
+                accepted_edits.push(idx)
+                for s in edit_spans { accepted_spans.push(s.clone()) }
+                per_edit.push(EditSpans { edit: idx, spans: edit_spans })
+            } catch { r => {
+                if r.code == "not_found" && e.old != "" {
+                    for s in accepted_spans {
+                        if std.text.from_utf8_lossy(s.text).contains(e.old) {
+                            r.message.push(". Edit $idx depends on edit ${s.edit} (${span_lines(s, lines)}). All edits use the original file")
+                            break
+                        }
+                    }
+                }
+                r.edit = idx
+                r.file = g.file.rel.clone()
+                if r.code == "not_found" && e.old != "" && r.near.is_some() {
+                    missed.push(MissedHint { err_pos: errors.len(), old: e.old.clone(), symbol: e.symbol.clone(), line: e.line })
+                }
+                errors.push(move r)
+            } }
+        }
+    }
+    if accepted_edits.is_empty() { return }
+    try { settle(mut accepted_spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r); return } }
+    let bytes = if create { std.bytes.of_str(first_edit.text) } else if remove { [] } else { rebuild(src, accepted_spans) }
+    let check_err: Option<Refusal> = try { validate_result(g.file.rel, bytes, opt, remove)?; .None } catch { r => .Some(r) }
+    if check_err is .Some(r) {
+        if create || remove || per_edit.len() <= 1 {
+            r.edit = accepted_edits[0]
+            r.file = g.file.rel.clone()
+            errors.push(move r)
+            return
+        }
+        let (kept_edits, kept_spans) = isolate_edits(src, lines, g.file.rel, per_edit, opt, mut errors)
+        if kept_edits.is_empty() { return }
+        accepted_edits = kept_edits
+        accepted_spans = kept_spans
+        try { settle(mut accepted_spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r); return } }
+        bytes = rebuild(src, accepted_spans)
+    }
+    if !opt.partial && errors.len() > 0 { return }
+    if opt.partial && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
+        refresh_hints(bytes, g.file.path, missed, mut errors)
+    }
+    let path = g.file.rel.clone()
+    let rec_first = accepted_edits[0]
+    g.edits = accepted_edits
+    try { record(mut tx, move g, lines, move bytes, opt, create, remove)? }
+    catch { r => { r.edit = rec_first; r.file = path; errors.push(move r) } }
+}
+
+/// Runs a batch from raw JSON entries. Preserves all-or-nothing atomicity by default;
+/// with `opt.partial`, commits valid non-overlapping edits and returns `retry_spec` for failed entries.
+fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    let checked = items.len()
+    let errors: Vec<Refusal> = []
+    let groups: Vec<Group> = []
+    let by_name = Map.new<str, u64>()
+    let by_path = Map.new<str, u64>()
+    let resolved_file = Map.new<u64, str>()
+    for item in items {
+        if item.err is .Some(r) {
+            let err = r.clone()
+            if err.file == "" { err.file = (item.raw.get("file") ?? .Null).as_str() ?? "" }
+            errors.push(move err)
+            continue
+        }
+        let .Some(e) = item.edit else { continue }
+        let idx = item.index
+        try {
+            check_edit(e)?
+            let g = by_name.get(e.file) ?? checked
+            if g == checked {
+                let loaded = group_for(a, e)?
+                g = by_path.get(loaded.file.path) ?? groups.len()
+                if g == groups.len() { by_path.insert(loaded.file.path.clone(), g); groups.push(move loaded) }
+                by_name.insert(e.file.clone(), g)
+            }
+            if groups[g].edits.len() > 0 {
+                let first = groups[g].edits[0]
+                let first_create = if items[first].edit is .Some(fe) { fe.op is .Create | .Remove } else { false }
+                if e.op is .Create | .Remove || first_create {
+                    fail Refusal.new("overlap", "edits $first and $idx depend on the same create (whole file). Supply the final content once")
+                }
+            }
+            if e.sha256 != "" {
+                if groups[g].sha256 == "" { groups[g].sha256 = digest(groups[g].file.bytes) }
+                if !groups[g].sha256.starts_with(std.text.ascii_lower_str(e.sha256)) {
+                    fail Refusal.new("sha256_mismatch", "the file is not the version you read. Expected ${e.sha256}, found ${groups[g].sha256}")
+                }
+            }
+            resolved_file.insert(idx, groups[g].file.rel.clone())
+            groups[g].edits.push(idx)
+        } catch { r => { r.edit = idx; r.file = e.file.clone(); errors.push(move r) } }
+    }
+    let tx = Transaction { out: Outcome { dry_run: opt.dry } }
+    let definitions = Map.new<str, str>()
+    for g in move groups {
+        plan_batch_group(mut tx, move g, items, opt, mut definitions, mut errors)
+    }
+    errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
+    let (ok_idx, bad_idx) = partition_indices(checked, errors)
+    if !opt.partial {
+        if errors.len() > 0 {
+            fail Rejected { errors, checked, ok_indices: .Some(ok_idx), failed_indices: .Some(bad_idx) }
+        }
+        let out = finish(move tx, [], checked)?
+        note_claims(a, mut out)
+        return out
+    }
+    let at: u64 = 0
+    if !tx.out.dry_run && !tx.changes.is_empty() {
+        try { commit_all(mut tx.changes, mut at)? } catch { r => {
+            r.file = tx.changes[at].file.rel.clone()
+            r.edit = tx.changes[at].first_edit
+            fail Rejected { errors: [move r], checked }
+        } }
+    }
+    clip_diff(mut tx)
+    let Transaction { out, .. } = move tx
+    let err_map = Map.new<u64, u64>()
+    let err_json: Vec<ErrorJson> = []
+    for i in 0..errors.len() {
+        if !err_map.contains(errors[i].edit) { err_map.insert(errors[i].edit, i) }
+        err_json.push(error_json(errors[i]))
+    }
+    let statuses: Vec<EditStatus> = []
+    for i in 0..checked {
+        if err_map.lookup(i) is .Some(ei) {
+            let e = errors[ei]
+            statuses.push(EditStatus { edit: i, status: "failed", file: e.file.clone(), code: e.code.clone(), reason: e.message.clone(), lines: e.lines.clone(), closest: e.near.clone() })
+        } else {
+            let file = resolved_file.get(i) ?? (if items[i].edit is .Some(e) { e.file.clone() } else { "" })
+            statuses.push(EditStatus { edit: i, status: "applied", file })
+        }
+    }
+    let retry: Vec<std.json.Value> = [items[i].raw.clone() for i in bad_idx]
+    let exit_code: u8 = if errors.is_empty() { 0 } else { Rejected { errors: errors.clone(), checked }.exit() }
+    out.ok = errors.is_empty()
+    out.partial = .Some(true)
+    out.exit = .Some(exit_code)
+    out.checked = .Some(checked)
+    out.applied = .Some(ok_idx.len())
+    out.failed = .Some(bad_idx.len())
+    out.ok_indices = .Some(ok_idx)
+    out.failed_indices = .Some(bad_idx)
+    out.edits = statuses
+    out.errors = err_json
+    out.retry_spec = .Some(retry)
+    note_claims(a, mut out)
+    out
 }
 
 /// Reads every file and works out every new version. Nothing is written.
@@ -222,7 +493,7 @@ fn restore_bytes(r: FileResult, src: [u8]) -> Vec<u8> fails { Refusal } {
 /// current roots, then require an exact root, name and post-image digest.
 fn reverse_receipt(a: Access, text: str, opt: Options) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
     let receipt = std.json.decode<Outcome>(text) ?? fail Rejected { errors: [usage("expected a bedit JSON receipt")], checked: 0 }
-    if !receipt.ok || receipt.dry_run || receipt.undo || receipt.files == 0 || receipt.files != receipt.results.len() {
+    if (!receipt.ok && receipt.partial != Option.Some(true)) || receipt.dry_run || receipt.undo || receipt.files == 0 || receipt.files != receipt.results.len() {
         fail Rejected { errors: [usage("undo needs a complete, applied edit receipt")], checked: 0 }
     }
     let tx = Transaction { out: Outcome { dry_run: opt.dry, undo: true } }

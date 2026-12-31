@@ -5,14 +5,40 @@ namespace bedit
 const MAX_SHOWN: u64 = 20
 
 @derive(std.Json)
-struct ErrorJson {
+pub struct ErrorJson {
     code: str, message: str, exit: u8, edit: u64,
-    @std.Json(omit_empty) file: str,
-    @std.Json(omit_empty) lines: Vec<u64>,
-    @std.Json(omit_empty) closest: Option<Near>,
+    @std.Json(omit_empty) file: str = "",
+    @std.Json(omit_empty) lines: Vec<u64> = [],
+    @std.Json(omit_empty) closest: Option<Near> = .None,
 }
 @derive(std.Json)
-struct RejectedJson { ok: bool, exit: u8, checked: u64, failed: u64, errors: Vec<ErrorJson> }
+struct RejectedJson {
+    ok: bool, exit: u8, checked: u64, failed: u64, errors: Vec<ErrorJson>,
+    @std.Json(omit_empty) ok_indices: Option<Vec<u64>> = .None,
+    @std.Json(omit_empty) failed_indices: Option<Vec<u64>> = .None,
+}
+
+fn error_json(e: Refusal) -> ErrorJson {
+    ErrorJson { code: e.code.clone(), message: e.message.clone(), exit: e.exit(), edit: e.edit, file: e.file.clone(), lines: e.lines.clone(), closest: e.near.clone() }
+}
+
+fn format_indices(xs: Vec<u64>) -> str {
+    if xs.is_empty() { return "none" }
+    std.text.join(["$x" for x in xs], ", ")
+}
+
+fn format_error_detail(e: ErrorJson, multi: bool) -> str {
+    let out: str = "bedit: "
+    if multi { out.push("edit ${e.edit}: ") }
+    if e.file != "" { out.push("${e.file}: ") }
+    out.push("${e.message}\n")
+    if e.closest is .Some(n) {
+        out.push("  closest: lines ${n.start}-${n.end}, ${n.alike}% alike${if n.whitespace_only { ", only white space differs" } else { "" }}\n")
+        if n.note != "" { out.push("  ${n.note}\n") }
+        for d in n.differs { out.push("  ${d.line} file: ${std.json.encode(d.file)}\n  ${d.line} old:  ${std.json.encode(d.old)}\n") }
+    }
+    out
+}
 
 /// Off limits weighs most, then a disk error, then a stale file.
 pub fn Rejected.exit(r: Rejected) -> u8 {
@@ -44,30 +70,60 @@ fn report(o: Outcome, json: bool) -> str {
         out.push_str("${if w.blocking { "risky" } else { "note" }}: $at${w.message}\n")
     }
     if o.warnings.len() > MAX_SHOWN { out.push_str("${o.warnings.len() - MAX_SHOWN} more notes. Use --json for all\n") }
-    if o.dry_run || o.files > 1 { out.push_str("${if o.dry_run { "dry run, nothing written: " } else { "" }}${plural(o.files, "file")}, ${plural(o.hunks, "hunk")}, +${o.added} -${o.removed}\n") }
+    if (o.dry_run || o.files > 1) && o.files > 0 { out.push_str("${if o.dry_run { "dry run, nothing written: " } else { "" }}${plural(o.files, "file")}, ${plural(o.hunks, "hunk")}, +${o.added} -${o.removed}\n") }
+    if o.partial == Option.Some(true) {
+        let checked = o.checked ?? o.edits.len()
+        let applied = o.applied ?? 0
+        let failed = o.failed ?? 0
+        let ok_note = if o.ok_indices is .Some(ok) { if ok.is_empty() { "" } else { " (${format_indices(ok)})" } } else { "" }
+        let bad_note = if o.failed_indices is .Some(bad) { if bad.is_empty() { "" } else { " (${format_indices(bad)})" } } else { "" }
+        let prefix = if o.dry_run { "partial batch (dry run)" } else { "partial batch" }
+        out.push_str("$prefix: $applied applied$ok_note, $failed failed$bad_note of ${plural(checked, "edit")}\n")
+        for i in 0..std.num.min(o.edits.len(), MAX_SHOWN) {
+            let e = o.edits[i]
+            let at = if e.file != "" { " (${e.file})" } else { "" }
+            if e.status == "applied" { out.push_str("  edit ${e.edit}: applied$at\n") }
+            else { out.push_str("  edit ${e.edit}: failed$at: ${e.reason}\n") }
+        }
+        if o.edits.len() > MAX_SHOWN { out.push_str("  ${o.edits.len() - MAX_SHOWN} more edits. Use --json for all\n") }
+        if o.retry_spec is .Some(spec) {
+            if !spec.is_empty() { out.push_str("retry_spec:\n${std.json.encode(spec)}\n") }
+        }
+    }
     std.text.from_utf8_lossy(out)
+}
+
+fn report_partial_errors(o: Outcome) -> str {
+    let out: str = ""
+    let checked = o.checked ?? o.edits.len()
+    let applied = o.applied ?? 0
+    for i in 0..std.num.min(o.errors.len(), MAX_SHOWN) {
+        out.push(format_error_detail(o.errors[i], checked > 1))
+    }
+    if o.errors.len() > MAX_SHOWN { out.push("bedit: ${o.errors.len() - MAX_SHOWN} more errors\n") }
+    if checked > 0 && o.errors.len() > 0 {
+        if applied > 0 { out.push("bedit: ${o.errors.len()} of $checked edits failed ($applied applied); see retry_spec\n") }
+        else { out.push("bedit: ${o.errors.len()} of $checked edits failed, so nothing was written\n") }
+    }
+    out
 }
 
 fn report_errors(r: Rejected, json: bool) -> str {
     if json {
-        let errors = [ErrorJson { code: e.code.clone(), message: e.message.clone(), exit: e.exit(), edit: e.edit, file: e.file.clone(), lines: e.lines.clone(), closest: e.near.clone() } for e in r.errors]
-        return "${std.json.encode(RejectedJson { ok: false, exit: r.exit(), checked: r.checked, failed: errors.len(), errors })}\n"
+        let errors = [error_json(e) for e in r.errors]
+        return "${std.json.encode(RejectedJson { ok: false, exit: r.exit(), checked: r.checked, failed: errors.len(), errors, ok_indices: r.ok_indices.clone(), failed_indices: r.failed_indices.clone() })}\n"
     }
     let out: str = ""
     for i in 0..std.num.min(r.errors.len(), MAX_SHOWN) {
-        let e = r.errors[i]
-        out.push("bedit: ")
-        if r.checked > 1 { out.push("edit ${e.edit}: ") }
-        if e.file != "" { out.push("${e.file}: ") }
-        out.push("${e.message}\n")
-        if e.near is .Some(n) {
-            out.push("  closest: lines ${n.start}-${n.end}, ${n.alike}% alike${if n.whitespace_only { ", only white space differs" } else { "" }}\n")
-            if n.note != "" { out.push("  ${n.note}\n") }
-            for d in n.differs { out.push("  ${d.line} file: ${std.json.encode(d.file)}\n  ${d.line} old:  ${std.json.encode(d.old)}\n") }
-        }
+        out.push(format_error_detail(error_json(r.errors[i]), r.checked > 1))
     }
     if r.errors.len() > MAX_SHOWN { out.push("bedit: ${r.errors.len() - MAX_SHOWN} more errors\n") }
     // After a disk error the message itself says what could not be put back.
     if r.checked > 1 && r.exit() != 5 { out.push("bedit: ${r.errors.len()} of ${r.checked} edits failed, so nothing was written\n") }
+    if r.ok_indices is .Some(ok) {
+        if r.failed_indices is .Some(bad) {
+            if r.checked > 1 && r.exit() != 5 { out.push("bedit: ok_indices: ${format_indices(ok)}; failed_indices: ${format_indices(bad)}\n") }
+        }
+    }
     out
 }

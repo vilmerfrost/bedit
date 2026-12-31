@@ -331,6 +331,14 @@ fn span_lines(s: Span, lines: Lines) -> str {
     "lines ${lines.at(s.from)}-${lines.at(std.num.max(s.from, s.to.saturating_sub(1)))}"
 }
 
+/// Checks whether adding `candidate` to `accepted` introduces any byte overlap.
+fn span_conflict(accepted: Vec<Span>, candidate: Vec<Span>, lines: Lines) -> Option<Refusal> {
+    let merged: Vec<Span> = []
+    for s in accepted { merged.push(s.clone()) }
+    for s in candidate { merged.push(s.clone()) }
+    try { settle(mut merged, lines)?; .None } catch { r => .Some(r) }
+}
+
 /// Orders the spans and refuses two edits of the same bytes.
 fn settle(mut spans: Vec<Span>, lines: Lines) fails { Refusal } {
     spans.sort_by { (a: Span, b: Span) -> Ordering =>
