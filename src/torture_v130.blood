@@ -1367,7 +1367,7 @@ fn partial_batch_retry_apfs_unicode_and_ancestor(mut c: Case, case_insensitive: 
         c.same("m/${e_nfd}", "b")?
     }
 
-    partial_batch_dry_run_and_mcp_dup_envelope(mut c, unicode_case_alias, nfd_alias)?
+    partial_batch_dry_run_and_mcp_dup_envelope(mut c, case_insensitive, unicode_case_alias, nfd_alias)?
 }
 
 /// Check 59 Cold Stress #3 regressions (CLI + MCP):
@@ -1376,7 +1376,7 @@ fn partial_batch_retry_apfs_unicode_and_ancestor(mut c: Case, case_insensitive: 
 ///     files created externally in between.
 /// 18) MCP JSON-RPC rejects duplicate keys anywhere in the request envelope (`params`, `params.name`,
 ///     `method`, `arguments`, `id`, Unicode-escaped keys) with `-32600` and zero file mutations.
-priv fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case, unicode_case_alias: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case, case_insensitive: bool, unicode_case_alias: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     // 17a. Exact Sol 6.1 Finding 1 repro (CLI): q.json preview vs live parity + replay before/after/external.
     let orig = "[\n1,\n2,\n3\n]\n"
     let after_ins = "[\n0,\n1,\n2,\n3\n]\n"
@@ -1459,14 +1459,14 @@ priv fn partial_batch_dry_run_and_mcp_dup_envelope(mut c: Case, unicode_case_ali
     c.expect(clean_rows.len() == 1 && clean_rows[0].contains("\"isError\":false"), "mcp clean after dup: ${std.text.join(clean_rows, "\n")}")
     c.same("m/dup_env.txt", "CLEAN\n")?
 
-    partial_batch_dry_run_unicode_parity(mut c, unicode_case_alias, nfd_alias)?
+    partial_batch_dry_run_unicode_parity(mut c, case_insensitive, unicode_case_alias, nfd_alias)?
 }
 
 /// Check 59 Cold Stress #4 regressions (CLI + MCP):
 /// 19) `--dry-run --partial` APFS Unicode NFD & Unicode case-folding preview grouping matches live
 ///     `--partial` byte-for-byte on `å`/`a\u030a`, `ñ`/`Ñ`, `å`/`Å`, `é`/`e\u0301`/`É`, `sub/å`/`SUB/a\u030a`,
 ///     Cyrillic `П`/`п`, and Greek `Ω`/`ω`, while preserving case-sensitive behavior on Linux ext4.
-priv fn partial_batch_dry_run_unicode_parity(mut c: Case, unicode_case_alias: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn partial_batch_dry_run_unicode_parity(mut c: Case, case_insensitive: bool, unicode_case_alias: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let aa_lo = std.text.from_utf8_lossy([195u8, 165u8]) // "å"
     let n_lo = std.text.from_utf8_lossy([195u8, 177u8])  // "ñ"
     let n_hi = std.text.from_utf8_lossy([195u8, 145u8])  // "Ñ"
@@ -1575,4 +1575,136 @@ priv fn partial_batch_dry_run_unicode_parity(mut c: Case, unicode_case_alias: bo
         let _ = c.want(0, "\"applied\":4", ["batch", "cs4_cg.json", "--partial", "--dry-run", "--json"])?
         let _ = c.want(0, "\"applied\":4", ["batch", "cs4_cg.json", "--partial", "--json"])?
     }
+
+    partial_batch_file_vs_dir_parity(mut c, case_insensitive, nfd_alias)?
+}
+
+/// Check 59 Cold Stress #5 regressions (CLI + MCP):
+/// 20) File-vs-required-directory collisions (`d` vs `d/f` mkdir:true in BOTH orders, atomic &
+///     `--partial`, preview == live, CLI & MCP, plus APFS case `d` vs `D/f`, Unicode NFD `å` vs
+///     `a\u030a/f`, and polytonic Greek `\u03b1\u0345\u0301` vs `\u03b1\u0301\u0345`), plus `--help`
+///     wording for `replace` and `batch`.
+priv fn partial_batch_file_vs_dir_parity(mut c: Case, case_insensitive: bool, nfd_alias: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // 20a. Order A (create "cs5_a" then create "cs5_a/f" mkdir:true) — CLI atomic & partial, dry == live.
+    c.put("cs5_a.json", r#"[{"op":"create","file":"cs5_a","content":"x"},{"op":"create","file":"cs5_a/f","mkdir":true,"content":"y"}]"#)?
+    let a_ad = c.want(2, "parent_is_file", ["batch", "cs5_a.json", "--dry-run", "--json"])?
+    let a_al = c.want(2, "parent_is_file", ["batch", "cs5_a.json", "--json"])?
+    c.expect(a_ad.out == a_al.out, "cs5 order A atomic dry==live")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_a")?), "cs5 order A atomic wrote disk")
+    let a_pd = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_a.json", "--partial", "--dry-run", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_a")?), "cs5 order A partial dry wrote disk")
+    let a_pl = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_a.json", "--partial", "--json"])?
+    let a_pd_v = std.json.Value.parse(a_pd.out) ?? .Null
+    let a_pl_v = std.json.Value.parse(a_pl.out) ?? .Null
+    c.expect((a_pd_v.get("applied") ?? .Null).as_u64() == Option.Some(1u64) && (a_pl_v.get("applied") ?? .Null).as_u64() == Option.Some(1u64), "cs5 A applied")
+    c.expect((a_pd_v.get("failed") ?? .Null).as_u64() == Option.Some(1u64) && (a_pl_v.get("failed") ?? .Null).as_u64() == Option.Some(1u64), "cs5 A failed")
+    let a_retry = (a_pd_v.get("retry_spec") ?? .Null).encode()
+    c.expect(a_retry == (a_pl_v.get("retry_spec") ?? .Null).encode(), "cs5 A dry==live retry_spec")
+    c.same("cs5_a", "x")?
+    c.put("cs5_a_retry.json", a_retry)?
+    let _ = c.want(3, "not_regular", ["batch", "cs5_a_retry.json", "--json"])?
+    c.same("cs5_a", "x")?
+    std.sys.Fs.remove("${c.dir}/cs5_a")?
+    std.sys.Fs.make_dir_all("${c.dir}/cs5_a")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs5_a_retry.json", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_a/f")?), "cs5 A sentinel allowed write")
+
+    // 20b. Order B (create "cs5_b/f" mkdir:true then create "cs5_b") — CLI atomic & partial, dry == live.
+    c.put("cs5_b.json", r#"[{"op":"create","file":"cs5_b/f","mkdir":true,"content":"y"},{"op":"create","file":"cs5_b","content":"x"}]"#)?
+    let b_ad = c.want(2, "is_directory", ["batch", "cs5_b.json", "--dry-run", "--json"])?
+    let b_al = c.want(2, "is_directory", ["batch", "cs5_b.json", "--json"])?
+    c.expect(b_ad.out == b_al.out, "cs5 order B atomic dry==live")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_b")?), "cs5 order B atomic wrote disk")
+    let b_pd = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_b.json", "--partial", "--dry-run", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_b")?), "cs5 order B partial dry wrote disk")
+    let b_pl = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_b.json", "--partial", "--json"])?
+    let b_pd_v = std.json.Value.parse(b_pd.out) ?? .Null
+    let b_pl_v = std.json.Value.parse(b_pl.out) ?? .Null
+    c.expect((b_pd_v.get("applied") ?? .Null).as_u64() == Option.Some(1u64) && (b_pl_v.get("applied") ?? .Null).as_u64() == Option.Some(1u64), "cs5 B applied")
+    c.expect((b_pd_v.get("failed") ?? .Null).as_u64() == Option.Some(1u64) && (b_pl_v.get("failed") ?? .Null).as_u64() == Option.Some(1u64), "cs5 B failed")
+    let b_retry = (b_pd_v.get("retry_spec") ?? .Null).encode()
+    c.expect(b_retry == (b_pl_v.get("retry_spec") ?? .Null).encode(), "cs5 B dry==live retry_spec")
+    c.same("cs5_b/f", "y")?
+    c.put("cs5_b_retry.json", b_retry)?
+    let _ = c.want(3, "not_regular", ["batch", "cs5_b_retry.json", "--json"])?
+    c.same("cs5_b/f", "y")?
+    std.sys.Fs.remove_tree("${c.dir}/cs5_b")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs5_b_retry.json", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_b")?), "cs5 B sentinel allowed create")
+    c.put("cs5_b", "external")?
+    c.put("cs5_b_retry_ow.json", b_retry.replace("\"content\":\"x\"", "\"content\":\"x\",\"overwrite\":true"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs5_b_retry_ow.json", "--json"])?
+    c.same("cs5_b", "external")?
+
+    // 20c. Order A & Order B via MCP bedit_batch (atomic + partial, dry-run + live).
+    let ma_frames = std.text.join([
+        rpc_call(64, "bedit_batch", r#"{"dry_run":true,"edits":[{"op":"create","file":"cs5_ma","content":"x"},{"op":"create","file":"cs5_ma/f","mkdir":true,"content":"y"}]}"#),
+        rpc_call(65, "bedit_batch", r#"{"edits":[{"op":"create","file":"cs5_ma","content":"x"},{"op":"create","file":"cs5_ma/f","mkdir":true,"content":"y"}]}"#),
+        rpc_call(66, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"cs5_ma","content":"x"},{"op":"create","file":"cs5_ma/f","mkdir":true,"content":"y"}]}"#),
+        rpc_call(67, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"cs5_ma","content":"x"},{"op":"create","file":"cs5_ma/f","mkdir":true,"content":"y"}]}"#),
+        rpc_call(68, "bedit_batch", r#"{"dry_run":true,"edits":[{"op":"create","file":"cs5_mb/f","mkdir":true,"content":"y"},{"op":"create","file":"cs5_mb","content":"x"}]}"#),
+        rpc_call(69, "bedit_batch", r#"{"edits":[{"op":"create","file":"cs5_mb/f","mkdir":true,"content":"y"},{"op":"create","file":"cs5_mb","content":"x"}]}"#),
+        rpc_call(70, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"cs5_mb/f","mkdir":true,"content":"y"},{"op":"create","file":"cs5_mb","content":"x"}]}"#),
+        rpc_call(71, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"cs5_mb/f","mkdir":true,"content":"y"},{"op":"create","file":"cs5_mb","content":"x"}]}"#),
+    ], "\n")
+    let ma_rows = mcp_calls(c, "m", ma_frames)?
+    c.expect(ma_rows.len() == 8, "cs5 mcp count: ${ma_rows.len()}")
+    if c.wrong != "" { return }
+    c.expect(ma_rows[0].contains("parent_is_file") && ma_rows[1].contains("parent_is_file"), "cs5 mcp A atomic")
+    c.expect(ma_rows[2].contains("parent_is_file") && ma_rows[2].contains(CONFLICT_SENTINEL_SHA), "cs5 mcp A partial dry")
+    c.expect(ma_rows[3].contains("parent_is_file") && ma_rows[3].contains(CONFLICT_SENTINEL_SHA), "cs5 mcp A partial live")
+    c.expect(ma_rows[4].contains("is_directory") && ma_rows[5].contains("is_directory"), "cs5 mcp B atomic")
+    c.expect(ma_rows[6].contains("is_directory") && ma_rows[6].contains(CONFLICT_SENTINEL_SHA), "cs5 mcp B partial dry")
+    c.expect(ma_rows[7].contains("is_directory") && ma_rows[7].contains(CONFLICT_SENTINEL_SHA), "cs5 mcp B partial live")
+    c.same("m/cs5_ma", "x")?
+    c.same("m/cs5_mb/f", "y")?
+
+    // 20d. APFS case (`cs5_ci` vs `CS5_CI/f`), Unicode NFD (`å` vs `a\u030a/f`), and polytonic Greek (`\u03b1\u0345\u0301` vs `\u03b1\u0301\u0345`).
+    c.put("cs5_ci.json", r#"[{"op":"create","file":"cs5_ci","content":"x"},{"op":"create","file":"CS5_CI/f","mkdir":true,"content":"y"}]"#)?
+    if case_insensitive {
+        let d = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_ci.json", "--partial", "--dry-run", "--json"])?
+        let l = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_ci.json", "--partial", "--json"])?
+        let dv = std.json.Value.parse(d.out) ?? .Null
+        let lv = std.json.Value.parse(l.out) ?? .Null
+        c.expect((dv.get("retry_spec") ?? .Null).encode() == (lv.get("retry_spec") ?? .Null).encode(), "cs5 ci dry==live")
+        c.same("cs5_ci", "x")?
+    } else {
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs5_ci.json", "--partial", "--dry-run", "--json"])?
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs5_ci.json", "--partial", "--json"])?
+        c.same("cs5_ci", "x")?
+        c.same("CS5_CI/f", "y")?
+    }
+
+    c.put("cs5_nfd.json", r#"[{"op":"create","file":"cs5_\u00e5","content":"x"},{"op":"create","file":"cs5_a\u030a/f","mkdir":true,"content":"y"}]"#)?
+    if nfd_alias {
+        let d = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_nfd.json", "--partial", "--dry-run", "--json"])?
+        let l = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_nfd.json", "--partial", "--json"])?
+        let dv = std.json.Value.parse(d.out) ?? .Null
+        let lv = std.json.Value.parse(l.out) ?? .Null
+        c.expect((dv.get("retry_spec") ?? .Null).encode() == (lv.get("retry_spec") ?? .Null).encode(), "cs5 nfd dry==live")
+    } else {
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs5_nfd.json", "--partial", "--dry-run", "--json"])?
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs5_nfd.json", "--partial", "--json"])?
+    }
+
+    let poly_a = std.text.from_utf8_lossy([206u8, 177u8, 205u8, 133u8, 204u8, 129u8])
+    let poly_b = std.text.from_utf8_lossy([206u8, 177u8, 204u8, 129u8, 205u8, 133u8])
+    c.put("probe_${poly_a}", "p")?
+    let poly_alias = stat_file_id("${c.dir}/probe_${poly_a}").is_some() &&
+        stat_file_id("${c.dir}/probe_${poly_a}") == stat_file_id("${c.dir}/probe_${poly_b}")
+    c.put("cs5_poly.json", r#"[{"op":"create","file":"cs5_\u03b1\u0345\u0301","content":"a"},{"op":"create","file":"cs5_\u03b1\u0301\u0345/f","mkdir":true,"content":"b"}]"#)?
+    if poly_alias {
+        let d = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_poly.json", "--partial", "--dry-run", "--json"])?
+        let l = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_poly.json", "--partial", "--json"])?
+        let dv = std.json.Value.parse(d.out) ?? .Null
+        let lv = std.json.Value.parse(l.out) ?? .Null
+        c.expect((dv.get("retry_spec") ?? .Null).encode() == (lv.get("retry_spec") ?? .Null).encode(), "cs5 poly dry==live")
+    } else {
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs5_poly.json", "--partial", "--dry-run", "--json"])?
+        let _ = c.want(0, "\"applied\":2", ["batch", "cs5_poly.json", "--partial", "--json"])?
+    }
+
+    // 20e. CLI --help wording checks for `replace` and `batch`.
+    let _ = c.want(0, ".mjs", ["replace", "--help"])?
+    let _ = c.want(0, "\"names\":[\"load\"]", ["batch", "--help"])?
 }

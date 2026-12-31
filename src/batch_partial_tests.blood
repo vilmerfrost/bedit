@@ -2126,6 +2126,12 @@ test "unicode_ci_nfd_key normalizes NFD, Unicode case, combining order, and mult
     assert unicode_ci_nfd_key(std.text.from_utf8_lossy([225u8, 186u8, 158u8])) == "ss"
     assert unicode_ci_nfd_key(std.text.from_utf8_lossy([234u8, 176u8, 128u8])) == unicode_ci_nfd_key(std.text.from_utf8_lossy([225u8, 132u8, 128u8, 225u8, 133u8, 161u8]))
     assert unicode_ci_nfd_key(std.text.from_utf8_lossy([101u8, 204u8, 163u8, 204u8, 129u8])) == unicode_ci_nfd_key(std.text.from_utf8_lossy([101u8, 204u8, 129u8, 204u8, 163u8]))
+    // Polytonic Greek: U+0345 (cc=240, folds to U+03B9 cc=0) vs U+0301 (cc=230) needs pre-fold canonical ordering.
+    let poly_a = std.text.from_utf8_lossy([206u8, 177u8, 205u8, 133u8, 204u8, 129u8]) // \u03b1\u0345\u0301
+    let poly_b = std.text.from_utf8_lossy([206u8, 177u8, 204u8, 129u8, 205u8, 133u8]) // \u03b1\u0301\u0345
+    let poly_up = std.text.from_utf8_lossy([206u8, 145u8, 205u8, 133u8, 204u8, 129u8]) // \u0391\u0345\u0301
+    assert unicode_ci_nfd_key(poly_a) == unicode_ci_nfd_key(poly_b)
+    assert unicode_ci_nfd_key(poly_up) == unicode_ci_nfd_key(poly_b)
 
     // Distinct letters remain distinct
     assert unicode_ci_nfd_key(aa_nfc) != unicode_ci_nfd_key(n_lo)
@@ -2282,4 +2288,162 @@ test "partial batch dry-run APFS Unicode NFD and case grouping matches live (CLI
             assert (dr_sub[0].get("sha256") ?? .Null).as_str() == Option.Some(sha_a.clone())
         }
     }
+}
+
+test "batch detects file-vs-required-directory conflicts with exact dry-run and live parity" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-file-vs-dir")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        std.sys.Fs.write_atomic(tmp.join("probe_case")?, "x")?
+        let ci = stat_file_id(tmp.join("probe_case")?).is_some() &&
+            stat_file_id(tmp.join("probe_case")?) == stat_file_id(tmp.join("PROBE_CASE")?)
+        let aa_lo = std.text.from_utf8_lossy([195u8, 165u8])
+        let aa_nfd = std.text.from_utf8_lossy([97u8, 204u8, 138u8])
+        std.sys.Fs.write_atomic(tmp.join("probe_${aa_lo}")?, "x")?
+        let nfd_alias = stat_file_id(tmp.join("probe_${aa_lo}")?).is_some() &&
+            stat_file_id(tmp.join("probe_${aa_lo}")?) == stat_file_id(tmp.join("probe_${aa_nfd}")?)
+        let poly_a = std.text.from_utf8_lossy([206u8, 177u8, 205u8, 133u8, 204u8, 129u8])
+        let poly_b = std.text.from_utf8_lossy([206u8, 177u8, 204u8, 129u8, 205u8, 133u8])
+        std.sys.Fs.write_atomic(tmp.join("probe_${poly_a}")?, "x")?
+        let poly_alias = stat_file_id(tmp.join("probe_${poly_a}")?).is_some() &&
+            stat_file_id(tmp.join("probe_${poly_a}")?) == stat_file_id(tmp.join("probe_${poly_b}")?)
+
+        // 1. Order A: create "d" then create "d/f" mkdir:true (atomic & partial, dry-run & live).
+        let spec_a = r#"[{"op":"create","file":"d","content":"x"},{"op":"create","file":"d/f","mkdir":true,"content":"y"}]"#
+        let a_atom_dry = try { let _ = execute_batch(a, parse_batch_items(spec_a)?, Options { dry: true })?; assert false; return } catch { r => r }
+        let a_atom_live = try { let _ = execute_batch(a, parse_batch_items(spec_a)?, Options {})?; assert false; return } catch { r => r }
+        assert a_atom_dry.exit() == 2 && a_atom_live.exit() == 2
+        assert a_atom_dry.errors.len() == 1 && a_atom_dry.errors[0].code == "parent_is_file" && a_atom_dry.errors[0].edit == 1
+        assert a_atom_live.errors.len() == 1 && a_atom_live.errors[0].code == "parent_is_file" && a_atom_live.errors[0].edit == 1
+        assert a_atom_dry.ok_indices == Option.Some([0u64]) && a_atom_dry.failed_indices == Option.Some([1u64])
+        assert a_atom_live.ok_indices == Option.Some([0u64]) && a_atom_live.failed_indices == Option.Some([1u64])
+        assert !(std.sys.Fs.exists(tmp.join("d")?)?)
+
+        let a_part_dry = execute_batch(a, parse_batch_items(spec_a)?, Options { dry: true, partial: true })?
+        assert !(std.sys.Fs.exists(tmp.join("d")?)?)
+        let a_part_live = execute_batch(a, parse_batch_items(spec_a)?, Options { partial: true })?
+        assert !a_part_dry.ok && !a_part_live.ok && a_part_dry.exit == Option.Some(2u8) && a_part_live.exit == Option.Some(2u8)
+        assert a_part_dry.applied == Option.Some(1u64) && a_part_live.applied == Option.Some(1u64)
+        assert a_part_dry.failed == Option.Some(1u64) && a_part_live.failed == Option.Some(1u64)
+        assert a_part_dry.ok_indices == Option.Some([0u64]) && a_part_live.ok_indices == Option.Some([0u64])
+        assert a_part_dry.failed_indices == Option.Some([1u64]) && a_part_live.failed_indices == Option.Some([1u64])
+        assert a_part_dry.edits[1].code == "parent_is_file" && a_part_live.edits[1].code == "parent_is_file"
+        assert a_part_dry.edits[1].reason == a_part_live.edits[1].reason
+        let .Some(a_dry_r) = a_part_dry.retry_spec else { assert false; return }
+        let .Some(a_live_r) = a_part_live.retry_spec else { assert false; return }
+        assert a_dry_r.len() == 1 && (a_dry_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert std.json.encode(a_dry_r) == std.json.encode(a_live_r)
+        assert std.sys.Fs.read_text(tmp.join("d")?)? == "x"
+        // Immediate replay fails with not_regular (exit 3) because d is a regular file.
+        let a_rep_now = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(a_dry_r))?, Options {})?; assert false; return } catch { r => r }
+        assert a_rep_now.exit() == 3 && a_rep_now.errors[0].code == "not_regular" && std.sys.Fs.read_text(tmp.join("d")?)? == "x"
+        // Even if d is removed and turned into a directory later, the sentinel sha256 blocks silent creation with exit 4.
+        std.sys.Fs.remove(tmp.join("d")?)?
+        std.sys.Fs.make_dir_all(tmp.join("d")?)?
+        let a_rep = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(a_dry_r))?, Options {})?; assert false; return } catch { r => r }
+        assert a_rep.exit() == 4 && a_rep.errors[0].code == "sha256_mismatch" && !(std.sys.Fs.exists(tmp.join("d/f")?)?)
+
+        // 2. Order B: create "e/f" mkdir:true then create "e" (atomic & partial, dry-run & live, including overwrite:true).
+        let spec_b = r#"[{"op":"create","file":"e/f","mkdir":true,"content":"y"},{"op":"create","file":"e","content":"x","overwrite":true}]"#
+        let b_atom_dry = try { let _ = execute_batch(a, parse_batch_items(spec_b)?, Options { dry: true })?; assert false; return } catch { r => r }
+        let b_atom_live = try { let _ = execute_batch(a, parse_batch_items(spec_b)?, Options {})?; assert false; return } catch { r => r }
+        assert b_atom_dry.exit() == 2 && b_atom_live.exit() == 2
+        assert b_atom_dry.errors[0].code == "is_directory" && b_atom_live.errors[0].code == "is_directory"
+        assert b_atom_dry.ok_indices == Option.Some([0u64]) && b_atom_dry.failed_indices == Option.Some([1u64])
+        assert !(std.sys.Fs.exists(tmp.join("e")?)?)
+
+        let b_part_dry = execute_batch(a, parse_batch_items(spec_b)?, Options { dry: true, partial: true })?
+        assert !(std.sys.Fs.exists(tmp.join("e")?)?)
+        let b_part_live = execute_batch(a, parse_batch_items(spec_b)?, Options { partial: true })?
+        assert !b_part_dry.ok && !b_part_live.ok && b_part_dry.exit == Option.Some(2u8) && b_part_live.exit == Option.Some(2u8)
+        assert b_part_dry.applied == Option.Some(1u64) && b_part_live.applied == Option.Some(1u64)
+        assert b_part_dry.failed == Option.Some(1u64) && b_part_live.failed == Option.Some(1u64)
+        assert b_part_dry.edits[1].code == "is_directory" && b_part_live.edits[1].code == "is_directory"
+        assert b_part_dry.edits[1].reason == b_part_live.edits[1].reason
+        let .Some(b_dry_r) = b_part_dry.retry_spec else { assert false; return }
+        let .Some(b_live_r) = b_part_live.retry_spec else { assert false; return }
+        assert b_dry_r.len() == 1 && (b_dry_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert std.json.encode(b_dry_r) == std.json.encode(b_live_r)
+        assert std.sys.Fs.read_text(tmp.join("e/f")?)? == "y"
+        // Immediate replay fails with not_regular (exit 3) because e is a directory.
+        let b_rep_now = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(b_dry_r))?, Options {})?; assert false; return } catch { r => r }
+        assert b_rep_now.exit() == 3 && b_rep_now.errors[0].code == "not_regular" && std.sys.Fs.read_text(tmp.join("e/f")?)? == "y"
+        // Even if e/f and dir e are removed and replaced by an external file, the sentinel sha256 blocks overwrite with exit 4.
+        std.sys.Fs.remove_tree(tmp.join("e")?)?
+        std.sys.Fs.write_atomic(tmp.join("e")?, "external")?
+        let b_rep = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(b_dry_r))?, Options {})?; assert false; return } catch { r => r }
+        assert b_rep.exit() == 4 && b_rep.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("e")?)? == "external"
+
+        // 3. Multi-level ancestor & non-conflicting sibling: a/b (file), a/b/c (conflict), a (conflict), a/d (succeeds).
+        let spec_m = r#"[{"op":"create","file":"m/b","mkdir":true,"content":"1"},{"op":"create","file":"m/b/c","mkdir":true,"content":"2"},{"op":"create","file":"m","content":"3"},{"op":"create","file":"m/d","mkdir":true,"content":"4"}]"#
+        let m_dry = execute_batch(a, parse_batch_items(spec_m)?, Options { dry: true, partial: true })?
+        let m_live = execute_batch(a, parse_batch_items(spec_m)?, Options { partial: true })?
+        assert m_dry.applied == Option.Some(2u64) && m_live.applied == Option.Some(2u64)
+        assert m_dry.ok_indices == Option.Some([0u64, 3u64]) && m_live.ok_indices == Option.Some([0u64, 3u64])
+        assert m_dry.failed_indices == Option.Some([1u64, 2u64]) && m_live.failed_indices == Option.Some([1u64, 2u64])
+        assert m_dry.edits[1].code == "parent_is_file" && m_dry.edits[2].code == "is_directory"
+        assert std.json.encode(m_dry.retry_spec ?? []) == std.json.encode(m_live.retry_spec ?? [])
+        assert std.sys.Fs.read_text(tmp.join("m/b")?)? == "1" && std.sys.Fs.read_text(tmp.join("m/d")?)? == "4"
+
+        // 4. APFS case aliases (`c1` vs `C1/f`, `C2/f` vs `c2`), Unicode NFD (`å` vs `a\u030a/f`), and polytonic Greek.
+        let alias_cases: Vec<(str, bool, str)> = [
+            (r#"[{"op":"create","file":"c1","content":"x"},{"op":"create","file":"C1/f","mkdir":true,"content":"y"}]"#, ci, "parent_is_file"),
+            (r#"[{"op":"create","file":"C2/f","mkdir":true,"content":"y"},{"op":"create","file":"c2","content":"x"}]"#, ci, "is_directory"),
+            (r#"[{"op":"create","file":"u1_\u00e5","content":"x"},{"op":"create","file":"u1_a\u030a/f","mkdir":true,"content":"y"}]"#, nfd_alias, "parent_is_file"),
+            (r#"[{"op":"create","file":"u2_a\u030a/f","mkdir":true,"content":"y"},{"op":"create","file":"u2_\u00e5","content":"x"}]"#, nfd_alias, "is_directory"),
+            (r#"[{"op":"create","file":"g1_\u03b1\u0345\u0301","content":"x"},{"op":"create","file":"g1_\u03b1\u0301\u0345/f","mkdir":true,"content":"y"}]"#, poly_alias, "parent_is_file"),
+            (r#"[{"op":"create","file":"g2_\u03b1\u0301\u0345/f","mkdir":true,"content":"y"},{"op":"create","file":"g2_\u03b1\u0345\u0301","content":"x"}]"#, poly_alias, "is_directory"),
+            (r#"[{"op":"create","file":"g3_\u03b1\u0345\u0301","content":"a"},{"op":"create","file":"g3_\u03b1\u0301\u0345","content":"b","overwrite":true}]"#, poly_alias, "overlap"),
+        ]
+        for (sp, expects_conflict, expected_code) in alias_cases {
+            let d = execute_batch(a, parse_batch_items(sp)?, Options { dry: true, partial: true })?
+            let l = execute_batch(a, parse_batch_items(sp)?, Options { partial: true })?
+            assert d.ok == l.ok && d.exit == l.exit && d.applied == l.applied && d.failed == l.failed
+            assert std.json.encode(d.retry_spec ?? []) == std.json.encode(l.retry_spec ?? [])
+            if expects_conflict {
+                assert !d.ok && d.exit == Option.Some(2u8) && d.applied == Option.Some(1u64) && d.failed == Option.Some(1u64)
+                assert d.edits[1].code == expected_code && l.edits[1].code == expected_code
+                let .Some(dr) = d.retry_spec else { assert false; return }
+                assert (dr[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            } else {
+                assert d.ok && d.exit == Option.Some(0u8) && d.applied == Option.Some(2u64) && d.failed == Option.Some(0u64)
+            }
+        }
+
+        // 5. MCP bedit_batch parity for both orders (atomic + partial, dry-run + live).
+        let mcp_a_dry = respond(a, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"md1","content":"x"},{"op":"create","file":"md1/f","mkdir":true,"content":"y"}]}}}"#)
+        let mcp_a_live = respond(a, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"md1","content":"x"},{"op":"create","file":"md1/f","mkdir":true,"content":"y"}]}}}"#)
+        assert mcp_a_dry.failed && mcp_a_live.failed && mcp_a_dry.text.contains("parent_is_file") && mcp_a_live.text.contains("parent_is_file")
+        let mcp_a_dry_sc = ((std.json.Value.parse(mcp_a_dry.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mcp_a_live_sc = ((std.json.Value.parse(mcp_a_live.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (mcp_a_dry_sc.get("retry_spec") ?? .Null).encode() == (mcp_a_live_sc.get("retry_spec") ?? .Null).encode()
+        assert (mcp_a_dry_sc.get("retry_spec") ?? .Null).encode().contains(CONFLICT_SENTINEL_SHA)
+        assert std.sys.Fs.read_text(tmp.join("md1")?)? == "x"
+
+        let mcp_b_dry = respond(a, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"md2/f","mkdir":true,"content":"y"},{"op":"create","file":"md2","content":"x"}]}}}"#)
+        let mcp_b_live = respond(a, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"md2/f","mkdir":true,"content":"y"},{"op":"create","file":"md2","content":"x"}]}}}"#)
+        assert mcp_b_dry.failed && mcp_b_live.failed && mcp_b_dry.text.contains("is_directory") && mcp_b_live.text.contains("is_directory")
+        let mcp_b_dry_sc = ((std.json.Value.parse(mcp_b_dry.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mcp_b_live_sc = ((std.json.Value.parse(mcp_b_live.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (mcp_b_dry_sc.get("retry_spec") ?? .Null).encode() == (mcp_b_live_sc.get("retry_spec") ?? .Null).encode()
+        assert (mcp_b_dry_sc.get("retry_spec") ?? .Null).encode().contains(CONFLICT_SENTINEL_SHA)
+        assert std.sys.Fs.read_text(tmp.join("md2/f")?)? == "y"
+
+        // 6. Direct apply() / prepare() path also rejects both orders in dry-run and live.
+        let p_a: Vec<Edit> = [Edit { file: "pa", op: .Create, text: "x" }, Edit { file: "pa/f", op: .Create, text: "y", mkdir: true }]
+        let p_a_dry = try { let _ = apply(a, p_a, true)?; assert false; return } catch { r => r }
+        let p_a_live = try { let _ = apply(a, p_a, false)?; assert false; return } catch { r => r }
+        assert p_a_dry.exit() == 2 && p_a_live.exit() == 2 && p_a_dry.errors[0].code == "parent_is_file" && p_a_live.errors[0].code == "parent_is_file"
+        let p_b: Vec<Edit> = [Edit { file: "pb/f", op: .Create, text: "y", mkdir: true }, Edit { file: "pb", op: .Create, text: "x" }]
+        let p_b_dry = try { let _ = apply(a, p_b, true)?; assert false; return } catch { r => r }
+        let p_b_live = try { let _ = apply(a, p_b, false)?; assert false; return } catch { r => r }
+        assert p_b_dry.exit() == 2 && p_b_live.exit() == 2 && p_b_dry.errors[0].code == "is_directory" && p_b_live.errors[0].code == "is_directory"
+    }
+}
+
+test "cli help documents JS/TS extensions and batch add-import names array" {
+    assert REPLACE_HELP.contains(".mjs") && REPLACE_HELP.contains(".cjs") && REPLACE_HELP.contains(".mts") && REPLACE_HELP.contains(".cts")
+    assert BATCH_HELP.contains("JSON string array") && BATCH_HELP.contains("\"names\":[\"load\"]")
 }

@@ -14,7 +14,7 @@ pub fn Refusal.exit(e: Refusal) -> u8 {
     match e.code {
         "secret" | "outside" | "not_regular" | "hard_link" => 3,
         "sha256_mismatch" | "changed" => 4,
-        "rename_collision" | "risky" | "import_conflict" | "import_in_use" | "value_needed" | "symbol_exists" | "mirror_drift" | "byte_proof" | "no_handle" | "bad_handle" => 2,
+        "rename_collision" | "risky" | "import_conflict" | "import_in_use" | "value_needed" | "symbol_exists" | "mirror_drift" | "byte_proof" | "no_handle" | "bad_handle" | "parent_is_file" | "is_directory" => 2,
         "io" => 5,
         _ => 2,
     }

@@ -90,7 +90,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 121/121
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 123/123
 blood build --release -o ./bedit && ./bedit torture-check --all    # 59/59, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings

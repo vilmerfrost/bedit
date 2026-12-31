@@ -38,6 +38,32 @@ fn fold_scalar_nfd(c: std.text.Char, mut out: Vec<std.text.Char>) {
     }
 }
 
+/// UAX #15 Canonical Ordering Algorithm: stable sort of contiguous non-starter runs.
+fn canonical_order(mut chars: Vec<std.text.Char>) {
+    let n = chars.len()
+    let i: u64 = 0
+    while i < n {
+        if std.text.combining_class(chars[i]) == 0 {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && std.text.combining_class(chars[i]) > 0 { i += 1 }
+        let k = start + 1
+        while k < i {
+            let cur = chars[k]
+            let cur_cc = std.text.combining_class(cur)
+            let j = k
+            while j > start && std.text.combining_class(chars[j - 1]) > cur_cc {
+                chars[j] = chars[j - 1]
+                j -= 1
+            }
+            chars[j] = cur
+            k += 1
+        }
+    }
+}
+
 /// Computes `NFD(CaseFold(NFD(s)))` with UAX #15 canonical combining class ordering.
 /// Fast-paths pure ASCII to `std.text.ascii_lower_str`.
 fn unicode_ci_nfd_key(s: str) -> str {
@@ -50,31 +76,10 @@ fn unicode_ci_nfd_key(s: str) -> str {
         decompose_nfd(d.c, mut raw)
         at += step
     }
+    canonical_order(mut raw)
     let folded: Vec<std.text.Char> = []
     for c in raw { fold_scalar_nfd(c, mut folded) }
-    // UAX #15 Canonical Ordering Algorithm: stable sort of contiguous non-starter runs.
-    let n = folded.len()
-    let i: u64 = 0
-    while i < n {
-        if std.text.combining_class(folded[i]) == 0 {
-            i += 1
-            continue
-        }
-        let start = i
-        while i < n && std.text.combining_class(folded[i]) > 0 { i += 1 }
-        let k = start + 1
-        while k < i {
-            let cur = folded[k]
-            let cur_cc = std.text.combining_class(cur)
-            let j = k
-            while j > start && std.text.combining_class(folded[j - 1]) > cur_cc {
-                folded[j] = folded[j - 1]
-                j -= 1
-            }
-            folded[j] = cur
-            k += 1
-        }
-    }
+    canonical_order(mut folded)
     let out = std.text.Builder.new()
     for c in folded { out.push_char(c) }
     out.finish()

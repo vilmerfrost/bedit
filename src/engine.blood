@@ -296,7 +296,7 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 enum RawGuard { Absent, Matched, Mismatched }
 
 @derive(Copy, Eq)
-enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict, OverwriteGuard }
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict, OverwriteGuard, PathConflict }
 
 const CONFLICT_SENTINEL_SHA: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -1081,6 +1081,7 @@ fn append_retry_conflict_notes(mut errors: Vec<Refusal>, retry_conflicts: Map<u6
                 .CreateConflict => ". Target file was created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
                 .SentinelConflict => ". Target conflicted with an applied edit on this file; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
                 .OverwriteGuard => ". Overwrite create had no existing file sha256 guard; retry_spec is pinned to a conflict sentinel sha256 so replay cannot clobber a file created in between",
+                .PathConflict => ". Target path conflicted with a file or parent directory created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so inspect the path before retrying",
                 .None => "",
             }
             if note != "" { errors[i].message.push(note) }
@@ -1132,8 +1133,61 @@ fn merge_planned_groups(move planned: Vec<PlannedGroup>, skipped_changes: Set<u6
     }
 }
 
+struct PathTree {
+    planned_files: Map<str, u64>,
+    required_dirs: Map<str, u64>,
+}
+
+fn PathTree.new() -> PathTree {
+    PathTree { planned_files: Map.new<str, u64>(), required_dirs: Map.new<str, u64>() }
+}
+
+fn path_conflict_key(path: str, mut ci_cache: Map<str, bool>) -> str needs { std.sys.Fs } {
+    if ci_path_key(path, mut ci_cache) is .Some(ci) { return "ci:$ci" }
+    let canon = resolve_opt(path) ?? path.clone()
+    "ex:$canon"
+}
+
+fn ancestor_dir_paths(root: str, rel: str) -> Vec<str> {
+    let parts = rel.split("/")
+    if parts.len() <= 1 { return [] }
+    let out: Vec<str> = []
+    let cur = root.clone()
+    for i in 0..(parts.len() - 1) {
+        let part = parts[i]
+        if part == "" || part == "." { continue }
+        cur = child_path(cur, part)
+        out.push(cur.clone())
+    }
+    out
+}
+
+/// Rejects same-batch file-vs-required-directory collisions using filesystem-appropriate path keys
+/// (`ci_path_key` on case/Unicode-folding volumes, canonical/normalized path on case-sensitive ones).
+/// Records a group's file target and required parent directories only after no collision is found.
+fn claim_path_tree(mut tree: PathTree, root: str, rel: str, path: str, edit: u64,
+                   mut ci_cache: Map<str, bool>) needs { std.sys.Fs } fails { Refusal } {
+    let file_key = path_conflict_key(path, mut ci_cache)
+    let anc_keys: Vec<str> = []
+    for anc in ancestor_dir_paths(root, rel) {
+        let k = path_conflict_key(anc, mut ci_cache)
+        if tree.planned_files.lookup(k) is .Some(prior) {
+            fail Refusal.new("parent_is_file", "edit $edit cannot create parent directory at path planned as a regular file by edit $prior")
+        }
+        anc_keys.push(move k)
+    }
+    if tree.required_dirs.lookup(file_key) is .Some(prior) {
+        fail Refusal.new("is_directory", "edit $edit cannot create file at path required as a parent directory by edit $prior")
+    }
+    for k in move anc_keys {
+        if !tree.required_dirs.contains(k) { tree.required_dirs.insert(move k, edit) }
+    }
+    if !tree.planned_files.contains(file_key) { tree.planned_files.insert(move file_key, edit) }
+}
+
 fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, move g: Group, items: Vec<BatchEntry>, opt: Options,
-                    mut definitions: Map<str, str>, mut errors: Vec<Refusal>) {
+                    mut definitions: Map<str, str>, mut path_tree: PathTree, mut ci_cache: Map<str, bool>,
+                    mut path_conflict_edits: Set<u64>, mut errors: Vec<Refusal>) needs { std.sys.Fs } {
     if g.edits.is_empty() { return }
     let src: [u8] = g.file.bytes
     let lines = Lines.of(src)
@@ -1203,6 +1257,21 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
         accepted_spans = kept_spans
         try { settle(mut accepted_spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r); return } }
         bytes = rebuild(src, accepted_spans)
+    }
+    if !remove {
+        let conflict_err: Option<Refusal> = try {
+            claim_path_tree(mut path_tree, g.file.root, g.file.rel, g.file.path, accepted_edits[0], mut ci_cache)?
+            .None
+        } catch { r => .Some(r) }
+        if conflict_err is .Some(r) {
+            r.edit = accepted_edits[0]
+            r.file = g.file.rel.clone()
+            errors.push(move r)
+            if opt.partial {
+                for idx in accepted_edits { let _ = path_conflict_edits.insert(idx) }
+            }
+            return
+        }
     }
     if !opt.partial && errors.len() > 0 { return }
     let file_retries = Map.new<u64, std.json.Value>()
@@ -1335,8 +1404,10 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let tx = Transaction { out: Outcome { dry_run: opt.dry } }
     let planned: Vec<PlannedGroup> = []
     let definitions = Map.new<str, str>()
+    let path_tree = PathTree.new()
+    let path_conflict_edits = Set.new<u64>()
     for g in move groups {
-        plan_batch_group(mut tx.changes, mut planned, move g, items, opt, mut definitions, mut errors)
+        plan_batch_group(mut tx.changes, mut planned, move g, items, opt, mut definitions, mut path_tree, mut ci_cache, mut path_conflict_edits, mut errors)
     }
     if !opt.partial {
         errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
@@ -1378,6 +1449,12 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
         if !retry_overrides.contains(item.index) && has_duplicate_keys(item.raw) {
             retry_overrides.insert(item.index, pin_conflict_sentinel(item.raw))
             retry_conflicts.insert(item.index, .Ambiguous)
+        }
+    }
+    for idx in path_conflict_edits.items_view() {
+        if !retry_overrides.contains(idx) && idx < items.len() {
+            retry_overrides.insert(idx, pin_conflict_sentinel(items[idx].raw))
+            retry_conflicts.insert(idx, .PathConflict)
         }
     }
     errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
@@ -1471,6 +1548,7 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
     }
     let tx = Transaction { out: Outcome { dry_run: opt.dry } }
     let definitions = Map.new<str, str>()
+    let path_tree = PathTree.new()
     for g in move groups {
         if g.edits.is_empty() { continue }
         let src: [u8] = g.file.bytes
@@ -1505,7 +1583,10 @@ fn prepare(a: Access, edits: Vec<Edit>, opt: Options, mut errors: Vec<Refusal>) 
         if errors.len() > prior_errors { continue }
         let bytes = if create { std.bytes.of_str(edits[first].text) } else if remove { [] } else { rebuild(src, spans) }
         let path = g.file.rel.clone()
-        try { record(mut tx, move g, lines, move bytes, opt, create, remove)? }
+        try {
+            if !remove { claim_path_tree(mut path_tree, g.file.root, g.file.rel, g.file.path, first, mut ci_cache)? }
+            record(mut tx, move g, lines, move bytes, opt, create, remove)?
+        }
         catch { r => { r.edit = first; r.file = path; errors.push(move r) } }
     }
     tx

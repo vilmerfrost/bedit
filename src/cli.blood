@@ -76,7 +76,7 @@ Usage: bedit replace FILE --old TEXT --new TEXT [OPTIONS]
   --line N             take the occurrence on line N, or the symbol at line N
   --symbol NAME        look only inside this function, class, struct or method.
                        Outer.inner names a member, including a generic TypeScript arrow function.
-                       Reads .blood .py .ts .tsx .js .go .rs .c .h .sh
+                       Reads .blood .py .pyi .ts .tsx .mts .cts .js .jsx .mjs .cjs .go .rs .c .h .sh .bash .zsh
   --check-sha256 HASH  refuse when the file is not this version (12 to 64 hex digits)
   --dry-run            show a unified diff and current/result SHA-256 prefixes without writing
   --root DIR           the folder to stay in. Relative paths then start there.
@@ -156,7 +156,7 @@ SPEC is a JSON array. Each edit has "file", "op" and, if you like, "sha256":
   replace-symbol may include include_doc_comment (default false). See bedit symbol --help.
   delete-symbol                symbol and optional line
   rename                       old and new identifiers, one edit per file
-  add-import, remove-import    module and names. See bedit add-import --help
+  add-import, remove-import    module and names (JSON string array, e.g. "names":["load"]). See bedit add-import --help
   edit-table-cell              table, row, column, new and optional old
   split-string                 line and optional width
 Every edit refers to the files as they are now, so line numbers do not shift inside a batch.
