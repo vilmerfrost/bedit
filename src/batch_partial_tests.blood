@@ -2447,3 +2447,127 @@ test "cli help documents JS/TS extensions and batch add-import names array" {
     assert REPLACE_HELP.contains(".mjs") && REPLACE_HELP.contains(".cjs") && REPLACE_HELP.contains(".mts") && REPLACE_HELP.contains(".cts")
     assert BATCH_HELP.contains("JSON string array") && BATCH_HELP.contains("\"names\":[\"load\"]")
 }
+
+test "partial batch guards all failed entries in path-conflicting groups" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-conflict-group-guard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        // 1. Exact 3-entry Astra QA Audit repro: create "d", create "d/f" mkdir:true, lines "d/f".
+        let spec3 = r#"[{"op":"create","file":"d","content":"x"},{"op":"create","file":"d/f","mkdir":true,"content":"a"},{"op":"lines","file":"d/f","start":1,"end":1,"new":"new"}]"#
+        let dry3 = execute_batch(a, parse_batch_items(spec3)?, Options { dry: true, partial: true })?
+        assert !(std.sys.Fs.exists(tmp.join("d")?)?)
+        let live3 = execute_batch(a, parse_batch_items(spec3)?, Options { partial: true })?
+        assert !dry3.ok && !live3.ok && dry3.exit == Option.Some(2u8) && live3.exit == Option.Some(2u8)
+        assert dry3.applied == Option.Some(1u64) && live3.applied == Option.Some(1u64)
+        assert dry3.failed == Option.Some(2u64) && live3.failed == Option.Some(2u64)
+        assert dry3.ok_indices == Option.Some([0u64]) && live3.ok_indices == Option.Some([0u64])
+        assert dry3.failed_indices == Option.Some([1u64, 2u64]) && live3.failed_indices == Option.Some([1u64, 2u64])
+        assert dry3.edits[1].code == "parent_is_file" && live3.edits[1].code == "parent_is_file"
+        assert dry3.edits[2].code == "overlap" && live3.edits[2].code == "overlap"
+        assert dry3.edits[1].reason.contains("conflict sentinel sha256") && dry3.edits[2].reason.contains("conflict sentinel sha256")
+        assert dry3.edits[1].reason == live3.edits[1].reason && dry3.edits[2].reason == live3.edits[2].reason
+        let .Some(dry3_r) = dry3.retry_spec else { assert false; return }
+        let .Some(live3_r) = live3.retry_spec else { assert false; return }
+        assert dry3_r.len() == 2 && live3_r.len() == 2
+        assert (dry3_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (dry3_r[1].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert std.json.encode(dry3_r) == std.json.encode(live3_r)
+        assert std.sys.Fs.read_text(tmp.join("d")?)? == "x"
+
+        // Replace d with dir containing d/f = "unrelated\n" and replay retry_spec --partial (and atomic).
+        std.sys.Fs.remove(tmp.join("d")?)?
+        std.sys.Fs.make_dir_all(tmp.join("d")?)?
+        std.sys.Fs.write_atomic(tmp.join("d/f")?, "unrelated\n")?
+        let rep3_p = execute_batch(a, parse_batch_items(std.json.encode(live3_r))?, Options { partial: true })?
+        assert !rep3_p.ok && rep3_p.applied == Option.Some(0u64) && rep3_p.failed == Option.Some(2u64)
+        assert rep3_p.ok_indices == Option.Some([]) && rep3_p.failed_indices == Option.Some([0u64, 1u64])
+        assert std.sys.Fs.read_text(tmp.join("d/f")?)? == "unrelated\n"
+        let rep3_a = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(live3_r))?, Options {})?; assert false; return } catch { r => r }
+        assert rep3_a.failed_indices == Option.Some([0u64, 1u64]) && std.sys.Fs.read_text(tmp.join("d/f")?)? == "unrelated\n"
+
+        // Exact 3-entry repro via MCP bedit_batch (dry-run == live, then replay after replacing d).
+        let mcp3_dry = respond(a, r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"md","content":"x"},{"op":"create","file":"md/f","mkdir":true,"content":"a"},{"op":"lines","file":"md/f","start":1,"end":1,"new":"new"}]}}}"#)
+        assert mcp3_dry.failed && !(std.sys.Fs.exists(tmp.join("md")?)?)
+        let mcp3_live = respond(a, r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"md","content":"x"},{"op":"create","file":"md/f","mkdir":true,"content":"a"},{"op":"lines","file":"md/f","start":1,"end":1,"new":"new"}]}}}"#)
+        assert mcp3_live.failed && std.sys.Fs.read_text(tmp.join("md")?)? == "x"
+        let mcp3_dry_sc = ((std.json.Value.parse(mcp3_dry.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mcp3_live_sc = ((std.json.Value.parse(mcp3_live.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mcp3_retry = mcp3_live_sc.get("retry_spec") ?? .Null
+        assert (mcp3_dry_sc.get("retry_spec") ?? .Null).encode() == mcp3_retry.encode()
+        assert mcp3_retry.len() == 2
+        assert ((mcp3_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert ((mcp3_retry.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        std.sys.Fs.remove(tmp.join("md")?)?
+        std.sys.Fs.make_dir_all(tmp.join("md")?)?
+        std.sys.Fs.write_atomic(tmp.join("md/f")?, "unrelated\n")?
+        let mcp3_rep = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":${mcp3_retry.encode()}}}}")
+        assert mcp3_rep.failed
+        let mcp3_rep_sc = ((std.json.Value.parse(mcp3_rep.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        assert (mcp3_rep_sc.get("ok_indices") ?? .Null).encode() == "[]"
+        assert std.sys.Fs.read_text(tmp.join("md/f")?)? == "unrelated\n"
+
+        // 2. Duplicate creates in Order A (create "da", create "da/f", create "da/f" with and without overwrite).
+        let spec_da = r#"[{"op":"create","file":"da","content":"x"},{"op":"create","file":"da/f","mkdir":true,"content":"a"},{"op":"create","file":"da/f","mkdir":true,"content":"b","overwrite":true}]"#
+        let dry_da = execute_batch(a, parse_batch_items(spec_da)?, Options { dry: true, partial: true })?
+        let live_da = execute_batch(a, parse_batch_items(spec_da)?, Options { partial: true })?
+        let .Some(da_dry_r) = dry_da.retry_spec else { assert false; return }
+        let .Some(da_live_r) = live_da.retry_spec else { assert false; return }
+        assert da_dry_r.len() == 2 && std.json.encode(da_dry_r) == std.json.encode(da_live_r)
+        assert (da_live_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (da_live_r[1].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert live_da.edits[1].reason.contains("conflict sentinel sha256") && live_da.edits[2].reason.contains("conflict sentinel sha256")
+        // Replace da with empty dir -> replay must not create da/f.
+        std.sys.Fs.remove(tmp.join("da")?)?
+        std.sys.Fs.make_dir_all(tmp.join("da")?)?
+        let rep_da_empty = execute_batch(a, parse_batch_items(std.json.encode(da_live_r))?, Options { partial: true })?
+        assert !rep_da_empty.ok && rep_da_empty.ok_indices == Option.Some([]) && !(std.sys.Fs.exists(tmp.join("da/f")?)?)
+        // Put unrelated file at da/f -> replay must not overwrite da/f.
+        std.sys.Fs.write_atomic(tmp.join("da/f")?, "unrelated\n")?
+        let rep_da_file = execute_batch(a, parse_batch_items(std.json.encode(da_live_r))?, Options { partial: true })?
+        assert !rep_da_file.ok && rep_da_file.ok_indices == Option.Some([]) && std.sys.Fs.read_text(tmp.join("da/f")?)? == "unrelated\n"
+
+        // 3. Duplicate creates in Order B (create "db/f", create "db", create "db" with and without overwrite).
+        let spec_db = r#"[{"op":"create","file":"db/f","mkdir":true,"content":"a"},{"op":"create","file":"db","content":"x"},{"op":"create","file":"db","content":"y","overwrite":true}]"#
+        let dry_db = execute_batch(a, parse_batch_items(spec_db)?, Options { dry: true, partial: true })?
+        let live_db = execute_batch(a, parse_batch_items(spec_db)?, Options { partial: true })?
+        let .Some(db_dry_r) = dry_db.retry_spec else { assert false; return }
+        let .Some(db_live_r) = live_db.retry_spec else { assert false; return }
+        assert db_dry_r.len() == 2 && std.json.encode(db_dry_r) == std.json.encode(db_live_r)
+        assert (db_live_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (db_live_r[1].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert live_db.edits[1].reason.contains("conflict sentinel sha256") && live_db.edits[2].reason.contains("conflict sentinel sha256")
+        // Remove db tree -> replay must not create db.
+        std.sys.Fs.remove_tree(tmp.join("db")?)?
+        let rep_db_empty = execute_batch(a, parse_batch_items(std.json.encode(db_live_r))?, Options { partial: true })?
+        assert !rep_db_empty.ok && rep_db_empty.ok_indices == Option.Some([]) && !(std.sys.Fs.exists(tmp.join("db")?)?)
+        // Put unrelated file at db -> replay must not overwrite db.
+        std.sys.Fs.write_atomic(tmp.join("db")?, "unrelated\n")?
+        let rep_db_file = execute_batch(a, parse_batch_items(std.json.encode(db_live_r))?, Options { partial: true })?
+        assert !rep_db_file.ok && rep_db_file.ok_indices == Option.Some([]) && std.sys.Fs.read_text(tmp.join("db")?)? == "unrelated\n"
+
+        // 4. Early syntax failure before claim_path_tree + ungrouped lines under committed file still get guarded.
+        let spec_syn = r#"[{"op":"create","file":"dc","content":"x"},{"op":"create","file":"dc/f.json","mkdir":true,"content":"{bad"},{"op":"lines","file":"dc/f.json","start":1,"end":1,"new":"{}"}]"#
+        let dry_syn = execute_batch(a, parse_batch_items(spec_syn)?, Options { dry: true, syntax: true, partial: true })?
+        let live_syn = execute_batch(a, parse_batch_items(spec_syn)?, Options { syntax: true, partial: true })?
+        let .Some(syn_r) = live_syn.retry_spec else { assert false; return }
+        assert syn_r.len() == 2 && std.json.encode(dry_syn.retry_spec ?? []) == std.json.encode(syn_r)
+        assert (syn_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (syn_r[1].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        std.sys.Fs.remove(tmp.join("dc")?)?
+        std.sys.Fs.make_dir_all(tmp.join("dc")?)?
+        std.sys.Fs.write_atomic(tmp.join("dc/f.json")?, "{\"keep\":1}\n")?
+        let rep_syn = execute_batch(a, parse_batch_items(std.json.encode(syn_r))?, Options { syntax: true, partial: true })?
+        assert !rep_syn.ok && rep_syn.ok_indices == Option.Some([]) && std.sys.Fs.read_text(tmp.join("dc/f.json")?)? == "{\"keep\":1}\n"
+
+        // 5. Direct apply() / prepare() refuses create with CONFLICT_SENTINEL_SHA whether missing or existing.
+        let c_miss: Vec<Edit> = [Edit { file: "sentinel_miss", op: .Create, text: "a", sha256: CONFLICT_SENTINEL_SHA }]
+        let r_miss = try { let _ = apply(a, c_miss, false)?; assert false; return } catch { r => r }
+        assert r_miss.exit() == 4 && r_miss.errors[0].code == "sha256_mismatch" && !(std.sys.Fs.exists(tmp.join("sentinel_miss")?)?)
+        std.sys.Fs.write_atomic(tmp.join("sentinel_exist")?, "keep\n")?
+        let c_ow: Vec<Edit> = [Edit { file: "sentinel_exist", op: .Create, text: "a", overwrite: true, sha256: CONFLICT_SENTINEL_SHA }]
+        let r_ow = try { let _ = apply(a, c_ow, false)?; assert false; return } catch { r => r }
+        assert r_ow.exit() == 4 && r_ow.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("sentinel_exist")?)? == "keep\n"
+    }
+}

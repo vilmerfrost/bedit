@@ -756,6 +756,8 @@ struct PathIdentity {
 }
 
 struct CommittedTarget {
+    root: str = "",
+    rel: str = "",
     path: str,
     fresh: bool,
     pre_sha: str,
@@ -1097,19 +1099,24 @@ struct PlannedGroup {
     removed: u64,
     change_idx: Option<u64> = .None,
     target: Option<CommittedTarget> = .None,
+    group_edits: Vec<u64> = [],
     file_retries: Map<u64, std.json.Value>,
     file_conflicts: Map<u64, RetryConflict>,
     file_modified: bool = false,
 }
 
 fn merge_planned_groups(move planned: Vec<PlannedGroup>, skipped_changes: Set<u64>,
+                        mut skipped_edits: Set<u64>,
                         mut tx: Transaction, mut committed_targets: Vec<CommittedTarget>,
                         mut retry_overrides: Map<u64, std.json.Value>,
                         mut retry_conflicts: Map<u64, RetryConflict>,
                         mut retry_touch_counts: Map<u64, u64>) {
     for p in move planned {
         if p.change_idx is .Some(ci) {
-            if skipped_changes.contains(ci) { continue }
+            if skipped_changes.contains(ci) {
+                for idx in p.group_edits { let _ = skipped_edits.insert(idx) }
+                continue
+            }
         }
         tx.out.files += 1
         tx.out.hunks += p.hunks
@@ -1129,6 +1136,64 @@ fn merge_planned_groups(move planned: Vec<PlannedGroup>, skipped_changes: Set<u6
         }
         for idx in p.file_conflicts.keys() {
             if p.file_conflicts.lookup(idx) is .Some(kind) { retry_conflicts.insert(idx, kind) }
+        }
+    }
+}
+
+fn resolve_root_rel(a: Access, file: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if file == "" { return .None }
+    let via_dest: Option<(str, str)> = try {
+        let d = destination(a, file)?
+        .Some((d.root.real, d.rel))
+    } catch { Refusal { .. } => .None }
+    if via_dest.is_some() { return via_dest }
+    try {
+        let (root, raw_rel) = place(a, file)?
+        let rel = std.path.normalize(raw_rel)
+        if rel == "" || rel == "." || rel.starts_with("/") { return .None }
+        .Some((root, rel))
+    } catch { Refusal { .. } => .None }
+}
+
+/// Guards any remaining unguarded failed entries whose target path conflicts with a committed
+/// file or required parent directory in the same partial batch.
+fn guard_path_conflict_retries(a: Access, targets: Vec<CommittedTarget>, items: Vec<BatchEntry>,
+                               bad_idx: Vec<u64>, mut ci_cache: Map<str, bool>,
+                               mut retry_overrides: Map<u64, std.json.Value>,
+                               mut retry_conflicts: Map<u64, RetryConflict>) needs { std.sys.Fs } {
+    if targets.is_empty() || bad_idx.is_empty() { return }
+    let committed_files = Set.new<str>()
+    let committed_dirs = Set.new<str>()
+    for t in targets {
+        let _ = committed_files.insert(path_conflict_key(t.path, mut ci_cache))
+        if t.root != "" && t.rel != "" {
+            for anc in ancestor_dir_paths(t.root, t.rel) {
+                let _ = committed_dirs.insert(path_conflict_key(anc, mut ci_cache))
+            }
+        }
+    }
+    for idx in bad_idx {
+        if retry_overrides.contains(idx) { continue }
+        let raw = items[idx].raw
+        let conflicts = false
+        for raw_file in raw_file_values(raw) {
+            let .Some((root, rel)) = resolve_root_rel(a, raw_file) else { continue }
+            let file_key = path_conflict_key(child_path(root, rel), mut ci_cache)
+            if committed_dirs.contains(file_key) {
+                conflicts = true
+                break
+            }
+            for anc in ancestor_dir_paths(root, rel) {
+                if committed_files.contains(path_conflict_key(anc, mut ci_cache)) {
+                    conflicts = true
+                    break
+                }
+            }
+            if conflicts { break }
+        }
+        if conflicts {
+            retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+            retry_conflicts.insert(idx, .PathConflict)
         }
     }
 }
@@ -1264,11 +1329,15 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
             .None
         } catch { r => .Some(r) }
         if conflict_err is .Some(r) {
-            r.edit = accepted_edits[0]
-            r.file = g.file.rel.clone()
-            errors.push(move r)
+            for idx in accepted_edits {
+                let err = r.clone()
+                err.edit = idx
+                err.file = g.file.rel.clone()
+                errors.push(move err)
+            }
             if opt.partial {
-                for idx in accepted_edits { let _ = path_conflict_edits.insert(idx) }
+                for idx in g.edits { let _ = path_conflict_edits.insert(idx) }
+                for idx in g.extra_failed { let _ = path_conflict_edits.insert(idx) }
             }
             return
         }
@@ -1278,6 +1347,11 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
     let file_conflicts = Map.new<u64, RetryConflict>()
     let file_modified = false
     let target_info: Option<CommittedTarget> = .None
+    let group_edits: Vec<u64> = []
+    if opt.partial {
+        for idx in g.edits { group_edits.push(idx) }
+        for idx in g.extra_failed { group_edits.push(idx) }
+    }
     if opt.partial && !remove {
         if !(std.bytes.cmp(src, bytes) is .Equal) {
             refresh_hints(bytes, g.file.path, missed, mut errors)
@@ -1286,18 +1360,18 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
         let after_sha = digest(bytes)
         if !create {
             file_modified = true
-            target_info = .Some(CommittedTarget { path: g.file.path.clone(), fresh: false, pre_sha: pre_sha.clone(), after_sha })
+            target_info = .Some(CommittedTarget { root: g.file.root.clone(), rel: g.file.rel.clone(), path: g.file.path.clone(), fresh: false, pre_sha: pre_sha.clone(), after_sha })
             build_retry_overrides(src, g.file.path, lines, bytes, accepted_spans, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, false, mut file_retries, mut file_conflicts)
         } else if !g.fresh {
             file_modified = true
-            target_info = .Some(CommittedTarget { path: g.file.path.clone(), fresh: false, pre_sha: pre_sha.clone(), after_sha })
+            target_info = .Some(CommittedTarget { root: g.file.root.clone(), rel: g.file.rel.clone(), path: g.file.path.clone(), fresh: false, pre_sha: pre_sha.clone(), after_sha })
             let whole: Vec<Span> = [Span { from: 0, to: src.len(), text: bytes.clone() }]
             build_retry_overrides(src, g.file.path, lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, true, mut file_retries, mut file_conflicts)
         } else {
             file_modified = true
-            target_info = .Some(CommittedTarget { path: g.file.path.clone(), fresh: true, pre_sha: "", after_sha })
+            target_info = .Some(CommittedTarget { root: g.file.root.clone(), rel: g.file.rel.clone(), path: g.file.path.clone(), fresh: true, pre_sha: "", after_sha })
             build_fresh_create_retry_overrides(bytes, g.edits, g.extra_failed, accepted_edits, items,
                 mut file_retries, mut file_conflicts)
         }
@@ -1321,7 +1395,8 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
         if res_opt is .Some(res) {
             planned.push(PlannedGroup {
                 result: move res, diff: move ldiff, hunks, added, removed, change_idx,
-                target: move target_info, file_retries: move file_retries,
+                target: move target_info, group_edits: move group_edits,
+                file_retries: move file_retries,
                 file_conflicts: move file_conflicts, file_modified,
             })
         }
@@ -1419,7 +1494,8 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
         let dummy_overrides = Map.new<u64, std.json.Value>()
         let dummy_conflicts = Map.new<u64, RetryConflict>()
         let dummy_counts = Map.new<u64, u64>()
-        merge_planned_groups(move planned, Set.new<u64>(), mut tx, mut dummy_targets, mut dummy_overrides, mut dummy_conflicts, mut dummy_counts)
+        let dummy_skipped = Set.new<u64>()
+        merge_planned_groups(move planned, Set.new<u64>(), mut dummy_skipped, mut tx, mut dummy_targets, mut dummy_overrides, mut dummy_conflicts, mut dummy_counts)
         let out = finish(move tx, [], checked)?
         note_claims(a, mut out)
         return out
@@ -1438,7 +1514,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let retry_conflicts = Map.new<u64, RetryConflict>()
     let retry_touch_counts = Map.new<u64, u64>()
     let committed_targets: Vec<CommittedTarget> = []
-    merge_planned_groups(move planned, skipped_changes, mut tx, mut committed_targets, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
+    merge_planned_groups(move planned, skipped_changes, mut skipped_edits, mut tx, mut committed_targets, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
     for idx in retry_touch_counts.keys() {
         if (retry_touch_counts.lookup(idx) ?? 0u64) > 1 {
             retry_overrides.insert(idx, pin_conflict_sentinel(items[idx].raw))
@@ -1461,6 +1537,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let (ok_idx, bad_idx) = partition_indices(checked, errors)
     if !committed_targets.is_empty() && !bad_idx.is_empty() {
         resolve_post_commit_aliases(a, committed_targets, items, bad_idx, mut retry_overrides, mut retry_conflicts)
+        guard_path_conflict_retries(a, committed_targets, items, bad_idx, mut ci_cache, mut retry_overrides, mut retry_conflicts)
     }
     for idx in skipped_edits.items_view() {
         if !retry_overrides.contains(idx) && idx < items.len() {

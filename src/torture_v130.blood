@@ -1707,4 +1707,97 @@ priv fn partial_batch_file_vs_dir_parity(mut c: Case, case_insensitive: bool, nf
     // 20e. CLI --help wording checks for `replace` and `batch`.
     let _ = c.want(0, ".mjs", ["replace", "--help"])?
     let _ = c.want(0, "\"names\":[\"load\"]", ["batch", "--help"])?
+
+    partial_batch_path_conflict_group_guards(mut c)?
+}
+
+/// Check 59 QA Audit regressions (CLI + MCP):
+/// 21) Every failed entry in a path-conflicting group (`accepted_edits` AND `extra_failed`,
+///     including follow-up `lines` edits and duplicate `create` entries in both Order A & Order B)
+///     carries `CONFLICT_SENTINEL_SHA`, preserves dry-run == live parity, and refuses replay even
+///     when the conflicting path is later replaced by a directory or unrelated file.
+priv fn partial_batch_path_conflict_group_guards(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // 21a. Exact 3-entry repro (CLI): create d, create d/f mkdir:true, lines d/f.
+    c.put("cs5_3e.json", r#"[{"op":"create","file":"cs5_3e","content":"x"},{"op":"create","file":"cs5_3e/f","mkdir":true,"content":"a"},{"op":"lines","file":"cs5_3e/f","start":1,"end":1,"new":"new"}]"#)?
+    let d3 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_3e.json", "--partial", "--dry-run", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_3e")?), "cs5 3e dry wrote disk")
+    let l3 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_3e.json", "--partial", "--json"])?
+    let d3_v = std.json.Value.parse(d3.out) ?? .Null
+    let l3_v = std.json.Value.parse(l3.out) ?? .Null
+    let r3 = l3_v.get("retry_spec") ?? .Null
+    c.expect((d3_v.get("retry_spec") ?? .Null).encode() == r3.encode(), "cs5 3e dry==live retry_spec")
+    c.expect(r3.len() == 2, "cs5 3e retry len: ${r3.encode()}")
+    c.expect(((r3.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 3e retry[0] sentinel")
+    c.expect(((r3.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 3e retry[1] sentinel")
+    c.same("cs5_3e", "x")?
+    std.sys.Fs.remove("${c.dir}/cs5_3e")?
+    std.sys.Fs.make_dir_all("${c.dir}/cs5_3e")?
+    c.put("cs5_3e/f", "unrelated\n")?
+    c.put("cs5_3e_retry.json", r3.encode())?
+    let rep3 = c.want(4, "\"ok_indices\":[]", ["batch", "cs5_3e_retry.json", "--partial", "--json"])?
+    let rep3_v = std.json.Value.parse(rep3.out) ?? .Null
+    c.expect((rep3_v.get("applied") ?? .Null).as_u64() == Option.Some(0u64), "cs5 3e replay applied: ${rep3.out}")
+    c.same("cs5_3e/f", "unrelated\n")?
+
+    // 21b. Exact 3-entry repro via MCP bedit_batch (dry == live, then replay after replacing d).
+    let m3_frames = std.text.join([
+        rpc_call(72, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"cs5_m3","content":"x"},{"op":"create","file":"cs5_m3/f","mkdir":true,"content":"a"},{"op":"lines","file":"cs5_m3/f","start":1,"end":1,"new":"new"}]}"#),
+        rpc_call(73, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"cs5_m3","content":"x"},{"op":"create","file":"cs5_m3/f","mkdir":true,"content":"a"},{"op":"lines","file":"cs5_m3/f","start":1,"end":1,"new":"new"}]}"#),
+    ], "\n")
+    let m3_rows = mcp_calls(c, "m", m3_frames)?
+    c.expect(m3_rows.len() == 2, "cs5 m3 count: ${m3_rows.len()}")
+    if c.wrong != "" { return }
+    let m3_dry_sc = ((std.json.Value.parse(m3_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let m3_live_sc = ((std.json.Value.parse(m3_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let m3_retry = m3_live_sc.get("retry_spec") ?? .Null
+    c.expect((m3_dry_sc.get("retry_spec") ?? .Null).encode() == m3_retry.encode(), "cs5 m3 dry==live")
+    c.expect(m3_retry.len() == 2, "cs5 m3 retry len")
+    c.expect(((m3_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 m3 retry[0]")
+    c.expect(((m3_retry.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 m3 retry[1]")
+    c.same("m/cs5_m3", "x")?
+    std.sys.Fs.remove("${c.dir}/m/cs5_m3")?
+    std.sys.Fs.make_dir_all("${c.dir}/m/cs5_m3")?
+    c.put("m/cs5_m3/f", "unrelated\n")?
+    let m3_rep_rows = mcp_calls(c, "m", rpc_call(74, "bedit_batch", "{\"partial\":true,\"edits\":${m3_retry.encode()}}"))?
+    c.expect(m3_rep_rows.len() == 1 && m3_rep_rows[0].contains("\"ok_indices\":[]"), "cs5 m3 replay: ${std.text.join(m3_rep_rows, "\n")}")
+    c.same("m/cs5_m3/f", "unrelated\n")?
+
+    // 21c. Duplicate creates Order A (create cs5_da, create cs5_da/f, create cs5_da/f overwrite:true).
+    c.put("cs5_da.json", r#"[{"op":"create","file":"cs5_da","content":"x"},{"op":"create","file":"cs5_da/f","mkdir":true,"content":"a"},{"op":"create","file":"cs5_da/f","mkdir":true,"content":"b","overwrite":true}]"#)?
+    let dda = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_da.json", "--partial", "--dry-run", "--json"])?
+    let lda = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_da.json", "--partial", "--json"])?
+    let dda_v = std.json.Value.parse(dda.out) ?? .Null
+    let lda_v = std.json.Value.parse(lda.out) ?? .Null
+    let rda = lda_v.get("retry_spec") ?? .Null
+    c.expect((dda_v.get("retry_spec") ?? .Null).encode() == rda.encode(), "cs5 da dry==live")
+    c.expect(rda.len() == 2, "cs5 da retry len")
+    c.expect(((rda.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 da retry[0]")
+    c.expect(((rda.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 da retry[1]")
+    std.sys.Fs.remove("${c.dir}/cs5_da")?
+    std.sys.Fs.make_dir_all("${c.dir}/cs5_da")?
+    c.put("cs5_da_retry.json", rda.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs5_da_retry.json", "--partial", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_da/f")?), "cs5 da replay created file")
+    c.put("cs5_da/f", "unrelated\n")?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs5_da_retry.json", "--partial", "--json"])?
+    c.same("cs5_da/f", "unrelated\n")?
+
+    // 21d. Duplicate creates Order B (create cs5_db/f, create cs5_db, create cs5_db overwrite:true).
+    c.put("cs5_db.json", r#"[{"op":"create","file":"cs5_db/f","mkdir":true,"content":"a"},{"op":"create","file":"cs5_db","content":"x"},{"op":"create","file":"cs5_db","content":"y","overwrite":true}]"#)?
+    let ddb = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_db.json", "--partial", "--dry-run", "--json"])?
+    let ldb = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs5_db.json", "--partial", "--json"])?
+    let ddb_v = std.json.Value.parse(ddb.out) ?? .Null
+    let ldb_v = std.json.Value.parse(ldb.out) ?? .Null
+    let rdb = ldb_v.get("retry_spec") ?? .Null
+    c.expect((ddb_v.get("retry_spec") ?? .Null).encode() == rdb.encode(), "cs5 db dry==live")
+    c.expect(rdb.len() == 2, "cs5 db retry len")
+    c.expect(((rdb.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 db retry[0]")
+    c.expect(((rdb.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs5 db retry[1]")
+    std.sys.Fs.remove_tree("${c.dir}/cs5_db")?
+    c.put("cs5_db_retry.json", rdb.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs5_db_retry.json", "--partial", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs5_db")?), "cs5 db replay created file")
+    c.put("cs5_db", "unrelated\n")?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs5_db_retry.json", "--partial", "--json"])?
+    c.same("cs5_db", "unrelated\n")?
 }
