@@ -376,7 +376,7 @@ fn new_tools(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.
 
 /// Check 59: atomic batch diagnostics, --partial / --continue-on-error CLI + retry_spec,
 /// same-file partial safety (no line-shift corruption), partial undo, and MCP bedit_batch partial: true.
-fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     c.put("a.txt", "alpha\n")?
     c.put("b.txt", "beta value = 1\n")?
     c.put("c.txt", "gamma\n")?
@@ -499,6 +499,7 @@ fn partial_batch_retry(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails 
     c.same("h.json", "[\n-1,\n0,\n1,\n22,\n3\n]\n")?
 
     partial_batch_retry_safety(mut c)?
+    partial_batch_commit_rollback_and_mixed_overwrite(mut c)?
     c.clean(".")?
     c.clean("m")?
 }
@@ -2026,4 +2027,160 @@ priv fn partial_batch_symbol_scope_guards(mut c: Case) needs { std.sys.Fs, std.s
     c.put("cs7_mal_retry.json", mal_fixed)?
     let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs7_mal_retry.json", "--partial", "--json"])?
     c.same("cs7_exist.txt", "keep\n")?
+}
+
+/// Runs `cmd` while holding an exclusive lock on `lock_dir`, waits briefly for planning to read
+/// `race_file`, overwrites `race_file` with `"external\n"`, then releases the lock and returns output.
+priv fn run_locked_cas_race(c: Case, lock_dir: str, race_file: str, argv: Vec<str>, stdin_text: str)
+    -> Ran needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let wait_ms: [i64; 3] = [150, 400, 800]
+    let last = Ran { code: 255, out: "", err: "" }
+    for ms in wait_ms {
+        c.put(race_file, "old\n")?
+        let dir_fd = std.sys.Fs.open("${c.dir}/$lock_dir", .Read)?
+        let locked = try { std.sys.Fs.lock(dir_fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked {
+            std.sys.Fs.close_quiet(move dir_fd)
+            continue
+        }
+        let cmd = std.sys.argv_command(argv)
+        cmd.cwd = c.dir.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => {
+            std.sys.Fs.close_quiet(move dir_fd)
+            fail e
+        } }
+        let write_err: Option<std.sys.IoError> = try {
+            if stdin_text != "" { child.write_all(std.bytes.of_str(stdin_text))? }
+            child.close_stdin()
+            std.sys.Clock.sleep(std.time.millis(ms))
+            std.sys.Fs.write_atomic("${c.dir}/$race_file", "external\n")?
+            .None
+        } catch { e => .Some(e) }
+        std.sys.Fs.close_quiet(move dir_fd)
+        if write_err is .Some(e) {
+            child.abort()
+            fail e
+        }
+        let o = child.close()?
+        last = Ran { code: if o.status is .Code { code } { code } else { 255 }, out: o.stdout.clone(), err: o.stderr.clone() }
+        if last.code == 4 || last.out.contains("\"exit\":4") { return last }
+    }
+    last
+}
+
+/// Check 59 Cold Stress #8 regressions (real CLI + MCP subprocesses):
+/// 24) Staging I/O failure (`ulimit -f 2` / `EFBIG`, exit 5) under `--partial` (CLI & MCP) preserves
+///     planning errors alongside the I/O error and emits full partial fields + safe `retry_spec`.
+/// 25) Commit-time CAS race (real OS folder lock + concurrent write, exit 4) under BOTH `--partial`
+///     and atomic (CLI & MCP) rolls back cleanly and emits `ok_indices: []`, `failed_indices`, and
+///     safe pre-batch `sha256`-guarded `retry_spec`.
+/// 26) Mixed-batch malformed `overwrite: "true"` pins `CONFLICT_SENTINEL_SHA` even under `--dry-run`.
+priv fn partial_batch_commit_rollback_and_mixed_overwrite(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    // 24a. Reproducer 1 (CLI): ulimit -f 2 staging EFBIG under --partial --json.
+    let big = std.text.repeat("X", 8192)
+    c.put("cs8_r1.json", "[{\"op\":\"create\",\"file\":\"cs8_a\",\"content\":\"small\\n\"},{\"op\":\"create\",\"file\":\"cs8_b\",\"content\":\"$big\"},{\"op\":\"lines\",\"file\":\"cs8_missing\",\"start\":1,\"end\":1,\"new\":\"x\"}]")?
+    let r1 = c.command(["/bin/sh", "-c", "trap '' XFSZ; ulimit -f 2; \"$$0\" batch cs8_r1.json --partial --json", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(r1.code == 5, "cs8 r1 cli exit: ${r1.code} ${r1.out} ${r1.err}")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/cs8_a")?) && !(std.sys.Fs.exists("${c.dir}/cs8_b")?), "cs8 r1 rollback failed")
+    let r1v = std.json.Value.parse(r1.out) ?? .Null
+    c.expect((r1v.get("ok") ?? .Null).as_bool() == Option.Some(false) && (r1v.get("partial") ?? .Null).as_bool() == Option.Some(true), "cs8 r1 partial flag: ${r1.out}")
+    c.expect((r1v.get("applied") ?? .Null).as_u64() == Option.Some(0u64) && (r1v.get("failed") ?? .Null).as_u64() == Option.Some(3u64), "cs8 r1 counts: ${r1.out}")
+    c.expect((r1v.get("ok_indices") ?? .Null).encode() == "[]" && (r1v.get("failed_indices") ?? .Null).encode() == "[0,1,2]", "cs8 r1 indices: ${r1.out}")
+    c.expect((r1v.get("results") ?? .Null).encode() == "[]" && (r1v.get("edits") ?? .Null).len() == 3, "cs8 r1 results/edits: ${r1.out}")
+    let r1e = r1v.get("errors") ?? .Null
+    c.expect(r1e.len() == 3 && ((r1e.at(1) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("io") && ((r1e.at(2) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("no_such_file"), "cs8 r1 errors: ${r1.out}")
+    let r1r = r1v.get("retry_spec") ?? .Null
+    c.expect(r1r.len() == 3 && ((r1r.at(2) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs8 r1 retry_spec: ${r1r.encode()}")
+
+    // 24b. Reproducer 1 (MCP): ulimit -f 2 staging EFBIG under bedit_batch partial: true.
+    let m_r1_req = rpc_call(88, "bedit_batch", "{\"partial\":true,\"edits\":[{\"op\":\"create\",\"file\":\"cs8_ma\",\"content\":\"small\\n\"},{\"op\":\"create\",\"file\":\"cs8_mb\",\"content\":\"$big\"},{\"op\":\"lines\",\"file\":\"cs8_missing\",\"start\":1,\"end\":1,\"new\":\"x\"}]}")
+    c.put("cs8_m_r1_calls", m_r1_req)?
+    let mr1 = c.command(["/bin/sh", "-c", "trap '' XFSZ; ulimit -f 2; \"$$0\" mcp --root m < cs8_m_r1_calls", c.exe.clone()], ["BLOODTOOLS_TELEMETRY=0"])?
+    c.expect(mr1.code == 0, "cs8 r1 mcp exit: ${mr1.code} ${mr1.err}")
+    let mr1_sc = ((std.json.Value.parse(mr1.out.trim()) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect((mr1_sc.get("partial") ?? .Null).as_bool() == Option.Some(true) && (mr1_sc.get("exit") ?? .Null).as_u64() == Option.Some(5u64), "cs8 r1 mcp partial: ${mr1.out}")
+    c.expect((mr1_sc.get("applied") ?? .Null).as_u64() == Option.Some(0u64) && (mr1_sc.get("ok_indices") ?? .Null).encode() == "[]" && (mr1_sc.get("failed_indices") ?? .Null).encode() == "[0,1,2]", "cs8 r1 mcp indices: ${mr1.out}")
+    let mr1_e = mr1_sc.get("errors") ?? .Null
+    c.expect(mr1_e.len() == 3 && ((mr1_e.at(1) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("io") && ((mr1_e.at(2) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("no_such_file"), "cs8 r1 mcp errors: ${mr1.out}")
+    let mr1_r = mr1_sc.get("retry_spec") ?? .Null
+    c.expect(mr1_r.len() == 3 && ((mr1_r.at(2) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs8 r1 mcp retry_spec: ${mr1_r.encode()}")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/m/cs8_ma")?) && !(std.sys.Fs.exists("${c.dir}/m/cs8_mb")?), "cs8 r1 mcp rollback failed")
+
+    // 25a. Reproducer 2 (CLI --partial): real folder-lock CAS race exits 4, rolls back, emits safe retry_spec.
+    let pre_old = digest("old\n")
+    std.sys.Fs.make_dir_all("${c.dir}/race_p")?
+    c.put("cs8_r2p.json", r#"[{"op":"create","file":"s","content":"new\n"},{"op":"replace","file":"f","old":"old","new":"new"}]"#)?
+    let r2p = run_locked_cas_race(c, "race_p", "race_p/f", [c.exe.clone(), "batch", "cs8_r2p.json", "--root", "race_p", "--partial", "--json"], "")?
+    c.expect(r2p.code == 4, "cs8 r2p exit: ${r2p.code} ${r2p.out} ${r2p.err}")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/race_p/s")?), "cs8 r2p left s behind")
+    c.same("race_p/f", "external\n")?
+    let r2pv = std.json.Value.parse(r2p.out) ?? .Null
+    c.expect((r2pv.get("partial") ?? .Null).as_bool() == Option.Some(true) && (r2pv.get("applied") ?? .Null).as_u64() == Option.Some(0u64), "cs8 r2p partial: ${r2p.out}")
+    c.expect((r2pv.get("ok_indices") ?? .Null).encode() == "[]" && (r2pv.get("failed_indices") ?? .Null).encode() == "[0,1]", "cs8 r2p indices: ${r2p.out}")
+    let r2pr = r2pv.get("retry_spec") ?? .Null
+    c.expect(r2pr.len() == 2 && ((r2pr.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(pre_old.clone()), "cs8 r2p retry sha: ${r2pr.encode()}")
+    c.put("cs8_r2p_retry.json", r2pr.encode())?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs8_r2p_retry.json", "--root", "race_p", "--json"])?
+    c.expect(!(std.sys.Fs.exists("${c.dir}/race_p/s")?), "cs8 r2p retry created s")
+    c.same("race_p/f", "external\n")?
+
+    // 25b. Reproducer 2 (CLI atomic): real folder-lock CAS race exits 4 and emits ok_indices: [] / failed_indices: [0, 1].
+    std.sys.Fs.make_dir_all("${c.dir}/race_a")?
+    let r2a = run_locked_cas_race(c, "race_a", "race_a/f", [c.exe.clone(), "batch", "cs8_r2p.json", "--root", "race_a", "--json"], "")?
+    c.expect(r2a.code == 4, "cs8 r2a exit: ${r2a.code} ${r2a.out} ${r2a.err}")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/race_a/s")?), "cs8 r2a left s behind")
+    c.same("race_a/f", "external\n")?
+    let r2av = std.json.Value.parse(r2a.out) ?? .Null
+    c.expect((r2av.get("ok_indices") ?? .Null).encode() == "[]" && (r2av.get("failed_indices") ?? .Null).encode() == "[0,1]", "cs8 r2a indices: ${r2a.out}")
+    c.expect((r2av.get("failed") ?? .Null).as_u64() == Option.Some(2u64), "cs8 r2a failed count: ${r2a.out}")
+
+    // 25c. Reproducer 2 (MCP partial + atomic): real folder-lock CAS race via bedit mcp.
+    std.sys.Fs.make_dir_all("${c.dir}/race_mp")?
+    let mr2p_req = "${rpc_call(89, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"s","content":"new\n"},{"op":"replace","file":"f","old":"old","new":"new"}]}"#)}\n"
+    let mr2p = run_locked_cas_race(c, "race_mp", "race_mp/f", [c.exe.clone(), "mcp", "--root", "race_mp"], mr2p_req)?
+    let mr2p_sc = ((std.json.Value.parse(mr2p.out.trim()) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect((mr2p_sc.get("partial") ?? .Null).as_bool() == Option.Some(true) && (mr2p_sc.get("exit") ?? .Null).as_u64() == Option.Some(4u64), "cs8 mr2p partial: ${mr2p.out}")
+    c.expect((mr2p_sc.get("ok_indices") ?? .Null).encode() == "[]" && (mr2p_sc.get("failed_indices") ?? .Null).encode() == "[0,1]", "cs8 mr2p indices: ${mr2p.out}")
+    let mr2p_r = mr2p_sc.get("retry_spec") ?? .Null
+    c.expect(mr2p_r.len() == 2 && ((mr2p_r.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(pre_old), "cs8 mr2p retry sha: ${mr2p_r.encode()}")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/race_mp/s")?), "cs8 mr2p left s")
+    c.same("race_mp/f", "external\n")?
+
+    std.sys.Fs.make_dir_all("${c.dir}/race_ma")?
+    let mr2a_req = "${rpc_call(90, "bedit_batch", r#"{"edits":[{"op":"create","file":"s","content":"new\n"},{"op":"replace","file":"f","old":"old","new":"new"}]}"#)}\n"
+    let mr2a = run_locked_cas_race(c, "race_ma", "race_ma/f", [c.exe.clone(), "mcp", "--root", "race_ma"], mr2a_req)?
+    let mr2a_sc = ((std.json.Value.parse(mr2a.out.trim()) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect((mr2a_sc.get("exit") ?? .Null).as_u64() == Option.Some(4u64) && (mr2a_sc.get("ok_indices") ?? .Null).encode() == "[]" && (mr2a_sc.get("failed_indices") ?? .Null).encode() == "[0,1]", "cs8 mr2a indices: ${mr2a.out}")
+    c.expect(!(std.sys.Fs.exists("${c.dir}/race_ma/s")?), "cs8 mr2a left s")
+    c.same("race_ma/f", "external\n")?
+
+    // 26. Mixed-batch malformed overwrite ("true", 1, null) pins CONFLICT_SENTINEL_SHA under --dry-run and live (CLI + MCP).
+    c.put("cs8_ow.pyi", "x = 0\n")?
+    c.put("cs8_ow.json", r#"[{"op":"replace","file":"cs8_ow.pyi","old":"0","new":"1"},{"op":"create","file":"cs8_ow.pyi","content":"clobber\n","overwrite":"true"}]"#)?
+    let ow_d = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs8_ow.json", "--partial", "--dry-run", "--json"])?
+    c.same("cs8_ow.pyi", "x = 0\n")?
+    let ow_dv = std.json.Value.parse(ow_d.out) ?? .Null
+    let ow_dr = ow_dv.get("retry_spec") ?? .Null
+    c.expect(ow_dr.len() == 1 && ((ow_dr.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs8 ow dry sentinel: ${ow_dr.encode()}")
+    c.put("cs8_ow_retry.json", ow_dr.encode().replace("\"overwrite\":\"true\"", "\"overwrite\":true"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "cs8_ow_retry.json", "--partial", "--json"])?
+    c.same("cs8_ow.pyi", "x = 0\n")?
+    let ow_l = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs8_ow.json", "--partial", "--json"])?
+    let ow_lv = std.json.Value.parse(ow_l.out) ?? .Null
+    c.expect((ow_lv.get("retry_spec") ?? .Null).encode() == ow_dr.encode(), "cs8 ow dry==live")
+    c.same("cs8_ow.pyi", "x = 1\n")?
+
+    c.put("m/cs8_ow.pyi", "x = 0\n")?
+    let mow_frames = std.text.join([
+        rpc_call(91, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"replace","file":"cs8_ow.pyi","old":"0","new":"1"},{"op":"create","file":"cs8_ow.pyi","content":"clobber\n","overwrite":"true"}]}"#),
+        rpc_call(92, "bedit_batch", r#"{"partial":true,"edits":[{"op":"replace","file":"cs8_ow.pyi","old":"0","new":"1"},{"op":"create","file":"cs8_ow.pyi","content":"clobber\n","overwrite":"true"}]}"#),
+    ], "\n")
+    let mow_rows = mcp_calls(c, "m", mow_frames)?
+    c.expect(mow_rows.len() == 2, "cs8 mow count")
+    if c.wrong != "" { return }
+    let mow_d_sc = ((std.json.Value.parse(mow_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mow_l_sc = ((std.json.Value.parse(mow_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    c.expect((mow_d_sc.get("retry_spec") ?? .Null).encode() == (mow_l_sc.get("retry_spec") ?? .Null).encode(), "cs8 mow dry==live")
+    c.expect((((mow_l_sc.get("retry_spec") ?? .Null).at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs8 mow sentinel")
 }

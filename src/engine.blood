@@ -143,10 +143,12 @@ fn clip_diff(mut tx: Transaction) {
     } else { tx.out.diff = std.text.from_utf8_lossy(tx.diff) }
 }
 
-fn finish(move tx: Transaction, move errors: Vec<Refusal>, checked: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+fn finish_with_files(move tx: Transaction, move errors: Vec<Refusal>, checked: u64,
+                     always_indices: bool) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
     if errors.len() > 0 {
         errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
-        if checked > 1 {
+        if always_indices || checked > 1 {
             let (ok_idx, bad_idx) = partition_indices(checked, errors)
             fail Rejected { errors, checked, ok_indices: .Some(ok_idx), failed_indices: .Some(bad_idx) }
         }
@@ -155,14 +157,24 @@ fn finish(move tx: Transaction, move errors: Vec<Refusal>, checked: u64) -> Outc
     let at: u64 = 0
     if !tx.out.dry_run {
         try { commit_all(mut tx.changes, mut at)? } catch { r => {
-            r.file = tx.changes[at].file.rel.clone()
-            r.edit = tx.changes[at].first_edit
+            if at < tx.changes.len() {
+                r.file = tx.changes[at].file.rel.clone()
+                r.edit = tx.changes[at].first_edit
+            }
+            if always_indices || checked > 1 {
+                let bad_idx = [i for i in 0..checked]
+                fail Rejected { errors: [move r], checked, ok_indices: .Some([]), failed_indices: .Some(bad_idx) }
+            }
             fail Rejected { errors: [move r], checked }
         } }
     }
     clip_diff(mut tx)
     let Transaction { out, .. } = move tx
     out
+}
+
+fn finish(move tx: Transaction, move errors: Vec<Refusal>, checked: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    finish_with_files(move tx, move errors, checked, false)?
 }
 
 pub fn apply(a: Access, edits: Vec<Edit>, dry_run: bool) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
@@ -595,6 +607,9 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
         return (pin_conflict_sentinel(raw), .Ambiguous)
     }
     let guard = inspect_raw_guard(raw, pre_sha)
+    if has_malformed_overwrite(raw) && (!has_valid_raw_guard(raw) || !(guard is .Mismatched)) {
+        return (pin_conflict_sentinel(raw), .OverwriteGuard)
+    }
     if guard is .Mismatched { return (raw.clone(), .None) }
     let .Some(op) = (raw.get("op") ?? .Null).as_str() else {
         return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
@@ -1070,7 +1085,10 @@ fn resolve_post_commit_aliases(a: Access, targets: Vec<CommittedTarget>, items: 
             if !(conflict is .None) { retry_conflicts.insert(idx, conflict) }
         } else {
             let guard = inspect_raw_guard(raw, target.pre_sha)
-            if !(guard is .Mismatched) {
+            if has_malformed_overwrite(raw) && (!has_valid_raw_guard(raw) || !(guard is .Mismatched)) {
+                retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+                retry_conflicts.insert(idx, .OverwriteGuard)
+            } else if !(guard is .Mismatched) {
                 let (pinned, conflict) = pin_conflict(raw, guard, target.pre_sha, target.after_sha, .Unprovable)
                 retry_overrides.insert(idx, pinned)
                 retry_conflicts.insert(idx, conflict)
@@ -1129,6 +1147,12 @@ fn is_plain_create(raw: std.json.Value) -> bool {
     (raw.get("overwrite") ?? .Null).as_bool() == Option.Some(false)
 }
 
+fn has_malformed_overwrite(raw: std.json.Value) -> bool {
+    (raw.get("op") ?? .Null).as_str() == Option.Some("create") &&
+    raw.get_view("overwrite").is_some() &&
+    (raw.get("overwrite") ?? .Null).as_bool().is_none()
+}
+
 fn record_unapplied_pre_sha(g: Group, mut pre_shas: Map<u64, str>) {
     if g.fresh { return }
     let pre = if g.sha256 != "" { g.sha256.clone() } else { digest(g.file.bytes) }
@@ -1178,9 +1202,7 @@ fn guard_unguarded_failed_retries(items: Vec<BatchEntry>, bad_idx: Vec<u64>,
             continue
         }
         if is_plain_create(raw) { continue }
-        let has_bad_overwrite = is_create && raw.get_view("overwrite").is_some() &&
-            (raw.get("overwrite") ?? .Null).as_bool().is_none()
-        if has_bad_overwrite {
+        if has_malformed_overwrite(raw) {
             retry_overrides.insert(idx, pin_conflict_sentinel(raw))
             retry_conflicts.insert(idx, .OverwriteGuard)
             continue
@@ -1227,6 +1249,7 @@ struct PlannedGroup {
     file_retries: Map<u64, std.json.Value>,
     file_conflicts: Map<u64, RetryConflict>,
     file_modified: bool = false,
+    orig_hints: Vec<(u64, Option<Near>)> = [],
 }
 
 fn merge_planned_groups(move planned: Vec<PlannedGroup>, skipped_changes: Set<u64>,
@@ -1493,8 +1516,12 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
         for idx in g.edits { group_edits.push(idx) }
         for idx in g.extra_failed { group_edits.push(idx) }
     }
+    let orig_hints: Vec<(u64, Option<Near>)> = []
     if opt.partial && !remove {
         if !(std.bytes.cmp(src, bytes) is .Equal) {
+            for m in missed {
+                if m.err_pos < errors.len() { orig_hints.push((m.err_pos, errors[m.err_pos].near.clone())) }
+            }
             refresh_hints(bytes, g.file.path, missed, mut errors)
         }
         let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
@@ -1538,10 +1565,45 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
                 result: move res, diff: move ldiff, hunks, added, removed, change_idx,
                 target: move target_info, group_edits: move group_edits,
                 file_retries: move file_retries,
-                file_conflicts: move file_conflicts, file_modified,
+                file_conflicts: move file_conflicts, file_modified, orig_hints: move orig_hints,
             })
         }
     } catch { r => { r.edit = rec_first; r.file = path; errors.push(move r) } }
+}
+
+/// Records a full partial-mode rollback after `commit_partial` fails: restores any pre-edit hints,
+/// preserves all pre-batch on-disk SHA-256 digests from rolled-back planned groups, and adds the
+/// primary commit error plus explicit `rolled_back` entries for every other non-failed edit.
+fn record_partial_commit_rollback(move commit_err: Refusal, move planned: Vec<PlannedGroup>,
+                                  items: Vec<BatchEntry>, resolved_file: Map<u64, str>, checked: u64,
+                                  mut unapplied_pre_shas: Map<u64, str>, mut errors: Vec<Refusal>) {
+    for p in move planned {
+        for (pos, near) in move p.orig_hints {
+            if pos < errors.len() { errors[pos].near = near }
+        }
+        if p.result.sha256_before != "" {
+            for idx in p.group_edits {
+                if !unapplied_pre_shas.contains(idx) {
+                    unapplied_pre_shas.insert(idx, p.result.sha256_before.clone())
+                }
+            }
+        }
+    }
+    let fail_edit = commit_err.edit
+    let fail_file = commit_err.file.clone()
+    let fail_msg = commit_err.message.clone()
+    let existing_failed = Set.new<u64>()
+    for e in errors { let _ = existing_failed.insert(e.edit) }
+    errors.push(move commit_err)
+    let _ = existing_failed.insert(fail_edit)
+    for idx in 0..checked {
+        if existing_failed.contains(idx) { continue }
+        let file = resolved_file.get(idx) ?? (if items[idx].edit is .Some(e) { e.file.clone() } else { "" })
+        let rb = Refusal.new("rolled_back", "rolled back because commit failed at edit $fail_edit ($fail_file): $fail_msg")
+        rb.edit = idx
+        rb.file = file
+        errors.push(move rb)
+    }
 }
 
 /// Runs a batch from raw JSON entries. Preserves all-or-nothing atomicity by default;
@@ -1638,7 +1700,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
         let dummy_counts = Map.new<u64, u64>()
         let dummy_skipped = Set.new<u64>()
         merge_planned_groups(move planned, Set.new<u64>(), mut dummy_skipped, mut tx, mut dummy_targets, mut dummy_overrides, mut dummy_conflicts, mut dummy_counts)
-        let out = finish(move tx, [], checked)?
+        let out = finish_with_files(move tx, [], checked, true)?
         note_claims(a, mut out)
         return out
     }
@@ -1648,22 +1710,36 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let at: u64 = 0
     let skipped_changes = Set.new<u64>()
     let skipped_edits = Set.new<u64>()
+    let commit_errors: Vec<Refusal> = []
+    let commit_failed: Option<Refusal> = .None
     if !tx.out.dry_run && !tx.changes.is_empty() {
-        try { commit_partial(mut tx.changes, mut at, mut skipped_changes, mut skipped_edits, mut errors)? } catch { r => {
-            r.file = tx.changes[at].file.rel.clone()
-            r.edit = tx.changes[at].first_edit
-            fail Rejected { errors: [move r], checked }
+        commit_failed = try {
+            commit_partial(mut tx.changes, mut at, mut skipped_changes, mut skipped_edits, mut commit_errors)?
+            .None
+        } catch { r => {
+            if at < tx.changes.len() {
+                r.file = tx.changes[at].file.rel.clone()
+                r.edit = tx.changes[at].first_edit
+            }
+            .Some(move r)
         } }
     }
     let retry_overrides = Map.new<u64, std.json.Value>()
     let retry_conflicts = Map.new<u64, RetryConflict>()
     let retry_touch_counts = Map.new<u64, u64>()
     let committed_targets: Vec<CommittedTarget> = []
-    merge_planned_groups(move planned, skipped_changes, mut skipped_edits, mut tx, mut committed_targets, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
-    for idx in retry_touch_counts.keys() {
-        if (retry_touch_counts.lookup(idx) ?? 0u64) > 1 {
-            retry_overrides.insert(idx, pin_conflict_sentinel(items[idx].raw))
-            retry_conflicts.insert(idx, .Ambiguous)
+    if commit_failed is .Some(commit_err) {
+        skipped_edits = Set.new<u64>()
+        record_partial_commit_rollback(move commit_err, move planned, items, resolved_file, checked,
+            mut unapplied_pre_shas, mut errors)
+    } else {
+        for ce in move commit_errors { errors.push(move ce) }
+        merge_planned_groups(move planned, skipped_changes, mut skipped_edits, mut tx, mut committed_targets, mut retry_overrides, mut retry_conflicts, mut retry_touch_counts)
+        for idx in retry_touch_counts.keys() {
+            if (retry_touch_counts.lookup(idx) ?? 0u64) > 1 {
+                retry_overrides.insert(idx, pin_conflict_sentinel(items[idx].raw))
+                retry_conflicts.insert(idx, .Ambiguous)
+            }
         }
     }
     for item in items {

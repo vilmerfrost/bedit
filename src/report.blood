@@ -111,7 +111,8 @@ fn report_partial_errors(o: Outcome) -> str {
 fn report_errors(r: Rejected, json: bool) -> str {
     if json {
         let errors = [error_json(e) for e in r.errors]
-        return "${std.json.encode(RejectedJson { ok: false, exit: r.exit(), checked: r.checked, failed: errors.len(), errors, ok_indices: r.ok_indices.clone(), failed_indices: r.failed_indices.clone() })}\n"
+        let failed = if r.failed_indices is .Some(bad) { bad.len() } else { errors.len() }
+        return "${std.json.encode(RejectedJson { ok: false, exit: r.exit(), checked: r.checked, failed, errors, ok_indices: r.ok_indices.clone(), failed_indices: r.failed_indices.clone() })}\n"
     }
     let out: str = ""
     for i in 0..std.num.min(r.errors.len(), MAX_SHOWN) {
