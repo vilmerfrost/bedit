@@ -3257,4 +3257,318 @@ priv fn partial_batch_midhash_rollback_regressions(mut c: Case) needs { std.sys.
     let _ = remove_quiet("${c.dir}/mh_a")
     let _ = remove_quiet("${c.dir}/mh_b")
     let _ = remove_quiet("${c.dir}/mh_c")
+    partial_batch_displaced_cleanup_regressions(mut c)?
+}
+
+/// Writes `data` at `offset` to an open OS descriptor `raw_fd` owned by the caller without taking
+/// close ownership of the descriptor.
+fn pwrite_raw_fd(raw_fd: i32, data: [u8], offset: u64, err_path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let tmp_fd = std.os.from_raw(raw_fd)
+    let res = try tmp_fd.borrow().pwrite(data, offset)
+    let _ = std.os.into_raw(move tmp_fd)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail std.sys.io_of(e.code, err_path),
+    }
+}
+
+/// Fault-injection layer: simulates an external writer holding an open descriptor (`raw_fd`) to file 0's
+/// original inode and calling `pwrite(ext, 0)` mid-batch (after file 0 has been exchanged and verified,
+/// right as `trigger_at` runs). When `preserve_mtime` is true, also restores `orig_mtime` on the
+/// displaced `.bedit-*` path to test same-size + preserved-mtime detection.
+layer OpenFdMidBatch(raw_fd: i32, dir: str, orig_id: Option<std.sys.FileId>,
+                     orig_mtime: std.time.Timestamp, ext: str, preserve_mtime: bool,
+                     trigger_at: u64, calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.exchange(from, to)?
+        if n == trigger_at {
+            pwrite_raw_fd(raw_fd, std.bytes.of_str(ext), 0, dir)?
+            if preserve_mtime {
+                for ent in std.sys.Fs.list(dir)? {
+                    if ent.name.starts_with(".bedit-") {
+                        let p = "$dir/${ent.name}"
+                        if (try std.sys.Fs.lstat(p)) is .Ok(st) && st.file_id() == orig_id {
+                            std.sys.Fs.set_times(p, .Omit, .At { value: orig_mtime })?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ..
+}
+
+/// Fault-injection layer: `.Linked` fallback (`ENOSYS` exchange) where an open descriptor (`raw_fd`) to
+/// file 0's original inode writes `ext` mid-batch after file 1's `rename`.
+layer OpenFdLinkedMidBatch(raw_fd: i32, ext: str, trigger_at: u64,
+                           calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let _ = from
+        fail std.sys.io_of(std.os.ENOSYS, to)
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.rename(from, to)?
+        if n == trigger_at {
+            pwrite_raw_fd(raw_fd, std.bytes.of_str(ext), 0, to)?
+        }
+    }
+    ..
+}
+
+/// Fault-injection layer: during multi-file `undo` withdrawal (`rename(target, temp)`), writes `ext`
+/// to an open descriptor (`raw_fd`) on file 0's displaced inode as file 1 is withdrawn.
+layer OpenFdWithdrawMidBatch(raw_fd: i32, ext: str, trigger_at: u64,
+                             calls: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let n = calls.fetch_add(1, .Relaxed)
+        std.sys.Fs.rename(from, to)?
+        if n == trigger_at {
+            pwrite_raw_fd(raw_fd, std.bytes.of_str(ext), 0, to)?
+        }
+    }
+    ..
+}
+
+/// Fault-injection layer: lets all `total_swaps` exchanges and post-exchange checks succeed, then
+/// fails cleanup's `ReadNonBlockNoFollow` open of `.bedit-*` at `fail_open_at` with `EACCES`.
+layer FailCleanupRead(fail_open_at: u64, opens: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let leaf = std.path.file_name(path) ?? ""
+        if (how is .ReadNonBlockNoFollow) && leaf.starts_with(".bedit-") && leaf.ends_with(".tmp") {
+            if opens.fetch_add(1, .Relaxed) == fail_open_at {
+                fail std.sys.io_of(std.os.EACCES, path)
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Fault-injection layer: after all `total_swaps` exchanges complete, intercepts `check_displaced`'s
+/// chunk-0 `read_at` on `orig_id`, sleeps briefly so `ctime` advances, and writes `ext_prefix` at
+/// offset 0 through `raw_fd` while restoring `orig_mtime`.
+layer MidReadCleanupPwrite(raw_fd: i32, dir: str, orig_id: Option<std.sys.FileId>,
+                           orig_mtime: std.time.Timestamp, ext_prefix: str, total_swaps: u64,
+                           swaps: std.sync.Atomic<u64>, fired: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.exchange(from, to)?
+        let _ = swaps.fetch_add(1, .Relaxed)
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if got > 0 && at == 0 && swaps.load(.Relaxed) >= total_swaps {
+            let st_f = try std.sys.Fs.stat_fd(fd)
+            if st_f is .Ok(f) && f.file_id() == orig_id && !fired.swap(true, .Relaxed) {
+                std.sys.Clock.sleep(std.time.millis(5))
+                pwrite_raw_fd(raw_fd, std.bytes.of_str(ext_prefix), 0, dir)?
+                for ent in std.sys.Fs.list(dir)? {
+                    if ent.name.starts_with(".bedit-") {
+                        let p = "$dir/${ent.name}"
+                        if (try std.sys.Fs.lstat(p)) is .Ok(st) && st.file_id() == orig_id {
+                            std.sys.Fs.set_times(p, .Omit, .At { value: orig_mtime })?
+                        }
+                    }
+                }
+            }
+        }
+        got
+    }
+    ..
+}
+
+/// Live subprocess open-fd repro (exact Cold Stress #14 scenario): holds a real OS `O_RDWR` descriptor
+/// on `a` while a 129-file batch (`a` + `f0..f127`) runs in `./bedit` (CLI atomic, CLI partial, or live
+/// stdio MCP atomic/partial), writes `"EXT"` through the open descriptor mid-batch while `f0..f127` are
+/// still being published, and verifies `nlink >= 1`, preserved file contains `"EXT"`, `a` has `"new"`,
+/// and the receipt reports `displaced_modified` with the exact recovery path.
+priv fn run_live_open_fd_cleanup_repro(mut c: Case, sub: str, partial: bool, use_mcp: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let work = "${c.dir}/$sub"
+    std.sys.Fs.make_dir_all(work)?
+    let filler = std.text.repeat("z", 32768)
+    let sib_old = "old\n$filler"
+    let tag = "live_open_fd sub=$sub partial=$partial mcp=$use_mcp"
+
+    let edits_buf = std.bytes.Bytes.new()
+    edits_buf.push_str("[{\"op\":\"replace\",\"file\":\"a\",\"old\":\"old\",\"new\":\"new\"}")
+    for i in 0..128u64 {
+        edits_buf.push_str(",{\"op\":\"replace\",\"file\":\"f$i\",\"old\":\"old\",\"new\":\"new\"}")
+    }
+    edits_buf.push_str("]")
+    let spec_str = edits_buf.to_str() ?? ""
+    let a_full = "$work/a"
+    let last_full = "$work/f127"
+
+    let verified = for _ in 0..6 {
+        for ent in std.sys.Fs.list(work)? {
+            if ent.name.starts_with(".bedit-") { let _ = remove_quiet("$work/${ent.name}") }
+        }
+        std.sys.Fs.write_atomic(a_full, "old")?
+        for i in 0..128u64 { std.sys.Fs.write_atomic("$work/f$i", sib_old)? }
+        let open_fd = std.sys.Fs.open(a_full, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move open_fd)
+        let orig_id = std.sys.Fs.stat_fd(open_fd)?.file_id()
+
+        let argv: Vec<str> = if use_mcp {
+            [c.exe.clone(), "mcp", "--root", "."]
+        } else if partial {
+            [c.exe.clone(), "batch", "-", "--partial", "--json"]
+        } else {
+            [c.exe.clone(), "batch", "-", "--json"]
+        }
+        let stdin_buf = std.bytes.Bytes.new()
+        if use_mcp {
+            let pf = if partial { "\"partial\":true," } else { "" }
+            stdin_buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pf}\"edits\":")
+            stdin_buf.push_str(spec_str)
+            stdin_buf.push_str("}}}\n")
+        } else {
+            stdin_buf.push_str(spec_str)
+        }
+        let cmd = std.sys.argv_command(argv)
+        cmd.cwd = work.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let werr: Option<std.sys.IoError> = try {
+            child.write_all(stdin_buf)?
+            child.close_stdin()
+            .None
+        } catch { e => .Some(e) }
+        if werr is .Some(e) { child.abort(); fail e }
+
+        let landed_mid_batch = for _ in 0..20000 {
+            if (std.sys.Fs.read_text(a_full) ?? "") == "new" {
+                let wrote = try { let _ = std.sys.Fs.write_at(open_fd, 0, std.bytes.of_str("EXT"))?; true } catch { std.sys.IoError { .. } => false }
+                if wrote && read_prefix(last_full, 3) == "old" { break true }
+                break false
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+        } else { false }
+        let o = child.close()?
+        if landed_mid_batch {
+            c.expect(o.status is .Code { code } && code == 0, "$tag exit: ${o.stdout} ${o.stderr}")
+            c.expect((std.sys.Fs.read_text(a_full) ?? "") == "new", "$tag a content")
+            let st_after = std.sys.Fs.stat_fd(open_fd)?
+            c.expect(st_after.nlink >= 1u64, "$tag open_fd nlink=${st_after.nlink}")
+            let kept_path: str = ""
+            let tmp_count: u64 = 0
+            for ent in std.sys.Fs.list(work)? {
+                if ent.name.starts_with(".bedit-") {
+                    tmp_count += 1
+                    kept_path = "$work/${ent.name}"
+                    c.expect(std.sys.Fs.lstat(kept_path)?.file_id() == orig_id, "$tag preserved file_id mismatch")
+                    c.expect((std.sys.Fs.read_text(kept_path) ?? "") == "EXT", "$tag preserved content")
+                    std.sys.Fs.remove(kept_path)?
+                }
+            }
+            c.expect(tmp_count == 1u64, "$tag expected 1 preserved tmp, got $tmp_count")
+            if use_mcp {
+                let out_s = o.stdout.trim()
+                let res = (std.json.Value.parse(out_s) ?? .Null).get("result") ?? .Null
+                let sc = res.get("structuredContent") ?? .Null
+                let warns = sc.get("warnings") ?? .Null
+                c.expect((res.get("isError") ?? .Null).as_bool() == Option.Some(false), "$tag mcp isError: $out_s")
+                c.expect(warns.len() == 1 && ((warns.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("displaced_modified"), "$tag mcp warnings: $out_s")
+                c.expect(out_s.contains(kept_path), "$tag mcp missing recovery path $kept_path: $out_s")
+            } else {
+                let j = std.json.Value.parse(o.stdout.trim()) ?? .Null
+                let warns = j.get("warnings") ?? .Null
+                c.expect((j.get("ok") ?? .Null).as_bool() == Option.Some(true), "$tag cli ok: ${o.stdout}")
+                c.expect(warns.len() == 1 && ((warns.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("displaced_modified"), "$tag cli warnings: ${o.stdout}")
+                c.expect(o.stdout.contains(kept_path), "$tag cli json missing recovery path: ${o.stdout}")
+                c.expect(o.stderr.contains("bedit: warning: a: Preserved displaced original") && o.stderr.contains(kept_path), "$tag cli stderr: ${o.stderr}")
+            }
+            break true
+        }
+    } else { false }
+    c.expect(verified, "$tag failed to hit mid-batch open-fd window")
+
+    // Uncontended live control: zero `.bedit-*.tmp` files left on disk and zero warnings.
+    for ent in std.sys.Fs.list(work)? {
+        if ent.name.starts_with(".bedit-") { let _ = remove_quiet("$work/${ent.name}") }
+    }
+    std.sys.Fs.write_atomic(a_full, "old")?
+    for i in 0..128u64 { std.sys.Fs.write_atomic("$work/f$i", "old")? }
+    let ctrl_argv: Vec<str> = if use_mcp {
+        [c.exe.clone(), "mcp", "--root", "."]
+    } else if partial {
+        [c.exe.clone(), "batch", "-", "--partial", "--json"]
+    } else {
+        [c.exe.clone(), "batch", "-", "--json"]
+    }
+    let ctrl_in = std.bytes.Bytes.new()
+    if use_mcp {
+        let pf = if partial { "\"partial\":true," } else { "" }
+        ctrl_in.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pf}\"edits\":")
+        ctrl_in.push_str(spec_str)
+        ctrl_in.push_str("}}}\n")
+    } else {
+        ctrl_in.push_str(spec_str)
+    }
+    let ctrl_cmd = std.sys.argv_command(ctrl_argv)
+    ctrl_cmd.cwd = work.clone()
+    ctrl_cmd.env = .Some(["PATH=/usr/bin:/bin", "BLOODTOOLS_TELEMETRY=0"])
+    let ctrl_child = std.sys.spawn_io(ctrl_cmd, std.sys.SpawnOptions.piped())?
+    let cwerr: Option<std.sys.IoError> = try {
+        ctrl_child.write_all(ctrl_in)?
+        ctrl_child.close_stdin()
+        .None
+    } catch { e => .Some(e) }
+    if cwerr is .Some(e) { ctrl_child.abort(); fail e }
+    let ctrl_o = ctrl_child.close()?
+    c.expect(ctrl_o.status is .Code { code } && code == 0, "$tag ctrl exit")
+    c.expect(!ctrl_o.stdout.contains("displaced_modified") && ctrl_o.stderr == "", "$tag ctrl unexpected warning: ${ctrl_o.stdout} ${ctrl_o.stderr}")
+    for ent in std.sys.Fs.list(work)? {
+        c.expect(!ent.name.starts_with(".bedit-"), "$tag ctrl leftover tmp: ${ent.name}")
+        let _ = remove_quiet("$work/${ent.name}")
+    }
+    std.os.rmdir(work) ?? ()
+}
+
+/// Check 59 Cold Stress #14 regressions (atomic + partial, CLI + live stdio MCP):
+/// 37) Before unlinking a displaced original on successful commit cleanup, verify its pre-exchange
+///     snapshot (`before_sha256`, size, mode, mtime, and `ctime` stability). Externally modified or
+///     unreadable displaced originals (including via an already-open descriptor mid-batch) are NEVER
+///     unlinked: preserved on disk (`nlink >= 1`) with `displaced_modified` warning naming the path.
+priv fn partial_batch_displaced_cleanup_regressions(mut c: Case) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let a = Access.open([c.dir.clone()], true) ?? { c.expect(false, "dc access"); return }
+    let spec = r#"[{"op":"replace","file":"dc_a","old":"old","new":"new"},{"op":"replace","file":"dc_b","old":"old","new":"new"}]"#
+
+    // 37a. Deterministic open-fd mid-batch write (regular + preserved-mtime) across atomic & partial, CLI & MCP.
+    for (partial, preserve_mtime) in [(false, false), (true, false), (false, true), (true, true)] {
+        c.put("dc_a", "old")?
+        c.put("dc_b", "old")?
+        let open_fd = std.sys.Fs.open("${c.dir}/dc_a", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move open_fd)
+        let st0 = std.sys.Fs.stat_fd(open_fd)?
+        let out_opt: Option<Outcome> = provide { OpenFdMidBatch(open_fd.borrow().raw_fd(), c.dir.clone(), st0.file_id(), st0.modified, "EXT", preserve_mtime, 1, std.sync.Atomic.new(0u64)) } {
+            try { .Some(execute_batch(a, parse_batch_items(spec) ?? [], Options { partial })?) } catch { Rejected { .. } => .None }
+        }
+        let .Some(out) = out_opt else { c.expect(false, "dc cli failed partial=$partial pm=$preserve_mtime"); return }
+        c.expect(out.ok && out.warnings.len() == 1 && out.warnings[0].code == "displaced_modified", "dc cli warning partial=$partial pm=$preserve_mtime")
+        c.expect(out.warnings[0].file == "dc_a" && out.warnings[0].message.contains(".bedit-"), "dc cli warn msg")
+        c.expect(report_cleanup_warnings(out).contains("bedit: warning: dc_a: Preserved displaced original"), "dc cli stderr warn")
+        c.same("dc_a", "new")?
+        c.same("dc_b", "new")?
+        c.expect(std.sys.Fs.stat_fd(open_fd)?.nlink >= 1u64, "dc cli open_fd nlink")
+        let kept_n: u64 = 0
+        for ent in std.sys.Fs.list(c.dir)? {
+            if ent.name.starts_with(".bedit-") {
+                kept_n += 1
+                c.same(ent.name, "EXT")?
+                std.sys.Fs.remove("${c.dir}/${ent.name}")?
+            }
+        }
+        c.expect(kept_n == 1u64, "dc cli kept_n=$kept_n")
+    }
+    let _ = remove_quiet("${c.dir}/dc_a")
+    let _ = remove_quiet("${c.dir}/dc_b")
+
+    // 37b. Live subprocess open-fd repro (a + f0..f127) across CLI atomic, CLI partial, and live stdio MCP.
+    run_live_open_fd_cleanup_repro(mut c, "dc_cli_atom", false, false)?
+    run_live_open_fd_cleanup_repro(mut c, "dc_cli_part", true, false)?
+    run_live_open_fd_cleanup_repro(mut c, "dc_mcp_atom", false, true)?
+    run_live_open_fd_cleanup_repro(mut c, "dc_mcp_part", true, true)?
 }

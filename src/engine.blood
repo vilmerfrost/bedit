@@ -127,12 +127,12 @@ priv fn record(mut tx: Transaction, move g: Group, lines: Lines, move bytes: Vec
         file: g.file.rel.clone(), root: g.file.root.clone(), mode: if g.fresh { 384u16 } else { g.file.stat.mode & 4095 },
         edits: g.edits.len(), added: t.added, removed: t.removed, lines_added: t.added, lines_removed: t.removed,
         lines: at, hunks: detail.hunks, inverse: detail.inverse, symbols: names,
-        sha256: after.clone(), current_sha256: if opt.dry { before.clone() } else { "" }, sha256_before: before, sha256_after: after,
+        sha256: after.clone(), current_sha256: if opt.dry { before.clone() } else { "" }, sha256_before: before.clone(), sha256_after: after,
         created: if create { .Some(g.fresh) } else { .None }, deleted: remove,
     })
     if !opt.dry && (g.fresh || remove || t.hunks > 0) {
         let Group { file, edits, fresh, parents, .. } = move g
-        tx.changes.push(Change { file, bytes, first_edit: edits[0], fresh, strict: create || remove, remove, parents })
+        tx.changes.push(Change { file, bytes, before_sha256: before, first_edit: edits[0], fresh, strict: create || remove, remove, parents })
     }
 }
 

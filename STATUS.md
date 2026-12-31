@@ -14,7 +14,7 @@
 
 ## Gate
 
-The same commands on macOS arm64 and Linux x86_64: 145 unit tests, 59 torture checks, no findings from `blood lint`, `bsynth` or
+The same commands on macOS arm64 and Linux x86_64: 148 unit tests, 59 torture checks, no findings from `blood lint`, `bsynth` or
 `blint`. [AGENTS.md](AGENTS.md) lists them.
 
 ## Known limits
@@ -25,3 +25,4 @@ The same commands on macOS arm64 and Linux x86_64: 145 unit tests, 59 torture ch
   are parsed on each call.
 - `split-string` refuses strings that hold code, such as f-strings with fields.
 - `move-block` does not update imports or callers.
+- Post-commit cleanup verifies displaced originals before unlinking and preserves modified or unreadable ones on disk with a `displaced_modified` warning; writes arriving through an already-open descriptor *after* cleanup has already unlinked a displaced inode cannot be observed retroactively (an inherent POSIX limit).

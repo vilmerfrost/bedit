@@ -4,7 +4,7 @@ namespace bedit
 // changes. Then each pair of names is exchanged in one step, which keeps the original under the other name
 // until the end: it proves that nobody changed the file meanwhile, and it is what a rollback puts back.
 
-pub struct Change { file: Loaded, bytes: Vec<u8>, first_edit: u64 = 0, fresh: bool = false, strict: bool = false, remove: bool = false, parents: Option<Destination> = .None }
+pub struct Change { file: Loaded, bytes: Vec<u8>, before_sha256: str = "", first_edit: u64 = 0, fresh: bool = false, strict: bool = false, remove: bool = false, parents: Option<Destination> = .None }
 
 /// Nanoseconds to wait for another `bedit` in the same folder.
 const LOCK_WAIT: u64 = 10_000_000_000
@@ -17,6 +17,7 @@ struct Staged {
     /// Holds the new version, then the original.
     temp: str,
     old: std.sys.Stat, new: std.sys.Stat, stage: Stage = .Written,
+    displaced_changed: std.time.Timestamp = std.time.Timestamp { ns: 0 },
 }
 
 /// An open folder and a path that leads to it by identity. Swapping a folder for a link leads nobody astray.
@@ -113,7 +114,9 @@ fn withdraw(f: Folder, mut s: Staged, file: Loaded) needs { std.sys.Fs } fails {
     if !single_file(target, s.old) || !is_original(target, s, file) { fail Refusal.new("changed", "the created file changed") }
     try { std.sys.Fs.rename(target, temp)? } catch { e => fail disk("cannot undo creation", e) }
     s.stage = .Removed
-    if !single_file(temp, s.old) || !is_original(temp, s, file) { fail Refusal.new("changed", "the created file changed during undo") }
+    let .Some(ct) = verify_displaced_original(temp, s, file) else { fail Refusal.new("changed", "the created file changed during undo") }
+    if !single_file(temp, s.old) { fail Refusal.new("changed", "the created file changed during undo") }
+    s.displaced_changed = ct
 }
 
 const MODE_BITS: u16 = 4095 // 0o7777
@@ -150,6 +153,42 @@ fn is_original(path: str, s: Staged, file: Loaded) -> bool needs { std.sys.Fs } 
 fn original_bytes(path: str, file: Loaded) -> bool needs { std.sys.Fs } {
     let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch { std.sys.IoError { .. } => return false }
     std.bytes.cmp(now, file.bytes) is .Equal
+}
+
+/// Verifies that a just-displaced original at `path` matches `file` byte-for-byte with stable
+/// `ctime` across the read, returning its post-displacement `ctime` for cleanup verification.
+fn verify_displaced_original(path: str, s: Staged, file: Loaded) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let before = std.sys.Fs.lstat(path) ?? return .None
+    if !(before.kind is .File) || !same_content(before, s.old) { return .None }
+    if !original_bytes(path, file) { return .None }
+    let after = std.sys.Fs.lstat(path) ?? return .None
+    if !(after.kind is .File) || !same_content(after, s.old) || after.changed != before.changed { return .None }
+    .Some(after.changed)
+}
+
+@derive(Copy, Eq)
+enum DisplacedState { Unchanged, Missing, Modified }
+
+/// Verifies that a displaced original at `path` still matches its pre-exchange snapshot
+/// (`st`, `displaced_changed`, `expected_len`, `expected_hash`), checking `ctime` stability across
+/// the bounded no-follow read so concurrent open-fd writes (including mid-read `pwrite`+`futimens`)
+/// are caught before unlinking.
+fn check_displaced(path: str, st: std.sys.Stat, displaced_changed: std.time.Timestamp,
+                   expected_len: u64, expected_hash: str) -> DisplacedState needs { std.sys.Fs } {
+    let before = try { std.sys.Fs.lstat(path)? } catch {
+        e => return if e.kind is .NotFound { .Missing } else { .Modified },
+    }
+    if !(before.kind is .File) || !same_content(before, st) { return .Modified }
+    if displaced_changed.ns != 0 && before.changed != displaced_changed { return .Modified }
+    let now = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)? } catch {
+        e => return if e.kind is .NotFound { .Missing } else { .Modified },
+    }
+    if now.len() != expected_len || digest(now) != expected_hash { return .Modified }
+    let after = try { std.sys.Fs.lstat(path)? } catch {
+        e => return if e.kind is .NotFound { .Missing } else { .Modified },
+    }
+    if !(after.kind is .File) || !same_content(after, st) || after.changed != before.changed { return .Modified }
+    .Unchanged
 }
 
 fn write_new(f: Folder, temp: str, c: Change) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
@@ -210,7 +249,9 @@ fn swap_in(f: Folder, mut s: Staged, file: Loaded, strict: bool) needs { std.sys
     }
     if exchanged {
         s.stage = .Exchanged
-        if !is_original(temp, s, file) || (strict && !single_file(temp, s.old)) { fail Refusal.new("changed", changed) }
+        let .Some(ct) = verify_displaced_original(temp, s, file) else { fail Refusal.new("changed", changed) }
+        if strict && !single_file(temp, s.old) { fail Refusal.new("changed", changed) }
+        s.displaced_changed = ct
         return
     }
     // A file system without an exchange: a second name keeps the original, then a rename replaces the first.
@@ -224,7 +265,8 @@ fn swap_in(f: Folder, mut s: Staged, file: Loaded, strict: bool) needs { std.sys
         std.sys.IoError { path: _, kind } => fail Refusal.new("io", "cannot replace the file: ${kind.message()}"),
         _ => ?,
     }
-    if !is_original(kept, s, file) { fail Refusal.new("changed", changed) }
+    let .Some(ct) = verify_displaced_original(kept, s, file) else { fail Refusal.new("changed", changed) }
+    s.displaced_changed = ct
 }
 
 fn remove_quiet(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { path: _, kind } => kind is .NotFound } }
@@ -443,16 +485,36 @@ fn undo(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, changes: Vec<Ch
     }
 }
 
-/// Removes post-commit staging/displaced-original temp files, recording a non-blocking warning
-/// whenever an unlink fails so committed leftover `.tmp` files are never dropped silently.
-fn cleanup_staged(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, mut warnings: Vec<Warning>) needs { std.sys.Fs } {
+/// Removes post-commit staging/displaced-original temp files, verifying displaced originals against
+/// their pre-exchange snapshot before unlinking so concurrent external writes through open
+/// descriptors are preserved on disk and surfaced as non-blocking warnings.
+fn cleanup_staged(held: Vec<Folder>, slots: Vec<u64>, staged: Vec<Staged>, changes: Vec<Change>, mut warnings: Vec<Warning>) needs { std.sys.Fs } {
     for i in 0..staged.len() {
         let s = staged[i]
         if s.stage is .Skipped { continue }
         let suffix = if s.stage is .Linked { ".old" } else { "" }
         let pinned = "${held[slots[i]].path}/${s.temp}$suffix"
+        let leftover = "${s.dir}/${s.temp}$suffix"
+        if s.stage is .Exchanged | .Linked | .Removed {
+            let expected_hash = if changes[i].before_sha256 != "" {
+                changes[i].before_sha256.clone()
+            } else {
+                digest(changes[i].file.bytes)
+            }
+            match check_displaced(pinned, s.old, s.displaced_changed, changes[i].file.bytes.len(), expected_hash) {
+                .Missing => continue,
+                .Modified => {
+                    warnings.push(Warning {
+                        code: "displaced_modified",
+                        message: "Preserved displaced original (modified or unreadable during commit): $leftover",
+                        file: s.shown.clone(),
+                    })
+                    continue
+                },
+                .Unchanged => {},
+            }
+        }
         if !remove_quiet(pinned) {
-            let leftover = "${s.dir}/${s.temp}$suffix"
             let what = if s.stage is .Published { "Leftover staging link" } else { "Leftover displaced original" }
             warnings.push(Warning {
                 code: "cleanup_failed",
@@ -497,7 +559,7 @@ fn commit_with_warnings(mut changes: Vec<Change>, mut at: u64, mut warnings: Vec
             else { swap_in(held[k], mut staged[i], changes[i].file, strict)? }
         }
     } catch { e => { let nr = Map.new<u64, str>(); undo(held, slots, staged, changes, mut e, mut nr, true); fail e } }
-    cleanup_staged(held, slots, staged, mut warnings)
+    cleanup_staged(held, slots, staged, changes, mut warnings)
 }
 
 fn commit_all(mut changes: Vec<Change>, mut at: u64, mut warnings: Vec<Warning>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Refusal } {
@@ -613,7 +675,7 @@ fn commit_partial(mut changes: Vec<Change>, mut at: u64,
             }
         }
     } catch { e => { undo(held, slots, staged, changes, mut e, mut not_restored, false); if not_restored.contains(at) { e.code = "not_restored" }; fail e } }
-    cleanup_staged(held, slots, staged, mut warnings)
+    cleanup_staged(held, slots, staged, changes, mut warnings)
     if !skipped.is_empty() && !made.is_empty() {
         for back in 1..=made.len() {
             let item = made[made.len() - back]

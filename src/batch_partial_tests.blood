@@ -4206,3 +4206,240 @@ test "rollback pre-check ctime guard catches mid-read pwrite preserving mtime" {
         for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
     }
 }
+
+test "successful commit preserves externally modified displaced original via open fd across atomic, partial and MCP" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-displaced-openfd")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let spec = r#"[{"op":"replace","file":"a","old":"old","new":"new"},{"op":"replace","file":"b","old":"old","new":"new"}]"#
+
+        // 1. Uncontended control (atomic & partial): zero warnings, zero leftover `.bedit-*.tmp`.
+        for partial in [false, true] {
+            std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+            let clean = execute_batch(a, parse_batch_items(spec)?, Options { partial })?
+            assert clean.ok && clean.warnings.is_empty()
+            assert !report(clean, true).contains("\"warnings\"")
+            assert report_cleanup_warnings(clean) == ""
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "new" && std.sys.Fs.read_text(tmp.join("b")?)? == "new"
+            for ent in std.sys.Fs.list(tmp.path())? { assert !ent.name.starts_with(".bedit-") }
+        }
+
+        // 2. Atomic & partial CLI with open fd writing "EXT" to `a`'s displaced original mid-batch.
+        for partial in [false, true] {
+            std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+            let open_fd = std.sys.Fs.open(tmp.join("a")?, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move open_fd)
+            let st0 = std.sys.Fs.stat_fd(open_fd)?
+            let out = provide { OpenFdMidBatch(open_fd.borrow().raw_fd(), tmp.path().clone(), st0.file_id(), st0.modified, "EXT", false, 1, std.sync.Atomic.new(0u64)) } {
+                execute_batch(a, parse_batch_items(spec)?, Options { partial })?
+            }
+            assert out.ok && out.warnings.len() == 1
+            assert out.warnings[0].code == "displaced_modified" && out.warnings[0].file == "a"
+            assert out.warnings[0].message.contains("Preserved displaced original (modified or unreadable during commit):")
+            let json_out = report(out, true)
+            assert json_out.contains("\"displaced_modified\"")
+            assert report(out, false).contains("note: a: Preserved displaced original")
+            assert report_cleanup_warnings(out).contains("bedit: warning: a: Preserved displaced original")
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "new" && std.sys.Fs.read_text(tmp.join("b")?)? == "new"
+            assert std.sys.Fs.stat_fd(open_fd)?.nlink >= 1u64
+            let kept_path: str = ""
+            let kept_n: u64 = 0
+            for ent in std.sys.Fs.list(tmp.path())? {
+                if ent.name.starts_with(".bedit-") {
+                    kept_n += 1
+                    kept_path = "${tmp.path()}/${ent.name}"
+                    assert std.sys.Fs.lstat(kept_path)?.file_id() == st0.file_id()
+                    assert std.sys.Fs.read_text(kept_path)? == "EXT"
+                }
+            }
+            assert kept_n == 1 && out.warnings[0].message.contains(kept_path)
+            // Receipt with displaced_modified warning remains valid for undo.
+            let undone = reverse_receipt(a, json_out, Options {})?
+            assert undone.ok && std.sys.Fs.read_text(tmp.join("a")?)? == "old"
+            std.sys.Fs.remove(kept_path)?
+        }
+
+        // 3. Partial batch with both a failed sibling edit AND an externally modified displaced original.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+        let mixed_spec = r#"[{"op":"replace","file":"a","old":"old","new":"new"},{"op":"replace","file":"b","old":"old","new":"new"},{"op":"replace","file":"b","old":"missing_txt","new":"z"}]"#
+        let mixed_fd = std.sys.Fs.open(tmp.join("a")?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move mixed_fd)
+        let mst0 = std.sys.Fs.stat_fd(mixed_fd)?
+        let mout = provide { OpenFdMidBatch(mixed_fd.borrow().raw_fd(), tmp.path().clone(), mst0.file_id(), mst0.modified, "EXT", false, 1, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(mixed_spec)?, Options { partial: true })?
+        }
+        assert !mout.ok && mout.applied == Option.Some(2u64) && mout.failed == Option.Some(1u64)
+        assert mout.warnings.len() == 1 && mout.warnings[0].code == "displaced_modified"
+        assert report_cleanup_warnings(mout).contains("bedit: warning: a: Preserved displaced original")
+        assert std.sys.Fs.stat_fd(mixed_fd)?.nlink >= 1u64
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "EXT"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+
+        // 4. MCP `bedit_batch` (atomic & partial): surfaces recovery path in structuredContent.warnings and content text.
+        for partial in [false, true] {
+            std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+            std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+            let mfd = std.sys.Fs.open(tmp.join("a")?, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move mfd)
+            let m_st = std.sys.Fs.stat_fd(mfd)?
+            let pf = if partial { "\"partial\":true," } else { "" }
+            let ans = provide { OpenFdMidBatch(mfd.borrow().raw_fd(), tmp.path().clone(), m_st.file_id(), m_st.modified, "EXT", false, 1, std.sync.Atomic.new(0u64)) } {
+                respond(a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{${pf}\"edits\":[{\"op\":\"replace\",\"file\":\"a\",\"old\":\"old\",\"new\":\"new\"},{\"op\":\"replace\",\"file\":\"b\",\"old\":\"old\",\"new\":\"new\"}]}}}")
+            }
+            assert !ans.failed
+            let sc = ((std.json.Value.parse(ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+            let warns = sc.get("warnings") ?? .Null
+            assert warns.len() == 1 && ((warns.at(0) ?? .Null).get("code") ?? .Null).as_str() == Option.Some("displaced_modified")
+            assert std.sys.Fs.read_text(tmp.join("a")?)? == "new"
+            assert std.sys.Fs.stat_fd(mfd)?.nlink >= 1u64
+            let kept = ""
+            for ent in std.sys.Fs.list(tmp.path())? {
+                if ent.name.starts_with(".bedit-") {
+                    kept = "${tmp.path()}/${ent.name}"
+                    assert std.sys.Fs.read_text(kept)? == "EXT"
+                    std.sys.Fs.remove(kept)?
+                }
+            }
+            assert kept != "" && ans.text.contains(kept)
+        }
+    }
+}
+
+test "successful commit preserves displaced original on preserved-mtime, unreadable, linked fallback and mid-read pwrite" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-displaced-edges")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let spec = r#"[{"op":"replace","file":"a","old":"old","new":"new"},{"op":"replace","file":"b","old":"old","new":"new"}]"#
+
+        // 1. Same-size + preserved-mtime `pwrite`+`futimens` via open fd mid-batch -> preserved on disk.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+        let fd1 = std.sys.Fs.open(tmp.join("a")?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd1)
+        let st1 = std.sys.Fs.stat_fd(fd1)?
+        let out1 = provide { OpenFdMidBatch(fd1.borrow().raw_fd(), tmp.path().clone(), st1.file_id(), st1.modified, "EXT", true, 1, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options {})?
+        }
+        assert out1.ok && out1.warnings.len() == 1 && out1.warnings[0].code == "displaced_modified"
+        assert std.sys.Fs.stat_fd(fd1)?.nlink >= 1u64
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "EXT"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+
+        // 2. Unreadable displaced original during cleanup (`EACCES`) -> fail-closed, NEVER unlinked.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+        let out2 = provide { FailCleanupRead(2, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options {})?
+        }
+        assert out2.ok && out2.warnings.len() == 1 && out2.warnings[0].code == "displaced_modified"
+        assert std.sys.Fs.read_text(tmp.join("a")?)? == "new"
+        let kept2: u64 = 0
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept2 += 1
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "old"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept2 == 1
+
+        // 3. `.Linked` fallback (`ENOSYS` exchange) with open-fd write mid-batch -> `.bedit-*.tmp.old` preserved.
+        std.sys.Fs.write_atomic(tmp.join("a")?, "old")?
+        std.sys.Fs.write_atomic(tmp.join("b")?, "old")?
+        let fd3 = std.sys.Fs.open(tmp.join("a")?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd3)
+        let out3 = provide { OpenFdLinkedMidBatch(fd3.borrow().raw_fd(), "EXT", 1, std.sync.Atomic.new(0u64)) } {
+            execute_batch(a, parse_batch_items(spec)?, Options {})?
+        }
+        assert out3.ok && out3.warnings.len() == 1 && out3.warnings[0].code == "displaced_modified"
+        assert out3.warnings[0].message.contains(".old")
+        assert std.sys.Fs.stat_fd(fd3)?.nlink >= 1u64
+        let kept_old = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.ends_with(".old") {
+                kept_old = true
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "EXT"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            } else {
+                assert !ent.name.starts_with(".bedit-")
+            }
+        }
+        assert kept_old
+
+        // 4. Mid-read `pwrite`+`futimens` behind read cursor during cleanup on a 256 KiB displaced original.
+        let tail = std.text.repeat("q", 262144)
+        std.sys.Fs.write_atomic(tmp.join("big_a")?, "OLD$tail")?
+        std.sys.Fs.write_atomic(tmp.join("big_b")?, "one")?
+        let fd4 = std.sys.Fs.open(tmp.join("big_a")?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd4)
+        let st4 = std.sys.Fs.stat_fd(fd4)?
+        let big_spec = r#"[{"op":"replace","file":"big_a","old":"OLD","new":"NEW"},{"op":"replace","file":"big_b","old":"one","new":"two"}]"#
+        let fired4 = std.sync.Atomic.new(false)
+        let out4 = run_midread_cleanup_batch(a, big_spec, fd4.borrow().raw_fd(), tmp.path().clone(), st4.file_id(), st4.modified, fired4)?
+        assert fired4.load(.Relaxed)
+        assert out4.ok && out4.warnings.len() == 1 && out4.warnings[0].code == "displaced_modified"
+        assert read_prefix(tmp.join("big_a")?, 3) == "NEW"
+        assert std.sys.Fs.stat_fd(fd4)?.nlink >= 1u64
+        let kept4 = false
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept4 = true
+                assert read_prefix("${tmp.path()}/${ent.name}", 3) == "EXT"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept4
+    }
+}
+
+fn run_midread_cleanup_batch(a: Access, spec: str, raw_fd: i32, dir: str,
+                             orig_id: Option<std.sys.FileId>, orig_mtime: std.time.Timestamp,
+                             fired: std.sync.Atomic<bool>) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Rejected } {
+    provide { MidReadCleanupPwrite(raw_fd, dir, orig_id, orig_mtime, "EXT", 2, std.sync.Atomic.new(0u64), fired) } {
+        execute_batch(a, parse_batch_items(spec)?, Options {})?
+    }
+}
+
+test "undo withdrawal preserves externally modified displaced created file via open fd" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-withdraw-openfd")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let create_spec = r#"[{"op":"create","file":"c1","content":"old"},{"op":"create","file":"c2","content":"old"}]"#
+        let created = execute_batch(a, parse_batch_items(create_spec)?, Options {})?
+        assert created.ok
+        let receipt = std.json.encode(created)
+
+        let open_fd = std.sys.Fs.open(tmp.join("c1")?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move open_fd)
+        let undone = provide { OpenFdWithdrawMidBatch(open_fd.borrow().raw_fd(), "EXT", 1, std.sync.Atomic.new(0u64)) } {
+            reverse_receipt(a, receipt, Options {})?
+        }
+        assert undone.ok && !std.sys.Fs.exists(tmp.join("c1")?)? && !std.sys.Fs.exists(tmp.join("c2")?)?
+        assert undone.warnings.len() == 1 && undone.warnings[0].code == "displaced_modified" && undone.warnings[0].file == "c1"
+        assert std.sys.Fs.stat_fd(open_fd)?.nlink >= 1u64
+        let kept_n: u64 = 0
+        for ent in std.sys.Fs.list(tmp.path())? {
+            if ent.name.starts_with(".bedit-") {
+                kept_n += 1
+                assert std.sys.Fs.read_text("${tmp.path()}/${ent.name}")? == "EXT"
+                std.sys.Fs.remove("${tmp.path()}/${ent.name}")?
+            }
+        }
+        assert kept_n == 1
+    }
+}

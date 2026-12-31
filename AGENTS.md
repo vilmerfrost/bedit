@@ -69,7 +69,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 - **A create owns its path in a mixed transaction.** Fence every prefix, refuse links, pin each parent and lock the final folder. Publish an exclusive temporary file with a no-clobber link. Only an explicit overwrite may exchange an existing file.
 - **Per-call roots expire after one call.** Check both Git pointers and the common directory before accepting a linked worktree. Keep file paths below the selected root without links.
 - **Keep one handle per folder.** Lock in identity order and retain the handle through cleanup and rollback. Without lock support keep both byte checks.
-- **Always compare displaced bytes after exchange.** Only skip the earlier read under an exclusive lock with matching identity, size, mtime and known ctime. Linux can reuse inodes and timestamps.
+- **Always compare displaced bytes after exchange.** Only skip the earlier read under an exclusive lock with matching identity, size, mtime and known ctime. Linux can reuse inodes and timestamps. Before unlinking a displaced original on successful commit cleanup, re-verify its pre-exchange snapshot (SHA-256, size, mode, mtime and `ctime` stability across the read); preserve modified or unreadable displaced originals on disk with a `displaced_modified` warning naming the `.bedit-*.tmp` path (writes arriving *after* unlink cannot be observed retroactively under POSIX).
 - Telemetry labels are constants (`telemetry_command`, `tool_label`), never a word from outside.
 - **A new command is a row in `request.blood`**, never a list of flags of its own. A test compares flags, fields and schemas, and check 57 compares the bytes that CLI and MCP write.
 - **Plans never write.** `rename-symbol`, `propagate-param` and `move-block` give byte ranges bound to the full hash of each file (`Op.Spans`) to `execute`.
@@ -90,7 +90,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 145/145
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 148/148
 blood build --release -o ./bedit && ./bedit torture-check --all    # 59/59, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings

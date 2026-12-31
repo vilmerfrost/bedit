@@ -432,8 +432,11 @@ A mixed batch stages creates alongside existing files. Publication starts only a
    pre-exchange read to be skipped. Without a lock, compare the original bytes and permission bits before exchange too.
 4. Exchange the names with `renameatx_np` or `renameat2`. Always verify the displaced file byte for byte
    and by permission bits, even when its metadata matched. A mismatch triggers rollback.
-5. On success remove staging names; if removal of a displaced original `.bedit-*.tmp` fails, commit still
-   succeeds and reports a `cleanup_failed` warning in JSON `warnings` and on stderr. On failure roll back
+5. On success verify each displaced original against its pre-exchange snapshot (identity, size, mode, mtime, SHA-256 and `ctime`
+   stability across the read) before removing staging names: if a displaced original was modified (for example through an open
+   descriptor) or cannot be verified, `bedit` preserves it on disk and reports a `displaced_modified` warning naming the
+   `.bedit-*.tmp` recovery path in JSON `warnings`, text output, MCP receipts and CLI stderr. If removing an unchanged staging
+   name fails, commit still succeeds and reports a `cleanup_failed` warning in JSON `warnings` and on stderr. On failure roll back
    in reverse order, restoring unmodified files (including published new files) and reporting `not_restored`
    if an external write, permission change, or disk fault intervenes.
 
@@ -445,6 +448,8 @@ moment in which another writer's new file could be replaced.
 - Readers can see some files of a batch new and others old for the moment between two exchanges.
 - `SIGKILL` or a power cut in that moment can leave a batch half done, with the originals in `.bedit-*.tmp`. `bedit` does not
   call `fsync`.
+- Writes arriving through an already-open descriptor *after* post-commit cleanup has already unlinked a displaced inode cannot be
+  observed retroactively (an inherent POSIX limit).
 - The new file belongs to you. Mode bits are kept; ownership by someone else, extended attributes and ACLs are not.
 - Files over 32 MiB are refused. Only `create`, `move-block --create` and `scratch` can add a file.
 - `rename-symbol` and `propagate-param` read code without types. Run your compiler or tests after them.
@@ -497,7 +502,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (145 tests), then `./bedit torture-check --all` (59 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (148 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

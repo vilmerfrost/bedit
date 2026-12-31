@@ -96,7 +96,7 @@ fn report(o: Outcome, json: bool) -> str {
 fn report_cleanup_warnings(o: Outcome) -> str {
     let out: str = ""
     for w in o.warnings {
-        if w.code != "cleanup_failed" { continue }
+        if w.code != "cleanup_failed" && w.code != "displaced_modified" { continue }
         let at = if w.file != "" { "${w.file}: " } else { "" }
         out.push("bedit: warning: $at${w.message}\n")
     }

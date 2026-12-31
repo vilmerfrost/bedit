@@ -4,7 +4,7 @@
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines
    or less, writes in `commit.blood` only.
 3. **Doubt is a refusal.** A near match is a hint, never an edit.
-4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`145/145`), a release build, `./bedit torture-check --all` (`59/59`), then
+4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`148/148`), a release build, `./bedit torture-check --all` (`59/59`), then
    `bsynth scan --repo . --json` and `blint check --repo .` with `--pack blood` and `--pack docs`. No findings. On macOS and on Linux.
 5. [README.md](README.md), [STATUS.md](STATUS.md) and the help text change with the behavior, in the same commit.
 6. `create` and `bedit_create` reject links and fence every parent. Use exclusive staging and no-clobber publication by default.
@@ -15,7 +15,7 @@
 
 9. `bedit_batch` and CLI `batch` mix creates with edits and remain all-or-nothing by default (reporting `ok_indices` and `failed_indices` on failure). Use `--partial` / `--continue-on-error` (MCP `partial: true`) to apply valid non-overlapping edits and emit `retry_spec` for failed entries only; commit-time rollbacks report `rolled_back` (exit 2) for restored edits and `not_restored` (exit 5) for any already-modified file rollback could not restore, without mislabeling unexchanged staging files as originals. A create owns one path. Use `rename` directly or in a batch. Preview lexical renames and review all target files for scope conflicts.
     For a whole repository use `rename-symbol` and read its `risky:` lines.
-10. Reuse locked folders until cleanup. Always verify displaced bytes after exchange. Line hashes only filter unequal lines.
+10. Reuse locked folders until cleanup. Always verify displaced bytes after exchange, and re-verify displaced originals (SHA-256, size, mode, mtime and `ctime` stability) before unlinking on commit cleanup, preserving modified or unreadable ones on disk with a `displaced_modified` warning (writes arriving *after* unlink cannot be observed retroactively under POSIX). Line hashes only filter unequal lines.
 11. A new command is a row in `request.blood`. Flags, help, MCP schemas and batch fields come from there. Plans never write: they give hash-bound ranges to `execute`.
 12. `rename-symbol` and `propagate-param` refuse uncertain places by default. An index snapshot is a shortcut, never the list of files to search.
 13. `scratch` touches a file only when its handle, path hash and SHA-256 agree. `clean` also needs an expired handle.
