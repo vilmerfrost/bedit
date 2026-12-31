@@ -1800,4 +1800,108 @@ priv fn partial_batch_path_conflict_group_guards(mut c: Case) needs { std.sys.Fs
     c.put("cs5_db", "unrelated\n")?
     let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs5_db_retry.json", "--partial", "--json"])?
     c.same("cs5_db", "unrelated\n")?
+
+    partial_batch_universal_preimage_guards(mut c)?
+}
+
+/// Check 59 Cold Stress #6 regressions (CLI + MCP):
+/// 22) Universal pre-image SHA-256 / conflict sentinel pinning on EVERY failed entry in `retry_spec`
+///     (existing file out-of-range `lines` pins pre-image SHA-256, blocking external edits with exit 4
+///     while allowing clean repaired retries; absent target `create q/f` + `lines q/f` and missing-dir
+///     `create overwrite:true` pin `CONFLICT_SENTINEL_SHA`, preserving externally created files with
+///     `ok_indices: []` and byte-identical `--dry-run --partial` == live `--partial` across CLI & MCP).
+priv fn partial_batch_universal_preimage_guards(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // 22a. Exact Astra Stress #6 Blocker 1 (CLI): existing file `cs6_a` ("one\n"), lines 2..2 fails -> pins pre-image SHA.
+    let orig = "one\n"
+    let pre = digest(orig)
+    let ext = "one\nexternal\n"
+    c.put("cs6_a", orig)?
+    c.put("cs6_b1.json", r#"[{"op":"lines","file":"cs6_a","start":2,"end":2,"new":"mine"}]"#)?
+    let d1 = c.want(2, pre, ["batch", "cs6_b1.json", "--partial", "--dry-run", "--json"])?
+    let l1 = c.want(2, pre, ["batch", "cs6_b1.json", "--partial", "--json"])?
+    let d1_v = std.json.Value.parse(d1.out) ?? .Null
+    let l1_v = std.json.Value.parse(l1.out) ?? .Null
+    let r1 = l1_v.get("retry_spec") ?? .Null
+    c.expect((d1_v.get("retry_spec") ?? .Null).encode() == r1.encode(), "cs6 b1 dry==live")
+    c.expect(((r1.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(pre.clone()), "cs6 b1 pre sha")
+    c.put("cs6_a", ext)?
+    c.put("cs6_b1_retry.json", r1.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs6_b1_retry.json", "--partial", "--json"])?
+    c.same("cs6_a", ext)?
+    // Positive control: unchanged file + fixed start:1, end:1 succeeds cleanly.
+    c.put("cs6_a", orig)?
+    c.put("cs6_b1_fixed.json", r1.encode().replace("\"start\":2,\"end\":2", "\"start\":1,\"end\":1"))?
+    let _ = c.want(0, "", ["batch", "cs6_b1_fixed.json", "--partial", "--json"])?
+    c.same("cs6_a", "mine\n")?
+
+    // 22b. Exact Astra Stress #6 Blocker 1 via live MCP bedit_batch (dry == live, external blocked, positive control ok).
+    c.put("m/cs6_a", orig)?
+    let mb1_frames = std.text.join([
+        rpc_call(75, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"lines","file":"cs6_a","start":2,"end":2,"new":"mine"}]}"#),
+        rpc_call(76, "bedit_batch", r#"{"partial":true,"edits":[{"op":"lines","file":"cs6_a","start":2,"end":2,"new":"mine"}]}"#),
+    ], "\n")
+    let mb1_rows = mcp_calls(c, "m", mb1_frames)?
+    c.expect(mb1_rows.len() == 2, "cs6 mcp b1 count")
+    if c.wrong != "" { return }
+    let mb1_dry_sc = ((std.json.Value.parse(mb1_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mb1_live_sc = ((std.json.Value.parse(mb1_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mb1_retry = mb1_live_sc.get("retry_spec") ?? .Null
+    c.expect((mb1_dry_sc.get("retry_spec") ?? .Null).encode() == mb1_retry.encode(), "cs6 mcp b1 dry==live")
+    c.expect(((mb1_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(pre.clone()), "cs6 mcp b1 pre sha")
+    c.put("m/cs6_a", ext)?
+    let mb1_ext = mcp_calls(c, "m", rpc_call(77, "bedit_batch", "{\"partial\":true,\"edits\":${mb1_retry.encode()}}"))?
+    c.expect(mb1_ext.len() == 1 && mb1_ext[0].contains("sha256_mismatch") && mb1_ext[0].contains("\"ok_indices\":[]"), "cs6 mcp b1 ext")
+    c.same("m/cs6_a", ext)?
+    c.put("m/cs6_a", orig)?
+    let mb1_ok = mcp_calls(c, "m", rpc_call(78, "bedit_batch", "{\"partial\":true,\"edits\":${mb1_retry.encode().replace("\"start\":2,\"end\":2", "\"start\":1,\"end\":1")}}"))?
+    c.expect(mb1_ok.len() == 1 && mb1_ok[0].contains("\"isError\":false"), "cs6 mcp b1 ok")
+    c.same("m/cs6_a", "mine\n")?
+
+    // 22c. Exact Astra Stress #6 Blocker 2 (CLI): create "cs6_q/f" + lines "cs6_q/f" when dir missing.
+    c.put("cs6_b2.json", r#"[{"op":"create","file":"cs6_q/f","content":"first"},{"op":"lines","file":"cs6_q/f","start":1,"end":1,"new":"mine"}]"#)?
+    let d2 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs6_b2.json", "--partial", "--dry-run", "--json"])?
+    let l2 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs6_b2.json", "--partial", "--json"])?
+    let d2_v = std.json.Value.parse(d2.out) ?? .Null
+    let l2_v = std.json.Value.parse(l2.out) ?? .Null
+    let r2 = l2_v.get("retry_spec") ?? .Null
+    c.expect((d2_v.get("retry_spec") ?? .Null).encode() == r2.encode(), "cs6 b2 dry==live")
+    c.expect(r2.len() == 2 && ((r2.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs6 b2 sentinel")
+    std.sys.Fs.make_dir_all("${c.dir}/cs6_q")?
+    c.put("cs6_q/f", "external\n")?
+    c.put("cs6_b2_retry.json", r2.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs6_b2_retry.json", "--partial", "--json"])?
+    c.same("cs6_q/f", "external\n")?
+
+    // 22d. Exact Astra Stress #6 Blocker 2 via live MCP bedit_batch + missing-dir overwrite:true create.
+    let mb2_frames = std.text.join([
+        rpc_call(79, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"cs6_mq/f","content":"first"},{"op":"lines","file":"cs6_mq/f","start":1,"end":1,"new":"mine"}]}"#),
+        rpc_call(80, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"cs6_mq/f","content":"first"},{"op":"lines","file":"cs6_mq/f","start":1,"end":1,"new":"mine"}]}"#),
+    ], "\n")
+    let mb2_rows = mcp_calls(c, "m", mb2_frames)?
+    c.expect(mb2_rows.len() == 2, "cs6 mcp b2 count")
+    if c.wrong != "" { return }
+    let mb2_dry_sc = ((std.json.Value.parse(mb2_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mb2_live_sc = ((std.json.Value.parse(mb2_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mb2_retry = mb2_live_sc.get("retry_spec") ?? .Null
+    c.expect((mb2_dry_sc.get("retry_spec") ?? .Null).encode() == mb2_retry.encode(), "cs6 mcp b2 dry==live")
+    c.expect(((mb2_retry.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs6 mcp b2 sentinel")
+    std.sys.Fs.make_dir_all("${c.dir}/m/cs6_mq")?
+    c.put("m/cs6_mq/f", "external\n")?
+    let mb2_rep = mcp_calls(c, "m", rpc_call(81, "bedit_batch", "{\"partial\":true,\"edits\":${mb2_retry.encode()}}"))?
+    c.expect(mb2_rep.len() == 1 && mb2_rep[0].contains("\"ok_indices\":[]"), "cs6 mcp b2 replay")
+    c.same("m/cs6_mq/f", "external\n")?
+
+    // 22e. Missing-dir `create "cs6_q2/f" overwrite:true` pins CONFLICT_SENTINEL_SHA (dry == live) and preserves external file.
+    c.put("cs6_ow.json", r#"[{"op":"create","file":"cs6_q2/f","content":"first","overwrite":true}]"#)?
+    let dow = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs6_ow.json", "--partial", "--dry-run", "--json"])?
+    let low = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs6_ow.json", "--partial", "--json"])?
+    let dow_v = std.json.Value.parse(dow.out) ?? .Null
+    let low_v = std.json.Value.parse(low.out) ?? .Null
+    let row = low_v.get("retry_spec") ?? .Null
+    c.expect((dow_v.get("retry_spec") ?? .Null).encode() == row.encode(), "cs6 ow dry==live")
+    std.sys.Fs.make_dir_all("${c.dir}/cs6_q2")?
+    c.put("cs6_q2/f", "external\n")?
+    c.put("cs6_ow_retry.json", row.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs6_ow_retry.json", "--partial", "--json"])?
+    c.same("cs6_q2/f", "external\n")?
 }

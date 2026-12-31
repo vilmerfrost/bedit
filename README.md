@@ -368,8 +368,10 @@ JSON dry runs return the full current digest as `current_sha256` for existing fi
 describes the result. A new file has an empty pre-image digest.
 
 The syntax check treats apostrophes inside words in JSX and TSX as text. Backslashes in single-quoted
-TOML literals stay literal. Only JSON gets a full parse. In mixed batches, a failed check on any supported
-file prevents every write, including edits to prose.
+TOML literals stay literal. Only JSON gets a full parse. In default atomic mode, a failed `--check-syntax`
+check on any supported file aborts the entire batch and leaves all files untouched, including edits to prose;
+with `--partial` (or MCP `partial: true`), valid edits on other files are committed while syntactically
+invalid entries fail and are returned in `retry_spec`.
 
 ## Receipts and undo
 
@@ -404,7 +406,7 @@ Use `--root` when needed to reselect the original root.
 | 4 | The file contents or required mode have changed |
 | 5 | The disk failed. The message names any file that could not be put back and where its original is. |
 
-In default atomic mode, exits `2`, `3`, and `4` leave every file unchanged. Under `--partial` (or MCP `partial: true`), valid non-conflicting sibling edits commit and failed entries are returned in `retry_spec` (with SHA-256 guards pinned on entries targeting files modified or created by the batch, or entries with structural or duplicate-key conflicts).
+In default atomic mode, exits `2`, `3`, and `4` leave every file unchanged. Under `--partial` (or MCP `partial: true`), valid non-conflicting sibling edits commit and failed entries are returned in `retry_spec` (with pre-image or post-edit SHA-256 guards pinned on failed modify and overwrite-create entries, and a conflict sentinel SHA-256 on absent targets or structural/duplicate-key conflicts).
 
 LF in the old text matches CRLF in the file. New text takes the local line endings in either direction, including
 CRLF pasted into an LF file. An unterminated last line uses the previous line's style, or LF if there is none. All other bytes of
@@ -492,7 +494,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (124 tests), then `./bedit torture-check --all` (59 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (126 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).

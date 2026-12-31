@@ -296,7 +296,7 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 enum RawGuard { Absent, Matched, Mismatched }
 
 @derive(Copy, Eq)
-enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict, OverwriteGuard, PathConflict }
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict, SentinelConflict, OverwriteGuard, PathConflict, AbsentTarget }
 
 const CONFLICT_SENTINEL_SHA: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -1032,41 +1032,98 @@ fn has_valid_raw_guard(raw: std.json.Value) -> bool {
     s.len() == 64 && hex_prefix(s)
 }
 
-/// Ensures failed standalone `create` entries with `overwrite: true` cannot silently clobber
-/// a file created or modified externally between a partial run (live or dry-run) and replay.
-fn guard_failed_overwrite_creates(a: Access, items: Vec<BatchEntry>, bad_idx: Vec<u64>,
+fn read_pre_image_sha(a: Access, file: str) -> Option<str> needs { std.sys.Fs } {
+    if file == "" { return .None }
+    try {
+        let (root, rel) = if a.selected {
+            let d = destination(a, file)?
+            let path = child_path(d.dir, d.name)
+            if !is_folder(d.root.real, d.root.id) || (std.sys.Fs.resolve(path) ?? path.clone()) != path {
+                return .None
+            }
+            (d.root.real.clone(), d.rel.clone())
+        } else { place(a, file)? }
+        let f = read_target(a, root, rel)?
+        if a.selected && f.path != child_path(root, rel) { return .None }
+        no_secret(a, f.path)?
+        .Some(digest(f.bytes))
+    } catch { Refusal { .. } => .None }
+}
+
+fn read_overwrite_create_pre_image_sha(a: Access, file: str) -> Option<str> needs { std.sys.Fs } {
+    if file == "" { return .None }
+    try {
+        let d = destination(a, file)?
+        let made: Vec<Made> = []
+        let id = create_folder(d, false, true, mut made)?
+        if id.is_some() {
+            let f = open_folder(d.dir, id, true)?
+            defer leave(move f)
+            if original(a, d, f, true)? is .Some(old) { .Some(digest(old.bytes)) } else { .None }
+        } else { .None }
+    } catch { Refusal { .. } => .None }
+}
+
+fn is_plain_create(raw: std.json.Value) -> bool {
+    if (raw.get("op") ?? .Null).as_str() != Option.Some("create") { return false }
+    if raw.get_view("overwrite").is_none() { return true }
+    (raw.get("overwrite") ?? .Null).as_bool() == Option.Some(false)
+}
+
+fn record_unapplied_pre_sha(g: Group, mut pre_shas: Map<u64, str>) {
+    if g.fresh { return }
+    let pre = if g.sha256 != "" { g.sha256.clone() } else { digest(g.file.bytes) }
+    for idx in g.edits { pre_shas.insert(idx, pre.clone()) }
+    for idx in g.extra_failed { pre_shas.insert(idx, pre.clone()) }
+}
+
+/// Captures pre-batch on-disk SHA-256 digests for failed entries before any partial writes occur,
+/// so `--dry-run --partial` and live `--partial` produce byte-identical `retry_spec` guards.
+fn snapshot_pre_disk_shas(a: Access, items: Vec<BatchEntry>, errors: Vec<Refusal>,
+                          mut pre_disk_shas: Map<u64, str>) needs { std.sys.Fs } {
+    let seen = Set.new<u64>()
+    for e in errors {
+        let idx = e.edit
+        if idx >= items.len() || !seen.insert(idx) || pre_disk_shas.contains(idx) { continue }
+        let raw = items[idx].raw
+        let std.json.Value.Object { .. } = raw else { continue }
+        if has_duplicate_keys(raw) || is_plain_create(raw) || has_valid_raw_guard(raw) { continue }
+        let file = (raw.get("file") ?? .Null).as_str() ?? ""
+        if file == "" { continue }
+        let sha = if (raw.get("op") ?? .Null).as_str() == Option.Some("create") {
+            read_overwrite_create_pre_image_sha(a, file)
+        } else {
+            read_pre_image_sha(a, file)
+        }
+        if sha is .Some(pre) { pre_disk_shas.insert(idx, pre) }
+    }
+}
+
+/// Pins a pre-batch file SHA-256 (or `CONFLICT_SENTINEL_SHA` when absent/unreadable or when an
+/// existing guard field is malformed) on every remaining unguarded failed entry in `retry_spec`
+/// except plain non-overwrite `create` entries (which already fail closed with `exists`).
+fn guard_unguarded_failed_retries(items: Vec<BatchEntry>, bad_idx: Vec<u64>,
+                                  pre_disk_shas: Map<u64, str>,
                                   mut retry_overrides: Map<u64, std.json.Value>,
-                                  mut retry_conflicts: Map<u64, RetryConflict>) needs { std.sys.Fs } {
+                                  mut retry_conflicts: Map<u64, RetryConflict>) {
     for idx in bad_idx {
         if retry_overrides.contains(idx) { continue }
         let raw = items[idx].raw
         let std.json.Value.Object { .. } = raw else { continue }
-        if (raw.get("op") ?? .Null).as_str() != Option.Some("create") { continue }
-        if (raw.get("overwrite") ?? .Null).as_bool() != Option.Some(true) { continue }
+        if is_plain_create(raw) { continue }
         if has_valid_raw_guard(raw) { continue }
-        let file = (raw.get("file") ?? .Null).as_str() ?? ""
-        let existing_sha: Option<str> = if file != "" {
-            try {
-                let d = destination(a, file)?
-                let made: Vec<Made> = []
-                let id = create_folder(d, false, true, mut made)?
-                if id.is_some() {
-                    let f = open_folder(d.dir, id, true)?
-                    defer leave(move f)
-                    if original(a, d, f, true)? is .Some(old) { .Some(digest(old.bytes)) } else { .None }
-                } else { .None }
-            } catch { Refusal { .. } => .None }
-        } else { .None }
-        if existing_sha is .Some(pre_sha) {
-            if count_key(raw, "sha256") > 0 || count_key(raw, "expected_sha256") > 0 {
+        let is_create = (raw.get("op") ?? .Null).as_str() == Option.Some("create")
+        let has_bad_guard = count_key(raw, "sha256") > 0 || count_key(raw, "expected_sha256") > 0
+        if pre_disk_shas.lookup(idx) is .Some(pre_sha) {
+            if has_bad_guard {
                 retry_overrides.insert(idx, pin_conflict_sentinel(raw))
-                retry_conflicts.insert(idx, .OverwriteGuard)
+                retry_conflicts.insert(idx, if is_create { .OverwriteGuard } else { .SentinelConflict })
             } else {
                 retry_overrides.insert(idx, json_upsert_str(raw, "sha256", pre_sha))
             }
         } else {
             retry_overrides.insert(idx, pin_conflict_sentinel(raw))
-            retry_conflicts.insert(idx, .OverwriteGuard)
+            retry_conflicts.insert(idx, if is_create { .OverwriteGuard } else { .AbsentTarget })
         }
     }
 }
@@ -1084,6 +1141,7 @@ fn append_retry_conflict_notes(mut errors: Vec<Refusal>, retry_conflicts: Map<u6
                 .SentinelConflict => ". Target conflicted with an applied edit on this file; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
                 .OverwriteGuard => ". Overwrite create had no existing file sha256 guard; retry_spec is pinned to a conflict sentinel sha256 so replay cannot clobber a file created in between",
                 .PathConflict => ". Target path conflicted with a file or parent directory created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so inspect the path before retrying",
+                .AbsentTarget => ". Target had no readable pre-batch sha256; retry_spec is pinned to a conflict sentinel sha256 so replay cannot mutate a file created or replaced in between",
                 .None => "",
             }
             if note != "" { errors[i].message.push(note) }
@@ -1252,7 +1310,7 @@ fn claim_path_tree(mut tree: PathTree, root: str, rel: str, path: str, edit: u64
 
 fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, move g: Group, items: Vec<BatchEntry>, opt: Options,
                     mut definitions: Map<str, str>, mut path_tree: PathTree, mut ci_cache: Map<str, bool>,
-                    mut path_conflict_edits: Set<u64>, mut errors: Vec<Refusal>) needs { std.sys.Fs } {
+                    mut path_conflict_edits: Set<u64>, mut unapplied_pre_shas: Map<u64, str>, mut errors: Vec<Refusal>) needs { std.sys.Fs } {
     if g.edits.is_empty() { return }
     let src: [u8] = g.file.bytes
     let lines = Lines.of(src)
@@ -1305,22 +1363,39 @@ fn plan_batch_group(mut changes: Vec<Change>, mut planned: Vec<PlannedGroup>, mo
             } }
         }
     }
-    if accepted_edits.is_empty() { return }
-    try { settle(mut accepted_spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r); return } }
+    if accepted_edits.is_empty() {
+        if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+        return
+    }
+    try { settle(mut accepted_spans, lines)? } catch { r => {
+        if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+        r.file = g.file.rel.clone()
+        errors.push(move r)
+        return
+    } }
     let bytes = if create { std.bytes.of_str(first_edit.text) } else if remove { [] } else { rebuild(src, accepted_spans) }
     let check_err: Option<Refusal> = try { validate_result(g.file.rel, bytes, opt, remove)?; .None } catch { r => .Some(r) }
     if check_err is .Some(r) {
         if create || remove || per_edit.len() <= 1 {
+            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
             r.edit = accepted_edits[0]
             r.file = g.file.rel.clone()
             errors.push(move r)
             return
         }
         let (kept_edits, kept_spans) = isolate_edits(src, lines, g.file.rel, per_edit, opt, mut errors)
-        if kept_edits.is_empty() { return }
+        if kept_edits.is_empty() {
+            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+            return
+        }
         accepted_edits = kept_edits
         accepted_spans = kept_spans
-        try { settle(mut accepted_spans, lines)? } catch { r => { r.file = g.file.rel.clone(); errors.push(move r); return } }
+        try { settle(mut accepted_spans, lines)? } catch { r => {
+            if opt.partial { record_unapplied_pre_sha(g, mut unapplied_pre_shas) }
+            r.file = g.file.rel.clone()
+            errors.push(move r)
+            return
+        } }
         bytes = rebuild(src, accepted_spans)
     }
     if !remove {
@@ -1481,8 +1556,9 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
     let definitions = Map.new<str, str>()
     let path_tree = PathTree.new()
     let path_conflict_edits = Set.new<u64>()
+    let unapplied_pre_shas = Map.new<u64, str>()
     for g in move groups {
-        plan_batch_group(mut tx.changes, mut planned, move g, items, opt, mut definitions, mut path_tree, mut ci_cache, mut path_conflict_edits, mut errors)
+        plan_batch_group(mut tx.changes, mut planned, move g, items, opt, mut definitions, mut path_tree, mut ci_cache, mut path_conflict_edits, mut unapplied_pre_shas, mut errors)
     }
     if !opt.partial {
         errors.sort_by { (x: Refusal, y: Refusal) -> Ordering => x.edit.cmp(y.edit) }
@@ -1499,6 +1575,9 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
         let out = finish(move tx, [], checked)?
         note_claims(a, mut out)
         return out
+    }
+    if !errors.is_empty() {
+        snapshot_pre_disk_shas(a, items, errors, mut unapplied_pre_shas)
     }
     let at: u64 = 0
     let skipped_changes = Set.new<u64>()
@@ -1545,7 +1624,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
             retry_conflicts.insert(idx, .CreateConflict)
         }
     }
-    guard_failed_overwrite_creates(a, items, bad_idx, mut retry_overrides, mut retry_conflicts)
+    guard_unguarded_failed_retries(items, bad_idx, unapplied_pre_shas, mut retry_overrides, mut retry_conflicts)
     append_retry_conflict_notes(mut errors, retry_conflicts)
     clip_diff(mut tx)
     let Transaction { out, .. } = move tx
