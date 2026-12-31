@@ -2711,3 +2711,188 @@ test "partial batch pins conflict sentinel on failed absent-target modify and ov
         assert plain_ok.ok && std.sys.Fs.read_text(tmp.join("q3/f")?)? == "fresh\n"
     }
 }
+
+test "partial batch symbol-scoped retries guard body overlap and symbol rebinding" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-symbol-retry-guard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+
+        // 1. Exact Astra Stress #7 P1 #1 (CLI): symbol + line disambiguator must check FULL symbol body span.
+        let src1 = "def f():\n    return 0\n"
+        let after1 = "def f():\n    return 2\n"
+        std.sys.Fs.write_atomic(tmp.join("a.pyi")?, src1)?
+        let spec1 = r#"[
+            {"file":"a.pyi","op":"replace","old":"0","new":"2"},
+            {"file":"a.pyi","op":"replace","symbol":"f","line":1,"old":"2","new":"3"}
+        ]"#
+        let dry1 = execute_batch(a, parse_batch_items(spec1)?, Options { dry: true, partial: true })?
+        let live1 = execute_batch(a, parse_batch_items(spec1)?, Options { partial: true })?
+        assert !dry1.ok && !live1.ok && dry1.exit == Option.Some(2u8) && live1.exit == Option.Some(2u8)
+        assert live1.applied == Option.Some(1u64) && live1.failed == Option.Some(1u64)
+        let .Some(dry1_r) = dry1.retry_spec else { assert false; return }
+        let .Some(live1_r) = live1.retry_spec else { assert false; return }
+        assert std.json.encode(dry1_r) == std.json.encode(live1_r)
+        assert live1_r.len() == 1
+        assert (live1_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (live1_r[0].get("line") ?? .Null).as_u64() == Option.Some(1u64)
+        assert live1.edits[1].reason.contains("conflict sentinel sha256")
+        assert std.sys.Fs.read_text(tmp.join("a.pyi")?)? == after1
+        let rep1_p = execute_batch(a, parse_batch_items(std.json.encode(live1_r))?, Options { partial: true })?
+        assert !rep1_p.ok && rep1_p.exit == Option.Some(4u8) && rep1_p.ok_indices == Option.Some([]) && rep1_p.edits[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("a.pyi")?)? == after1
+        let rep1_a = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(live1_r))?, Options {})?; assert false; return } catch { r => r }
+        assert rep1_a.exit() == 4 && rep1_a.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("a.pyi")?)? == after1
+
+        // 2. Exact Astra Stress #7 P1 #1 via live MCP bedit_batch (dry == live, replay blocked).
+        std.sys.Fs.write_atomic(tmp.join("ma.pyi")?, src1)?
+        let m1_dry = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"file":"ma.pyi","op":"replace","old":"0","new":"2"},{"file":"ma.pyi","op":"replace","symbol":"f","line":1,"old":"2","new":"3"}]}}}"#)
+        let m1_live = respond(a, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"file":"ma.pyi","op":"replace","old":"0","new":"2"},{"file":"ma.pyi","op":"replace","symbol":"f","line":1,"old":"2","new":"3"}]}}}"#)
+        assert m1_dry.failed && m1_live.failed
+        let m1_dry_sc = ((std.json.Value.parse(m1_dry.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m1_live_sc = ((std.json.Value.parse(m1_live.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m1_retry = m1_live_sc.get("retry_spec") ?? .Null
+        assert (m1_dry_sc.get("retry_spec") ?? .Null).encode() == m1_retry.encode()
+        assert ((m1_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert std.sys.Fs.read_text(tmp.join("ma.pyi")?)? == after1
+        let m1_rep = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":${m1_retry.encode()}}}}")
+        assert m1_rep.failed && m1_rep.text.contains("sha256_mismatch") && m1_rep.text.contains("\"ok_indices\":[]")
+        assert std.sys.Fs.read_text(tmp.join("ma.pyi")?)? == after1
+
+        // 3. Exact Astra Stress #7 P1 #2 (CLI): symbol rebinding after declaration renames pins CONFLICT_SENTINEL_SHA.
+        let src2 = "def f():\n    return 0\ndef g():\n    return 1\n"
+        let after2 = "def h():\n    return 0\ndef f():\n    return 1\n"
+        std.sys.Fs.write_atomic(tmp.join("b.pyi")?, src2)?
+        let spec2 = r#"[
+            {"file":"b.pyi","op":"replace","old":"def f","new":"def h"},
+            {"file":"b.pyi","op":"replace","old":"def g","new":"def f"},
+            {"file":"b.pyi","op":"replace","symbol":"f","old":"1","new":"2"}
+        ]"#
+        let dry2 = execute_batch(a, parse_batch_items(spec2)?, Options { dry: true, partial: true })?
+        let live2 = execute_batch(a, parse_batch_items(spec2)?, Options { partial: true })?
+        assert !dry2.ok && !live2.ok && dry2.exit == Option.Some(2u8) && live2.exit == Option.Some(2u8)
+        assert live2.applied == Option.Some(2u64) && live2.failed == Option.Some(1u64)
+        let .Some(dry2_r) = dry2.retry_spec else { assert false; return }
+        let .Some(live2_r) = live2.retry_spec else { assert false; return }
+        assert std.json.encode(dry2_r) == std.json.encode(live2_r)
+        assert live2_r.len() == 1 && (live2_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert std.sys.Fs.read_text(tmp.join("b.pyi")?)? == after2
+        let rep2 = execute_batch(a, parse_batch_items(std.json.encode(live2_r))?, Options { partial: true })?
+        assert !rep2.ok && rep2.exit == Option.Some(4u8) && rep2.ok_indices == Option.Some([]) && rep2.edits[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("b.pyi")?)? == after2
+
+        // 4. Exact Astra Stress #7 P1 #2 via live MCP bedit_batch (dry == live, replay blocked).
+        std.sys.Fs.write_atomic(tmp.join("mb.pyi")?, src2)?
+        let m2_dry = respond(a, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"file":"mb.pyi","op":"replace","old":"def f","new":"def h"},{"file":"mb.pyi","op":"replace","old":"def g","new":"def f"},{"file":"mb.pyi","op":"replace","symbol":"f","old":"1","new":"2"}]}}}"#)
+        let m2_live = respond(a, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"file":"mb.pyi","op":"replace","old":"def f","new":"def h"},{"file":"mb.pyi","op":"replace","old":"def g","new":"def f"},{"file":"mb.pyi","op":"replace","symbol":"f","old":"1","new":"2"}]}}}"#)
+        assert m2_dry.failed && m2_live.failed
+        let m2_dry_sc = ((std.json.Value.parse(m2_dry.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m2_live_sc = ((std.json.Value.parse(m2_live.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m2_retry = m2_live_sc.get("retry_spec") ?? .Null
+        assert (m2_dry_sc.get("retry_spec") ?? .Null).encode() == m2_retry.encode()
+        assert ((m2_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert std.sys.Fs.read_text(tmp.join("mb.pyi")?)? == after2
+        let m2_rep = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":${m2_retry.encode()}}}}")
+        assert m2_rep.failed && m2_rep.text.contains("sha256_mismatch") && m2_rep.text.contains("\"ok_indices\":[]")
+        assert std.sys.Fs.read_text(tmp.join("mb.pyi")?)? == after2
+
+        // 5. Post-edit symbol ambiguity (untouched f, g renamed to f) & Python body-extension capture both pin sentinel.
+        std.sys.Fs.write_atomic(tmp.join("amb.pyi")?, src2)?
+        let amb_spec = r#"[
+            {"file":"amb.pyi","op":"replace","old":"def g","new":"def f"},
+            {"file":"amb.pyi","op":"replace","symbol":"f","old":"1","new":"2"}
+        ]"#
+        let amb_out = execute_batch(a, parse_batch_items(amb_spec)?, Options { partial: true })?
+        let .Some(amb_r) = amb_out.retry_spec else { assert false; return }
+        assert (amb_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+
+        std.sys.Fs.write_atomic(tmp.join("ext.pyi")?, src1)?
+        let ext_spec = r#"[
+            {"file":"ext.pyi","op":"insert","end":2,"new":"    return 2"},
+            {"file":"ext.pyi","op":"replace","symbol":"f","old":"2","new":"3"}
+        ]"#
+        let ext_out = execute_batch(a, parse_batch_items(ext_spec)?, Options { partial: true })?
+        let .Some(ext_r) = ext_out.retry_spec else { assert false; return }
+        assert (ext_r[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+
+        // 6. Positive control: editing unrelated `def z()` above `def f()` shifts `line` cleanly and pins `after_sha`.
+        let ok_src = "def z():\n    return 0\n\ndef f():\n    return 1\n"
+        let ok_mid = "def z():\n    x = 9\n    return 0\n\ndef f():\n    return 1\n"
+        let ok_end = "def z():\n    x = 9\n    return 0\n\ndef f():\n    return 2\n"
+        std.sys.Fs.write_atomic(tmp.join("ok.pyi")?, ok_src)?
+        let ok_spec = r#"[
+            {"file":"ok.pyi","op":"lines","start":2,"end":2,"new":"    x = 9\n    return 0"},
+            {"file":"ok.pyi","op":"replace","symbol":"f","line":4,"old":"9","new":"2"}
+        ]"#
+        let ok_dry = execute_batch(a, parse_batch_items(ok_spec)?, Options { dry: true, partial: true })?
+        let ok_live = execute_batch(a, parse_batch_items(ok_spec)?, Options { partial: true })?
+        let .Some(ok_dry_r) = ok_dry.retry_spec else { assert false; return }
+        let .Some(ok_live_r) = ok_live.retry_spec else { assert false; return }
+        assert std.json.encode(ok_dry_r) == std.json.encode(ok_live_r)
+        assert std.sys.Fs.read_text(tmp.join("ok.pyi")?)? == ok_mid
+        let ok_after = digest(ok_mid)
+        assert (ok_live_r[0].get("line") ?? .Null).as_u64() == Option.Some(5u64)
+        assert (ok_live_r[0].get("sha256") ?? .Null).as_str() == Option.Some(ok_after)
+        let ok_fixed = std.json.encode(ok_live_r).replace("\"old\":\"9\"", "\"old\":\"1\"")
+        let ok_done = execute_batch(a, parse_batch_items(ok_fixed)?, Options { partial: true })?
+        assert ok_done.ok && ok_done.exit == Option.Some(0u8)
+        assert std.sys.Fs.read_text(tmp.join("ok.pyi")?)? == ok_end
+    }
+}
+
+test "partial batch pins conflict sentinel for malformed guards and malformed overwrite on existing files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-malformed-guards")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        std.sys.Fs.write_atomic(tmp.join("exist.txt")?, "keep\n")?
+
+        // 1. Plain create (no overwrite or overwrite:false) with malformed sha256/expected_sha256 pins sentinel.
+        let spec_sha = r#"[
+            {"op":"create","file":"fresh1.txt","content":"a\n","sha256":"bad"},
+            {"op":"create","file":"fresh2.txt","content":"b\n","overwrite":false,"expected_sha256":"short"},
+            {"op":"create","file":"fresh3.txt","content":"c\n","sha256":123}
+        ]"#
+        let d_sha = execute_batch(a, parse_batch_items(spec_sha)?, Options { dry: true, partial: true })?
+        let l_sha = execute_batch(a, parse_batch_items(spec_sha)?, Options { partial: true })?
+        let .Some(r_sha) = l_sha.retry_spec else { assert false; return }
+        assert std.json.encode(d_sha.retry_spec ?? []) == std.json.encode(r_sha)
+        assert r_sha.len() == 3
+        assert (r_sha[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (r_sha[1].get("expected_sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert (r_sha[2].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let rep_sha = execute_batch(a, parse_batch_items(std.json.encode(r_sha))?, Options { partial: true })?
+        assert !rep_sha.ok && rep_sha.exit == Option.Some(4u8) && rep_sha.ok_indices == Option.Some([])
+
+        // 2. Malformed overwrite ("true", 1, null) on EXISTING file pins CONFLICT_SENTINEL_SHA (not pre-image SHA).
+        let spec_ow = r#"[
+            {"op":"create","file":"exist.txt","content":"clobber1\n","overwrite":"true"},
+            {"op":"create","file":"exist.txt","content":"clobber2\n","overwrite":1},
+            {"op":"create","file":"exist.txt","content":"clobber3\n","overwrite":null}
+        ]"#
+        let d_ow = execute_batch(a, parse_batch_items(spec_ow)?, Options { dry: true, partial: true })?
+        let l_ow = execute_batch(a, parse_batch_items(spec_ow)?, Options { partial: true })?
+        let .Some(r_ow) = l_ow.retry_spec else { assert false; return }
+        assert std.json.encode(d_ow.retry_spec ?? []) == std.json.encode(r_ow)
+        assert r_ow.len() == 3
+        for rv in r_ow {
+            assert (rv.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        }
+        // Even if the caller fixes overwrite to true without re-reading, replay exits 4 and preserves exist.txt.
+        let fixed_ow = std.json.encode(r_ow).replace("\"overwrite\":\"true\"", "\"overwrite\":true").replace("\"overwrite\":1", "\"overwrite\":true").replace("\"overwrite\":null", "\"overwrite\":true")
+        let rep_ow = execute_batch(a, parse_batch_items(fixed_ow)?, Options { partial: true })?
+        assert !rep_ow.ok && rep_ow.exit == Option.Some(4u8) && rep_ow.ok_indices == Option.Some([])
+        assert std.sys.Fs.read_text(tmp.join("exist.txt")?)? == "keep\n"
+
+        // 3. Same checks via MCP bedit_batch (dry_run == live).
+        let m_dry = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"op":"create","file":"m_fresh.txt","content":"a\n","sha256":"bad"},{"op":"create","file":"exist.txt","content":"clobber\n","overwrite":"true"}]}}}"#)
+        let m_live = respond(a, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"m_fresh.txt","content":"a\n","sha256":"bad"},{"op":"create","file":"exist.txt","content":"clobber\n","overwrite":"true"}]}}}"#)
+        assert m_dry.failed && m_live.failed
+        let m_dry_sc = ((std.json.Value.parse(m_dry.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m_live_sc = ((std.json.Value.parse(m_live.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let m_retry = m_live_sc.get("retry_spec") ?? .Null
+        assert (m_dry_sc.get("retry_spec") ?? .Null).encode() == m_retry.encode()
+        assert ((m_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        assert ((m_retry.at(1) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+    }
+}

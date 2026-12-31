@@ -541,6 +541,49 @@ fn remap_insert_point(src: [u8], orig_lines: Lines, new_lines: Lines, new_bytes:
     (.None, .LineBoundary)
 }
 
+/// Verifies that a symbol-scoped failed entry targets a provably untouched symbol whose
+/// full pre-edit body span does not overlap any applied edit, preserves line boundaries and
+/// exact bytes across the shift, and resolves unambiguously to the same shifted symbol span
+/// and identity on the post-edit file.
+priv fn verify_symbol_retry(src: [u8], orig_lines: Lines, new_bytes: [u8], new_lines: Lines,
+                       path: str, sym: str, orig_ln: u64, mapped_ln: u64,
+                       spans: Vec<Span>, idx: u64, check_doc: bool, before_doc: bool) -> bool {
+    try {
+        let pre_sym = find_symbol_indexed(src, orig_lines, path, sym, orig_ln)?
+        let (sfrom, sto) = symbol_range(src, pre_sym)
+        if sfrom >= sto || sto > src.len() { return false }
+        let range_from = sfrom
+        let first = orig_lines.at(pre_sym.from)
+        if check_doc && sfrom == orig_lines.begin(first) {
+            range_from = doc_start(src, orig_lines, first, source_language(path, src) ?? Lang.Blood, before_doc)
+        }
+        if range_overlaps_spans(range_from, sto, spans) { return false }
+        let sym_start = orig_lines.at(range_from)
+        let sym_end = orig_lines.at(sto - 1)
+        let (remapped, _) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, sym_start, sym_end, idx)
+        let .Some((exp_start, exp_end)) = remapped else { return false }
+        let exp_sfrom = map_byte_offset(sfrom, spans, idx, false)
+        let exp_sto = exp_sfrom + (sto - sfrom)
+        let exp_sym_from = map_byte_offset(pre_sym.from, spans, idx, false)
+        let exp_sym_to = exp_sym_from + (pre_sym.to - pre_sym.from)
+        let exp_range_from = map_byte_offset(range_from, spans, idx, false)
+        let post_sym = find_symbol_indexed(new_bytes, new_lines, path, sym, mapped_ln)?
+        let (pfrom, pto) = symbol_range(new_bytes, post_sym)
+        if pfrom >= pto || pto > new_bytes.len() { return false }
+        let post_range_from = pfrom
+        let post_first = new_lines.at(post_sym.from)
+        if check_doc && pfrom == new_lines.begin(post_first) {
+            post_range_from = doc_start(new_bytes, new_lines, post_first, source_language(path, new_bytes) ?? Lang.Blood, before_doc)
+        }
+        if post_range_from != exp_range_from { return false }
+        if new_lines.at(post_range_from) != exp_start || new_lines.at(pto - 1) != exp_end { return false }
+        if pfrom != exp_sfrom || pto != exp_sto { return false }
+        if post_sym.from != exp_sym_from || post_sym.to != exp_sym_to { return false }
+        if post_sym.name != pre_sym.name || post_sym.kind != pre_sym.kind || post_sym.body != pre_sym.body { return false }
+        true
+    } catch { Refusal { .. } => false }
+}
+
 /// Adjusts a failed raw JSON batch entry after committed edits modified its target file.
 /// Fails closed (keeping original coordinates and pinning pre-edit SHA-256) whenever disjointness
 /// or line-boundary integrity cannot be proven.
@@ -556,7 +599,13 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
     let .Some(op) = (raw.get("op") ?? .Null).as_str() else {
         return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
     }
+    let is_symbol_op = op == "replace-symbol" || op == "delete-symbol" || op == "after-symbol" ||
+                       op == "before-symbol" || op == "append-to-symbol"
+    let has_symbol_scope = is_symbol_op || raw.get_view("symbol").is_some()
     if planned_overlapped || op == "create" || op == "remove" {
+        if planned_overlapped && has_symbol_scope {
+            return (pin_conflict_sentinel(raw), .SentinelConflict)
+        }
         return pin_conflict(raw, guard, pre_sha, after_sha, .Overlap)
     }
     let by_text_delete = op == "delete" && raw.get_view("old").is_some()
@@ -605,38 +654,50 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             out = json_set_u64(out, "end", new_end)
         }
     } else if by_text_delete || op == "replace" {
+        let has_symbol = raw.get_view("symbol").is_some()
         if by_text_delete && (raw.get_view("start").is_some() || raw.get_view("end").is_some()) {
+            if has_symbol { return (pin_conflict_sentinel(raw), .SentinelConflict) }
             return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         let .Some(old_str) = (raw.get("old") ?? .Null).as_str() else {
+            if has_symbol { return (pin_conflict_sentinel(raw), .SentinelConflict) }
             return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
         if old_str == "" {
+            if has_symbol { return (pin_conflict_sentinel(raw), .SentinelConflict) }
             return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
         }
-        if raw.get_view("symbol").is_some() {
-            let .Some(sym) = (raw.get("symbol") ?? .Null).as_str() else {
-                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
+        let sym: str = ""
+        if has_symbol {
+            let .Some(s) = (raw.get("symbol") ?? .Null).as_str() else {
+                return (pin_conflict_sentinel(raw), .SentinelConflict)
             }
-            if sym == "" {
-                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
+            if s == "" {
+                return (pin_conflict_sentinel(raw), .SentinelConflict)
             }
+            sym = s
         }
         let orig_ln: u64 = 0
         let mapped_ln: u64 = 0
         if raw.get_view("line").is_some() {
             let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
+                if has_symbol { return (pin_conflict_sentinel(raw), .SentinelConflict) }
                 return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
             }
             let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
             let .Some((new_line, _)) = remapped else {
+                if has_symbol { return (pin_conflict_sentinel(raw), .SentinelConflict) }
                 return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
             }
             orig_ln = ln
             mapped_ln = new_line
             out = json_set_u64(out, "line", new_line)
         }
-        if replace_touches_applied(old_str, src, orig_lines, new_bytes, new_lines, spans, orig_ln, mapped_ln) {
+        if has_symbol {
+            if !verify_symbol_retry(src, orig_lines, new_bytes, new_lines, path, sym, orig_ln, mapped_ln, spans, idx, false, false) {
+                return (pin_conflict_sentinel(raw), .SentinelConflict)
+            }
+        } else if replace_touches_applied(old_str, src, orig_lines, new_bytes, new_lines, spans, orig_ln, mapped_ln) {
             return pin_conflict(raw, guard, pre_sha, after_sha, .Overlap)
         }
     } else if op == "split-string" {
@@ -648,33 +709,31 @@ fn adjust_retry_raw(raw: std.json.Value, idx: u64, src: [u8], path: str, orig_li
             return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
         }
         out = json_set_u64(out, "line", new_line)
-    } else if op == "replace-symbol" || op == "delete-symbol" || op == "after-symbol" ||
-              op == "before-symbol" || op == "append-to-symbol" {
+    } else if is_symbol_op {
         let .Some(sym) = (raw.get("symbol") ?? .Null).as_str() else {
-            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
+            return (pin_conflict_sentinel(raw), .SentinelConflict)
         }
         if sym == "" {
-            return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
+            return (pin_conflict_sentinel(raw), .SentinelConflict)
         }
         let orig_ln: u64 = 0
+        let mapped_ln: u64 = 0
         if raw.get_view("line").is_some() {
             let .Some(ln) = (raw.get("line") ?? .Null).as_u64() else {
-                return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
+                return (pin_conflict_sentinel(raw), .SentinelConflict)
             }
-            let (remapped, conflict) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
+            let (remapped, _) = remap_line_range(src, orig_lines, new_lines, new_bytes, spans, ln, ln, idx)
             let .Some((new_line, _)) = remapped else {
-                return pin_conflict(raw, guard, pre_sha, after_sha, conflict)
+                return (pin_conflict_sentinel(raw), .SentinelConflict)
             }
             orig_ln = ln
+            mapped_ln = new_line
             out = json_set_u64(out, "line", new_line)
         }
-        let sym_conflict = try {
-            let sym_def = find_symbol_indexed(src, orig_lines, path, sym, orig_ln)?
-            let (sfrom, sto) = symbol_range(src, sym_def)
-            if range_overlaps_spans(sfrom, sto, spans) { RetryConflict.Overlap } else { RetryConflict.None }
-        } catch { Refusal { .. } => RetryConflict.Unprovable }
-        if !(sym_conflict is .None) {
-            return pin_conflict(raw, guard, pre_sha, after_sha, sym_conflict)
+        let before_doc = op == "before-symbol"
+        let check_doc = before_doc || (op == "replace-symbol" && (raw.get("include_doc_comment") ?? .Null).as_bool() == Option.Some(true))
+        if !verify_symbol_retry(src, orig_lines, new_bytes, new_lines, path, sym, orig_ln, mapped_ln, spans, idx, check_doc, before_doc) {
+            return (pin_conflict_sentinel(raw), .SentinelConflict)
         }
     } else {
         return pin_conflict(raw, guard, pre_sha, after_sha, .Unprovable)
@@ -1100,8 +1159,8 @@ fn snapshot_pre_disk_shas(a: Access, items: Vec<BatchEntry>, errors: Vec<Refusal
 }
 
 /// Pins a pre-batch file SHA-256 (or `CONFLICT_SENTINEL_SHA` when absent/unreadable or when an
-/// existing guard field is malformed) on every remaining unguarded failed entry in `retry_spec`
-/// except plain non-overwrite `create` entries (which already fail closed with `exists`).
+/// existing guard or `overwrite` field is malformed) on every remaining unguarded failed entry in
+/// `retry_spec` except plain non-overwrite `create` entries (which already fail closed with `exists`).
 fn guard_unguarded_failed_retries(items: Vec<BatchEntry>, bad_idx: Vec<u64>,
                                   pre_disk_shas: Map<u64, str>,
                                   mut retry_overrides: Map<u64, std.json.Value>,
@@ -1110,17 +1169,24 @@ fn guard_unguarded_failed_retries(items: Vec<BatchEntry>, bad_idx: Vec<u64>,
         if retry_overrides.contains(idx) { continue }
         let raw = items[idx].raw
         let std.json.Value.Object { .. } = raw else { continue }
-        if is_plain_create(raw) { continue }
         if has_valid_raw_guard(raw) { continue }
         let is_create = (raw.get("op") ?? .Null).as_str() == Option.Some("create")
         let has_bad_guard = count_key(raw, "sha256") > 0 || count_key(raw, "expected_sha256") > 0
+        if has_bad_guard {
+            retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+            retry_conflicts.insert(idx, if is_create { .OverwriteGuard } else { .SentinelConflict })
+            continue
+        }
+        if is_plain_create(raw) { continue }
+        let has_bad_overwrite = is_create && raw.get_view("overwrite").is_some() &&
+            (raw.get("overwrite") ?? .Null).as_bool().is_none()
+        if has_bad_overwrite {
+            retry_overrides.insert(idx, pin_conflict_sentinel(raw))
+            retry_conflicts.insert(idx, .OverwriteGuard)
+            continue
+        }
         if pre_disk_shas.lookup(idx) is .Some(pre_sha) {
-            if has_bad_guard {
-                retry_overrides.insert(idx, pin_conflict_sentinel(raw))
-                retry_conflicts.insert(idx, if is_create { .OverwriteGuard } else { .SentinelConflict })
-            } else {
-                retry_overrides.insert(idx, json_upsert_str(raw, "sha256", pre_sha))
-            }
+            retry_overrides.insert(idx, json_upsert_str(raw, "sha256", pre_sha))
         } else {
             retry_overrides.insert(idx, pin_conflict_sentinel(raw))
             retry_conflicts.insert(idx, if is_create { .OverwriteGuard } else { .AbsentTarget })

@@ -1904,4 +1904,126 @@ priv fn partial_batch_universal_preimage_guards(mut c: Case) needs { std.sys.Fs,
     c.put("cs6_ow_retry.json", row.encode())?
     let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs6_ow_retry.json", "--partial", "--json"])?
     c.same("cs6_q2/f", "external\n")?
+
+    partial_batch_symbol_scope_guards(mut c)?
+}
+
+/// Check 59 Cold Stress #7 regressions (CLI + MCP):
+/// 23) Symbol-scoped `--partial` retries check the FULL pre-edit symbol body span (even when
+///     `"line": N` is present) AND verify post-edit symbol identity at the shifted span:
+///     - P1 #1: applied edit inside `def f()` body with `"symbol":"f","line":1` pins `CONFLICT_SENTINEL_SHA`
+///     - P1 #2: declaration renames (`def f`->`def h`, `def g`->`def f`) pin `CONFLICT_SENTINEL_SHA`
+///     - Positive control: unrelated `def z()` edited above `def f()` shifts `"line"` and pins `after_sha`
+///     - Malformed `sha256` on plain `create` and malformed `overwrite` (`"true"`, `1`, `null`) on existing files pin `CONFLICT_SENTINEL_SHA`
+priv fn partial_batch_symbol_scope_guards(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // 23a. Exact Astra Stress #7 P1 #1 (CLI): symbol + line disambiguator vs applied edit in symbol body.
+    let src1 = "def f():\n    return 0\n"
+    let after1 = "def f():\n    return 2\n"
+    c.put("cs7_a.pyi", src1)?
+    c.put("cs7_p1.json", r#"[{"file":"cs7_a.pyi","op":"replace","old":"0","new":"2"},{"file":"cs7_a.pyi","op":"replace","symbol":"f","line":1,"old":"2","new":"3"}]"#)?
+    let d1 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs7_p1.json", "--partial", "--dry-run", "--json"])?
+    c.same("cs7_a.pyi", src1)?
+    let l1 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs7_p1.json", "--partial", "--json"])?
+    let d1_v = std.json.Value.parse(d1.out) ?? .Null
+    let l1_v = std.json.Value.parse(l1.out) ?? .Null
+    let r1 = l1_v.get("retry_spec") ?? .Null
+    c.expect((d1_v.get("retry_spec") ?? .Null).encode() == r1.encode(), "cs7 p1 dry==live")
+    c.expect(((r1.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs7 p1 sentinel")
+    c.same("cs7_a.pyi", after1)?
+    c.put("cs7_p1_retry.json", r1.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs7_p1_retry.json", "--partial", "--json"])?
+    c.same("cs7_a.pyi", after1)?
+
+    // 23b. Exact Astra Stress #7 P1 #1 via live MCP bedit_batch (dry == live, replay blocked).
+    c.put("m/cs7_a.pyi", src1)?
+    let m1_frames = std.text.join([
+        rpc_call(82, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"file":"cs7_a.pyi","op":"replace","old":"0","new":"2"},{"file":"cs7_a.pyi","op":"replace","symbol":"f","line":1,"old":"2","new":"3"}]}"#),
+        rpc_call(83, "bedit_batch", r#"{"partial":true,"edits":[{"file":"cs7_a.pyi","op":"replace","old":"0","new":"2"},{"file":"cs7_a.pyi","op":"replace","symbol":"f","line":1,"old":"2","new":"3"}]}"#),
+    ], "\n")
+    let m1_rows = mcp_calls(c, "m", m1_frames)?
+    c.expect(m1_rows.len() == 2, "cs7 mcp p1 count")
+    if c.wrong != "" { return }
+    let m1_dry_sc = ((std.json.Value.parse(m1_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let m1_live_sc = ((std.json.Value.parse(m1_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let m1_retry = m1_live_sc.get("retry_spec") ?? .Null
+    c.expect((m1_dry_sc.get("retry_spec") ?? .Null).encode() == m1_retry.encode(), "cs7 mcp p1 dry==live")
+    c.expect(((m1_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs7 mcp p1 sentinel")
+    c.same("m/cs7_a.pyi", after1)?
+    let m1_rep = mcp_calls(c, "m", rpc_call(84, "bedit_batch", "{\"partial\":true,\"edits\":${m1_retry.encode()}}"))?
+    c.expect(m1_rep.len() == 1 && m1_rep[0].contains("sha256_mismatch") && m1_rep[0].contains("\"ok_indices\":[]"), "cs7 mcp p1 replay")
+    c.same("m/cs7_a.pyi", after1)?
+
+    // 23c. Exact Astra Stress #7 P1 #2 (CLI): symbol rebinding after declaration renames.
+    let src2 = "def f():\n    return 0\ndef g():\n    return 1\n"
+    let after2 = "def h():\n    return 0\ndef f():\n    return 1\n"
+    c.put("cs7_b.pyi", src2)?
+    c.put("cs7_p2.json", r#"[{"file":"cs7_b.pyi","op":"replace","old":"def f","new":"def h"},{"file":"cs7_b.pyi","op":"replace","old":"def g","new":"def f"},{"file":"cs7_b.pyi","op":"replace","symbol":"f","old":"1","new":"2"}]"#)?
+    let d2 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs7_p2.json", "--partial", "--dry-run", "--json"])?
+    c.same("cs7_b.pyi", src2)?
+    let l2 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs7_p2.json", "--partial", "--json"])?
+    let d2_v = std.json.Value.parse(d2.out) ?? .Null
+    let l2_v = std.json.Value.parse(l2.out) ?? .Null
+    let r2 = l2_v.get("retry_spec") ?? .Null
+    c.expect((d2_v.get("retry_spec") ?? .Null).encode() == r2.encode(), "cs7 p2 dry==live")
+    c.expect(((r2.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs7 p2 sentinel")
+    c.same("cs7_b.pyi", after2)?
+    c.put("cs7_p2_retry.json", r2.encode())?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs7_p2_retry.json", "--partial", "--json"])?
+    c.same("cs7_b.pyi", after2)?
+
+    // 23d. Exact Astra Stress #7 P1 #2 via live MCP bedit_batch (dry == live, replay blocked).
+    c.put("m/cs7_b.pyi", src2)?
+    let m2_frames = std.text.join([
+        rpc_call(85, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"file":"cs7_b.pyi","op":"replace","old":"def f","new":"def h"},{"file":"cs7_b.pyi","op":"replace","old":"def g","new":"def f"},{"file":"cs7_b.pyi","op":"replace","symbol":"f","old":"1","new":"2"}]}"#),
+        rpc_call(86, "bedit_batch", r#"{"partial":true,"edits":[{"file":"cs7_b.pyi","op":"replace","old":"def f","new":"def h"},{"file":"cs7_b.pyi","op":"replace","old":"def g","new":"def f"},{"file":"cs7_b.pyi","op":"replace","symbol":"f","old":"1","new":"2"}]}"#),
+    ], "\n")
+    let m2_rows = mcp_calls(c, "m", m2_frames)?
+    c.expect(m2_rows.len() == 2, "cs7 mcp p2 count")
+    if c.wrong != "" { return }
+    let m2_dry_sc = ((std.json.Value.parse(m2_rows[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let m2_live_sc = ((std.json.Value.parse(m2_rows[1]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let m2_retry = m2_live_sc.get("retry_spec") ?? .Null
+    c.expect((m2_dry_sc.get("retry_spec") ?? .Null).encode() == m2_retry.encode(), "cs7 mcp p2 dry==live")
+    c.expect(((m2_retry.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs7 mcp p2 sentinel")
+    c.same("m/cs7_b.pyi", after2)?
+    let m2_rep = mcp_calls(c, "m", rpc_call(87, "bedit_batch", "{\"partial\":true,\"edits\":${m2_retry.encode()}}"))?
+    c.expect(m2_rep.len() == 1 && m2_rep[0].contains("sha256_mismatch") && m2_rep[0].contains("\"ok_indices\":[]"), "cs7 mcp p2 replay")
+    c.same("m/cs7_b.pyi", after2)?
+
+    // 23e. Positive non-overlapping symbol control (CLI + MCP): unrelated `def z()` edited above `def f()`.
+    let ok_src = "def z():\n    return 0\n\ndef f():\n    return 1\n"
+    let ok_mid = "def z():\n    x = 9\n    return 0\n\ndef f():\n    return 1\n"
+    let ok_end = "def z():\n    x = 9\n    return 0\n\ndef f():\n    return 2\n"
+    let ok_after = digest(ok_mid)
+    c.put("cs7_ok.pyi", ok_src)?
+    c.put("cs7_ok.json", r#"[{"file":"cs7_ok.pyi","op":"lines","start":2,"end":2,"new":"    x = 9\n    return 0"},{"file":"cs7_ok.pyi","op":"replace","symbol":"f","line":4,"old":"9","new":"2"}]"#)?
+    let dok = c.want(2, ok_after, ["batch", "cs7_ok.json", "--partial", "--dry-run", "--json"])?
+    let lok = c.want(2, ok_after, ["batch", "cs7_ok.json", "--partial", "--json"])?
+    let dok_v = std.json.Value.parse(dok.out) ?? .Null
+    let lok_v = std.json.Value.parse(lok.out) ?? .Null
+    let rok = lok_v.get("retry_spec") ?? .Null
+    c.expect((dok_v.get("retry_spec") ?? .Null).encode() == rok.encode(), "cs7 ok dry==live")
+    c.expect(((rok.at(0) ?? .Null).get("line") ?? .Null).as_u64() == Option.Some(5u64), "cs7 ok line shift")
+    c.expect(((rok.at(0) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(ok_after.clone()), "cs7 ok after sha")
+    c.put("cs7_ok_fixed.json", rok.encode().replace("\"old\":\"9\"", "\"old\":\"1\""))?
+    let _ = c.want(0, "", ["batch", "cs7_ok_fixed.json", "--partial", "--json"])?
+    c.same("cs7_ok.pyi", ok_end)?
+
+    // 23f. Malformed `sha256` on plain `create` and malformed `overwrite` ("true", 1, null) on existing file.
+    c.put("cs7_exist.txt", "keep\n")?
+    c.put("cs7_mal.json", r#"[{"op":"create","file":"cs7_fresh.txt","content":"a\n","sha256":"bad"},{"op":"create","file":"cs7_exist.txt","content":"x\n","overwrite":"true"},{"op":"create","file":"cs7_exist.txt","content":"y\n","overwrite":1},{"op":"create","file":"cs7_exist.txt","content":"z\n","overwrite":null}]"#)?
+    let dmal = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs7_mal.json", "--partial", "--dry-run", "--json"])?
+    let lmal = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "cs7_mal.json", "--partial", "--json"])?
+    let dmal_v = std.json.Value.parse(dmal.out) ?? .Null
+    let lmal_v = std.json.Value.parse(lmal.out) ?? .Null
+    let rmal = lmal_v.get("retry_spec") ?? .Null
+    c.expect((dmal_v.get("retry_spec") ?? .Null).encode() == rmal.encode(), "cs7 mal dry==live")
+    c.expect(rmal.len() == 4, "cs7 mal retry len")
+    for i in 0..4 {
+        c.expect(((rmal.at(i) ?? .Null).get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "cs7 mal sentinel $i")
+    }
+    let mal_fixed = rmal.encode().replace("\"overwrite\":\"true\"", "\"overwrite\":true").replace("\"overwrite\":1", "\"overwrite\":true").replace("\"overwrite\":null", "\"overwrite\":true")
+    c.put("cs7_mal_retry.json", mal_fixed)?
+    let _ = c.want(4, "\"ok_indices\":[]", ["batch", "cs7_mal_retry.json", "--partial", "--json"])?
+    c.same("cs7_exist.txt", "keep\n")?
 }
