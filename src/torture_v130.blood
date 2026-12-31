@@ -907,4 +907,90 @@ fn partial_batch_retry_unconditional(mut c: Case) needs { std.sys.Fs, std.sys.Pr
     c.expect(mdab_rows2.len() == 1 && mdab_rows2[0].contains("sha256_mismatch"), "mcp dry dup 2: ${std.text.join(mdab_rows2, "\n")}")
     c.same("m/da", abc)?
     c.same("m/db", abc)?
+
+    partial_batch_retry_fresh_create_and_nested_dup(mut c)?
+}
+
+/// Check 59 Astra QA regressions (CLI + MCP):
+/// 11) Fresh "op":"create" + failed sibling pins after_sha (or CONFLICT_SENTINEL_SHA for sibling create),
+///     blocking intervening external writes with exit 4 while clean retries apply.
+/// 12) Recursive duplicate JSON keys (nested objects, arrays of objects, Unicode escapes) pin CONFLICT_SENTINEL_SHA.
+fn partial_batch_retry_fresh_create_and_nested_dup(mut c: Case) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let sha_a = digest("a")
+
+    // 11a. Exact Astra repro #1 (CLI): fresh create + lines edit -> pins sha_a; external write exits 4, clean replay exits 0.
+    c.put("fc_spec.json", r#"[{"op":"create","file":"fc","content":"a"},{"op":"lines","file":"fc","start":1,"end":1,"new":"A"}]"#)?
+    let fc = c.want(2, sha_a, ["batch", "fc_spec.json", "--partial", "--json"])?
+    c.same("fc", "a")?
+    let fc_v = std.json.Value.parse(fc.out) ?? .Null
+    let fc_r0 = (fc_v.get("retry_spec") ?? .Null).at(0) ?? .Null
+    c.expect((fc_r0.get("sha256") ?? .Null).as_str() == Option.Some(sha_a.clone()), "fresh create pin: ${fc_r0.encode()}")
+    c.put("fc_retry.json", (fc_v.get("retry_spec") ?? .Null).encode())?
+    c.put("fc", "external")?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "fc_retry.json", "--partial", "--json"])?
+    c.same("fc", "external")?
+    c.put("fc", "a")?
+    let _ = c.want(0, "", ["batch", "fc_retry.json", "--partial", "--json"])?
+    c.same("fc", "A")?
+
+    // 11b. Fresh create + second failing create (CLI): overwrite guard refuses without overwrite, sentinel exits 4 with overwrite.
+    c.put("fc2_spec.json", r#"[{"op":"create","file":"fc2","content":"a"},{"op":"create","file":"fc2","content":"b"}]"#)?
+    let fc2 = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "fc2_spec.json", "--partial", "--json"])?
+    c.same("fc2", "a")?
+    let fc2_v = std.json.Value.parse(fc2.out) ?? .Null
+    let fc2_enc = (fc2_v.get("retry_spec") ?? .Null).encode()
+    c.put("fc2_retry.json", fc2_enc)?
+    let _ = c.want(2, "exists", ["batch", "fc2_retry.json", "--json"])?
+    c.same("fc2", "a")?
+    c.put("fc2_retry_ow.json", fc2_enc.replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true"))?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "fc2_retry_ow.json", "--json"])?
+    c.same("fc2", "a")?
+
+    // 11c. Exact Astra repro #1 via MCP bedit_batch.
+    let mfc1 = rpc_call(30, "bedit_batch", r#"{"partial":true,"edits":[{"op":"create","file":"mfc","content":"a"},{"op":"lines","file":"mfc","start":1,"end":1,"new":"A"}]}"#)
+    let mfc_rows1 = mcp_calls(c, "m", mfc1)?
+    c.expect(mfc_rows1.len() == 1 && mfc_rows1[0].contains(sha_a), "mcp fresh create 1: ${std.text.join(mfc_rows1, "\n")}")
+    if c.wrong != "" { return }
+    c.same("m/mfc", "a")?
+    let mfc_sc = ((std.json.Value.parse(mfc_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mfc_retry = (mfc_sc.get("retry_spec") ?? .Null).encode()
+    c.put("m/mfc", "external")?
+    let mfc_ext = rpc_call(31, "bedit_batch", "{\"partial\":true,\"edits\":$mfc_retry}")
+    let mfc_rows_ext = mcp_calls(c, "m", mfc_ext)?
+    c.expect(mfc_rows_ext.len() == 1 && mfc_rows_ext[0].contains("sha256_mismatch"), "mcp fresh create ext: ${std.text.join(mfc_rows_ext, "\n")}")
+    c.same("m/mfc", "external")?
+    c.put("m/mfc", "a")?
+    let mfc_ok = rpc_call(32, "bedit_batch", "{\"partial\":true,\"edits\":$mfc_retry}")
+    let mfc_rows_ok = mcp_calls(c, "m", mfc_ok)?
+    c.expect(mfc_rows_ok.len() == 1 && mfc_rows_ok[0].contains("\"isError\":false"), "mcp fresh create ok: ${std.text.join(mfc_rows_ok, "\n")}")
+    c.same("m/mfc", "A")?
+
+    // 12a. Exact Astra repro #2 (CLI): nested duplicate JSON keys under --partial --dry-run (object, array of objects, Unicode escape).
+    c.put("nd", "a")?
+    c.put("nd_spec.json", r#"[{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}},{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":[{"\u0078":1,"x":2}]}]"#)?
+    let nd = c.want(2, CONFLICT_SENTINEL_SHA, ["batch", "nd_spec.json", "--partial", "--dry-run", "--json"])?
+    c.same("nd", "a")?
+    let nd_v = std.json.Value.parse(nd.out) ?? .Null
+    let nd_retry = nd_v.get("retry_spec") ?? .Null
+    for i in 0..2u64 {
+        let item = nd_retry.at(i) ?? .Null
+        c.expect((item.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA), "nested dup $i: ${item.encode()}")
+    }
+    let nd_fixed = nd_retry.encode().replace(",\"oops\":{\"x\":1,\"x\":2}", "").replace(",\"oops\":[{\"x\":1,\"x\":2}]", "")
+    c.put("nd_retry.json", nd_fixed)?
+    let _ = c.want(4, "sha256_mismatch", ["batch", "nd_retry.json", "--json"])?
+    c.same("nd", "a")?
+
+    // 12b. Exact Astra repro #2 via MCP bedit_batch (dry_run: true).
+    c.put("m/nd", "a")?
+    let mnd1 = rpc_call(33, "bedit_batch", r#"{"partial":true,"dry_run":true,"edits":[{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}},{"op":"lines","file":"nd","start":1,"end":1,"new":"A","oops":[{"\u0078":1,"x":2}]}]}"#)
+    let mnd_rows1 = mcp_calls(c, "m", mnd1)?
+    c.expect(mnd_rows1.len() == 1 && mnd_rows1[0].contains(CONFLICT_SENTINEL_SHA), "mcp nested dup 1: ${std.text.join(mnd_rows1, "\n")}")
+    if c.wrong != "" { return }
+    let mnd_sc = ((std.json.Value.parse(mnd_rows1[0]) ?? .Null).get("result") ?? .Null).get("structuredContent") ?? .Null
+    let mnd_fixed = (mnd_sc.get("retry_spec") ?? .Null).encode().replace(",\"oops\":{\"x\":1,\"x\":2}", "").replace(",\"oops\":[{\"x\":1,\"x\":2}]", "")
+    let mnd2 = rpc_call(34, "bedit_batch", "{\"partial\":true,\"edits\":$mnd_fixed}")
+    let mnd_rows2 = mcp_calls(c, "m", mnd2)?
+    c.expect(mnd_rows2.len() == 1 && mnd_rows2[0].contains("sha256_mismatch"), "mcp nested dup 2: ${std.text.join(mnd_rows2, "\n")}")
+    c.same("m/nd", "a")?
 }

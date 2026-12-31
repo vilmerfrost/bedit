@@ -42,7 +42,9 @@ Use --expected-sha256 HASH for a full pre-image guard. Use bedit undo receipt.js
 Secrets (.env, *.pem, *.key, ..), .git and links out of the root are off limits.
 
 Exit 0 done, 1 a torture check failed, 2 the request does not fit the file, 3 off limits,
-4 the file is not the version you read, 5 the disk failed. After 2, 3 and 4 no file has changed.
+4 the file is not the version you read, 5 the disk failed. In default atomic mode, exits 2, 3 and 4
+leave every file unchanged; with --partial, valid non-conflicting sibling edits commit while failed
+entries return guarded retry_spec items.
 "#
 
 const CREATE_HELP: str = r#"Create a file atomically in place of shell redirection.

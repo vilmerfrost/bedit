@@ -296,7 +296,7 @@ fn spans_overlap_any(candidate: Vec<Span>, applied: Vec<Span>) -> bool {
 enum RawGuard { Absent, Matched, Mismatched }
 
 @derive(Copy, Eq)
-enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous }
+enum RetryConflict { None, Overlap, Unprovable, LineBoundary, Ambiguous, CreateConflict }
 
 const CONFLICT_SENTINEL_SHA: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -337,13 +337,36 @@ fn pin_conflict_sentinel(raw: std.json.Value) -> std.json.Value {
     json_set_str(raw, "expected_sha256", CONFLICT_SENTINEL_SHA)
 }
 
-fn has_duplicate_keys(v: std.json.Value) -> bool {
-    let std.json.Value.Object { keys, values: _ } = v else { return false }
-    let seen = Set.new<str>()
-    for i in 0..keys.len() {
-        if !seen.insert(keys.get(i).clone()) { return true }
+const MAX_DUP_KEY_DEPTH: u64 = 64
+
+fn has_duplicate_keys_at(v: std.json.Value, depth: u64) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if depth >= MAX_DUP_KEY_DEPTH { return true }
+            let seen = Set.new<str>()
+            let n = keys.len()
+            for i in 0..n {
+                if !seen.insert(keys.get(i).clone()) { return true }
+            }
+            let vn = values.len()
+            for i in 0..vn {
+                if has_duplicate_keys_at(values.get(i), depth + 1) { return true }
+            }
+            false
+        },
+        .List { items } => {
+            if depth >= MAX_DUP_KEY_DEPTH { return true }
+            for i in 0..items.len() {
+                if has_duplicate_keys_at(items.get(i), depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
     }
-    false
+}
+
+fn has_duplicate_keys(v: std.json.Value) -> bool {
+    has_duplicate_keys_at(v, 0)
 }
 
 fn inspect_raw_guard(raw: std.json.Value, pre_sha: str) -> RawGuard {
@@ -681,6 +704,43 @@ fn build_retry_overrides(src: [u8], path: str, orig_lines: Lines, new_bytes: [u8
     }
 }
 
+fn adjust_fresh_create_retry_raw(raw: std.json.Value, after_sha: str) -> (std.json.Value, RetryConflict) {
+    let std.json.Value.Object { .. } = raw else { return (raw.clone(), .None) }
+    if has_duplicate_keys(raw) {
+        return (pin_conflict_sentinel(raw), .Ambiguous)
+    }
+    let op = (raw.get("op") ?? .Null).as_str() ?? ""
+    if op == "create" || op == "remove" {
+        return (pin_conflict_sentinel(raw), .CreateConflict)
+    }
+    let guard = inspect_raw_guard(raw, after_sha)
+    if guard is .Mismatched { return (raw.clone(), .None) }
+    if guard is .Matched {
+        let out = json_set_str(raw, "sha256", after_sha)
+        return (json_set_str(out, "expected_sha256", after_sha), .None)
+    }
+    (json_upsert_str(raw, "sha256", after_sha), .None)
+}
+
+/// Pins post-create SHA-256 (or conflict sentinel for duplicate keys / sibling create) on failed
+/// sibling edits targeting a file freshly created in partial mode.
+fn build_fresh_create_retry_overrides(new_bytes: [u8], orig_edits: Vec<u64>, extra_failed: Vec<u64>,
+                                      accepted_edits: Vec<u64>, items: Vec<BatchEntry>,
+                                      mut overrides: Map<u64, std.json.Value>,
+                                      mut conflicts: Map<u64, RetryConflict>) {
+    let ok = Set.new<u64>()
+    for idx in accepted_edits { let _ = ok.insert(idx) }
+    let after_sha = digest(new_bytes)
+    let candidates: Vec<u64> = []
+    for idx in orig_edits { if !ok.contains(idx) { candidates.push(idx) } }
+    for idx in extra_failed { if !ok.contains(idx) { candidates.push(idx) } }
+    for idx in candidates {
+        let (adjusted, conflict) = adjust_fresh_create_retry_raw(items[idx].raw, after_sha)
+        overrides.insert(idx, adjusted)
+        if !(conflict is .None) { conflicts.insert(idx, conflict) }
+    }
+}
+
 fn resolve_group(a: Access, file: str, by_name: Map<str, u64>, by_path: Map<str, u64>) -> Option<u64> needs { std.sys.Fs } {
     if file == "" { return .None }
     if by_name.lookup(file) is .Some(g) { return .Some(g) }
@@ -768,7 +828,7 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
     let file_retries = Map.new<u64, std.json.Value>()
     let file_conflicts = Map.new<u64, RetryConflict>()
     let file_modified = false
-    if opt.partial && !opt.dry && !remove && !(std.bytes.cmp(src, bytes) is .Equal) {
+    if opt.partial && !opt.dry && !remove && (g.fresh || !(std.bytes.cmp(src, bytes) is .Equal)) {
         refresh_hints(bytes, g.file.path, missed, mut errors)
         let pre_sha = if g.sha256 != "" { g.sha256.clone() } else { digest(src) }
         if !create {
@@ -780,6 +840,10 @@ fn plan_batch_group(mut tx: Transaction, move g: Group, items: Vec<BatchEntry>, 
             let whole: Vec<Span> = [Span { from: 0, to: src.len(), text: bytes.clone() }]
             build_retry_overrides(src, g.file.path, lines, bytes, whole, g.edits, g.extra_failed, accepted_edits,
                 items, pre_sha, planned_failed_spans, true, mut file_retries, mut file_conflicts)
+        } else {
+            file_modified = true
+            build_fresh_create_retry_overrides(bytes, g.edits, g.extra_failed, accepted_edits, items,
+                mut file_retries, mut file_conflicts)
         }
     }
     let path = g.file.rel.clone()
@@ -894,6 +958,7 @@ fn execute_batch(a: Access, items: Vec<BatchEntry>, opt: Options) -> Outcome nee
                     .LineBoundary => ". An applied edit merged or altered the target line boundary on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
                     .Unprovable => ". Target coordinates could not be proven disjoint from applied edits on this file; retry_spec is pinned to the pre-edit sha256, so re-read the file before retrying",
                     .Ambiguous => ". Target could not be proven disjoint across duplicate JSON keys; retry_spec is pinned to a conflict sentinel sha256, so fix the entry and re-read the file before retrying",
+                    .CreateConflict => ". Target file was created by an applied edit in this batch; retry_spec is pinned to a conflict sentinel sha256, so re-read the file before retrying",
                     .None => "",
                 }
                 if note != "" { errors[i].message.push(note) }

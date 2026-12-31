@@ -1119,3 +1119,178 @@ test "partial batch dry-run duplicate JSON keys pin conflict sentinel sha256" {
         assert std.sys.Fs.read_text(tmp.join("ma")?)? == orig && std.sys.Fs.read_text(tmp.join("mb")?)? == orig
     }
 }
+
+test "partial batch fresh create pins post-create sha256 on sibling retry_spec" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-fresh-create")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let sha_a = digest("a")
+        let sha_empty = digest("")
+
+        // 1a. Exact repro: fresh create + sibling lines edit -> pins digest("a").
+        let spec = r#"[{"op":"create","file":"f","content":"a"},{"op":"lines","file":"f","start":1,"end":1,"new":"A"}]"#
+        let out = execute_batch(a, parse_batch_items(spec)?, Options { partial: true })?
+        assert !out.ok && out.applied == Option.Some(1u64) && out.failed == Option.Some(1u64)
+        assert out.edits[0].status == "applied" && out.edits[1].code == "overlap"
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "a"
+        let .Some(retry) = out.retry_spec else { assert false; return }
+        assert retry.len() == 1
+        assert (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(sha_a.clone())
+
+        // Intervening external write -> replay MUST exit 4 (sha256_mismatch) and leave f as "external".
+        std.sys.Fs.write_atomic(tmp.join("f")?, "external")?
+        let retry_json = std.json.encode(retry)
+        let rej = try { let _ = execute_batch(a, parse_batch_items(retry_json)?, Options {})?; assert false; return } catch { r => r }
+        assert rej.exit() == 4 && rej.errors[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "external"
+        let rej_p = execute_batch(a, parse_batch_items(retry_json)?, Options { partial: true })?
+        assert !rej_p.ok && rej_p.exit == Option.Some(4u8) && rej_p.edits[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "external"
+
+        // 1b. Without external edit, replay applies cleanly and updates f to "A".
+        std.sys.Fs.write_atomic(tmp.join("f")?, "a")?
+        let ok = execute_batch(a, parse_batch_items(retry_json)?, Options { partial: true })?
+        assert ok.ok && ok.applied == Option.Some(1u64)
+        assert std.sys.Fs.read_text(tmp.join("f")?)? == "A"
+
+        // 2. Same exact repro via MCP bedit_batch (external edit blocked, clean replay applies).
+        let m1 = respond(a, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"create","file":"mf","content":"a"},{"op":"lines","file":"mf","start":1,"end":1,"new":"A"}]}}}"#)
+        assert m1.failed && m1.text.contains(sha_a)
+        assert std.sys.Fs.read_text(tmp.join("mf")?)? == "a"
+        let sc1 = ((std.json.Value.parse(m1.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+        let mretry = (sc1.get("retry_spec") ?? .Null).encode()
+        std.sys.Fs.write_atomic(tmp.join("mf")?, "external")?
+        let m_ext = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":$mretry}}}")
+        assert m_ext.failed && m_ext.text.contains("sha256_mismatch")
+        assert std.sys.Fs.read_text(tmp.join("mf")?)? == "external"
+        std.sys.Fs.write_atomic(tmp.join("mf")?, "a")?
+        let m_ok = respond(a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_batch\",\"arguments\":{\"partial\":true,\"edits\":$mretry}}}")
+        assert !m_ok.failed && std.sys.Fs.read_text(tmp.join("mf")?)? == "A"
+
+        // 3. Empty fresh create + sibling insert: still pins digest("") so external write exits 4.
+        let emp_spec = r#"[{"op":"create","file":"emp","content":""},{"op":"insert","file":"emp","end":0,"new":"first"}]"#
+        let emp_out = execute_batch(a, parse_batch_items(emp_spec)?, Options { partial: true })?
+        assert !emp_out.ok && emp_out.applied == Option.Some(1u64) && std.sys.Fs.read_text(tmp.join("emp")?)? == ""
+        let .Some(emp_retry) = emp_out.retry_spec else { assert false; return }
+        assert (emp_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(sha_empty)
+        std.sys.Fs.write_atomic(tmp.join("emp")?, "external")?
+        let emp_rej = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(emp_retry))?, Options {})?; assert false; return } catch { r => r }
+        assert emp_rej.exit() == 4 && emp_rej.errors[0].code == "sha256_mismatch"
+        assert std.sys.Fs.read_text(tmp.join("emp")?)? == "external"
+        std.sys.Fs.write_atomic(tmp.join("emp")?, "")?
+        let emp_ok = execute_batch(a, parse_batch_items(std.json.encode(emp_retry))?, Options {})?
+        assert emp_ok.ok && std.sys.Fs.read_text(tmp.join("emp")?)? == "first\n"
+
+        // 4. Fresh create followed by second failing create on same file: pins conflict sentinel & keeps overwrite guard safe.
+        let dup_cr = r#"[{"op":"create","file":"c1","content":"a"},{"op":"create","file":"c1","content":"b"}]"#
+        let cr_out = execute_batch(a, parse_batch_items(dup_cr)?, Options { partial: true })?
+        assert !cr_out.ok && cr_out.applied == Option.Some(1u64) && std.sys.Fs.read_text(tmp.join("c1")?)? == "a"
+        let .Some(cr_retry) = cr_out.retry_spec else { assert false; return }
+        assert (cr_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        // Replay without overwrite refuses with exists (exit 2) and leaves c1 intact.
+        let cr_ex = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(cr_retry))?, Options {})?; assert false; return } catch { r => r }
+        assert cr_ex.exit() == 2 && cr_ex.errors[0].code == "exists" && std.sys.Fs.read_text(tmp.join("c1")?)? == "a"
+        // Replay after adding overwrite:true refuses with sha256_mismatch (exit 4) both on "a" and on "external".
+        let cr_ow_json = std.json.encode(cr_retry).replace("\"content\":\"b\"", "\"content\":\"b\",\"overwrite\":true")
+        let cr_ow1 = try { let _ = execute_batch(a, parse_batch_items(cr_ow_json)?, Options {})?; assert false; return } catch { r => r }
+        assert cr_ow1.exit() == 4 && cr_ow1.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("c1")?)? == "a"
+        std.sys.Fs.write_atomic(tmp.join("c1")?, "external")?
+        let cr_ow2 = try { let _ = execute_batch(a, parse_batch_items(cr_ow_json)?, Options {})?; assert false; return } catch { r => r }
+        assert cr_ow2.exit() == 4 && cr_ow2.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("c1")?)? == "external"
+
+        // Second create already carrying overwrite:true also pins conflict sentinel and never silently clobbers c2.
+        let dup_cr_ow = r#"[{"op":"create","file":"c2","content":"a"},{"op":"create","file":"c2","content":"b","overwrite":true}]"#
+        let crow_out = execute_batch(a, parse_batch_items(dup_cr_ow)?, Options { partial: true })?
+        assert !crow_out.ok && crow_out.applied == Option.Some(1u64) && std.sys.Fs.read_text(tmp.join("c2")?)? == "a"
+        let .Some(crow_retry) = crow_out.retry_spec else { assert false; return }
+        assert (crow_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let crow_rep = try { let _ = execute_batch(a, parse_batch_items(std.json.encode(crow_retry))?, Options {})?; assert false; return } catch { r => r }
+        assert crow_rep.exit() == 4 && crow_rep.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("c2")?)? == "a"
+
+        // 5. Fresh create + sibling with nested duplicate JSON key pins conflict sentinel (exit 4 even without external edit).
+        let cr_dup_key = r#"[{"op":"create","file":"c3","content":"a"},{"op":"lines","file":"c3","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}}]"#
+        let ck_out = execute_batch(a, parse_batch_items(cr_dup_key)?, Options { partial: true })?
+        assert !ck_out.ok && ck_out.applied == Option.Some(1u64) && std.sys.Fs.read_text(tmp.join("c3")?)? == "a"
+        let .Some(ck_retry) = ck_out.retry_spec else { assert false; return }
+        assert (ck_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        let ck_fixed = std.json.encode(ck_retry).replace(",\"oops\":{\"x\":1,\"x\":2}", "")
+        let ck_rep = try { let _ = execute_batch(a, parse_batch_items(ck_fixed)?, Options {})?; assert false; return } catch { r => r }
+        assert ck_rep.exit() == 4 && ck_rep.errors[0].code == "sha256_mismatch" && std.sys.Fs.read_text(tmp.join("c3")?)? == "a"
+    }
+}
+
+test "partial batch recursive duplicate JSON keys pin conflict sentinel sha256" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-partial-nested-dup")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = Access.open([tmp.path().clone()], true)?
+        let orig = "a"
+        let pre = digest(orig)
+        std.sys.Fs.write_atomic(tmp.join("f")?, orig)?
+
+        // 1. Exact repro: nested object duplicate keys under --partial --dry-run, live --partial, and atomic.
+        let nested_spec = r#"[{"op":"lines","file":"f","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}}]"#
+        for dry in [true, false] {
+            let out = execute_batch(a, parse_batch_items(nested_spec)?, Options { dry, partial: true })?
+            assert !out.ok && out.applied == Option.Some(0u64) && out.failed == Option.Some(1u64)
+            assert out.edits[0].reason.contains("conflict sentinel sha256")
+            assert std.sys.Fs.read_text(tmp.join("f")?)? == orig
+            let .Some(retry) = out.retry_spec else { assert false; return }
+            assert (retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            let stripped = std.json.encode(retry).replace(",\"oops\":{\"x\":1,\"x\":2}", "")
+            let rej = try { let _ = execute_batch(a, parse_batch_items(stripped)?, Options {})?; assert false; return } catch { r => r }
+            assert rej.exit() == 4 && rej.errors[0].code == "sha256_mismatch"
+            assert std.sys.Fs.read_text(tmp.join("f")?)? == orig
+        }
+        // Atomic mode rejects and leaves f untouched.
+        let atomic_rej = try { let _ = execute_batch(a, parse_batch_items(nested_spec)?, Options {})?; assert false; return } catch { r => r }
+        assert atomic_rej.exit() == 2 && std.sys.Fs.read_text(tmp.join("f")?)? == orig
+
+        // 2. Arrays of objects, deeply nested objects, Unicode-escaped nested keys, and real sha256 override.
+        let variants: Vec<str> = [
+            r#"[{"op":"lines","file":"f","start":1,"end":1,"new":"A","oops":[{"x":1,"x":2}]}]"#,
+            r#"[{"op":"lines","file":"f","start":1,"end":1,"new":"A","oops":{"a":{"b":[{"c":1,"c":2}]}}}]"#,
+            r#"[{"op":"lines","file":"f","start":1,"end":1,"new":"A","oops":{"\u0078":1,"x":2}}]"#,
+            r#"[{"op":"lines","file":"f","start":1,"end":1,"new":"A","oops":[{"\u005c":1,"\\":2}]}]"#,
+            "[{\"op\":\"lines\",\"file\":\"f\",\"start\":1,\"end\":1,\"new\":\"A\",\"sha256\":\"$pre\",\"oops\":{\"\\u0078\":1,\"x\":2}}]",
+            "[{\"op\":\"lines\",\"file\":\"f\",\"start\":1,\"end\":1,\"new\":\"A\",\"expected_sha256\":\"$pre\",\"oops\":[{\"x\":1,\"x\":2}]}]",
+        ]
+        for vspec in variants {
+            let vout = execute_batch(a, parse_batch_items(vspec)?, Options { dry: true, partial: true })?
+            assert !vout.ok && vout.failed == Option.Some(1u64)
+            let .Some(vretry) = vout.retry_spec else { assert false; return }
+            let pinned = (vretry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA) ||
+                         (vretry[0].get("expected_sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+            assert pinned
+            assert vout.edits[0].reason.contains("conflict sentinel sha256")
+        }
+
+        // 3. Hostile deep nesting beyond depth guard fails closed (pins conflict sentinel without stack overflow).
+        let open_b: str = ""
+        let close_b: str = ""
+        for _ in 0..70u64 { open_b.push("["); close_b.push("]") }
+        let deep_spec = "[{\"op\":\"lines\",\"file\":\"f\",\"start\":1,\"end\":1,\"new\":\"A\",\"oops\":${open_b}1${close_b}}]"
+        let deep_out = execute_batch(a, parse_batch_items(deep_spec)?, Options { dry: true, partial: true })?
+        assert !deep_out.ok && deep_out.failed == Option.Some(1u64)
+        let .Some(deep_retry) = deep_out.retry_spec else { assert false; return }
+        assert (deep_retry[0].get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+
+        // 4. Same repros via MCP bedit_batch (dry_run true & false, nested object, array of objects, Unicode escape).
+        std.sys.Fs.write_atomic(tmp.join("mf")?, orig)?
+        let mcp_cases: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"dry_run":true,"edits":[{"op":"lines","file":"mf","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"partial":true,"edits":[{"op":"lines","file":"mf","start":1,"end":1,"new":"A","oops":[{"\u0078":1,"x":2}]}]}}}"#,
+        ]
+        for req in mcp_cases {
+            let ans = respond(a, req)
+            assert ans.failed && ans.text.contains(CONFLICT_SENTINEL_SHA) && ans.text.contains("conflict sentinel sha256")
+            assert std.sys.Fs.read_text(tmp.join("mf")?)? == orig
+            let sc = ((std.json.Value.parse(ans.text)?).get("result") ?? .Null).get("structuredContent") ?? .Null
+            let r0 = (sc.get("retry_spec") ?? .Null).at(0) ?? .Null
+            assert (r0.get("sha256") ?? .Null).as_str() == Option.Some(CONFLICT_SENTINEL_SHA)
+        }
+        let mcp_atomic = respond(a, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"op":"lines","file":"mf","start":1,"end":1,"new":"A","oops":{"x":1,"x":2}}]}}}"#)
+        assert mcp_atomic.failed && std.sys.Fs.read_text(tmp.join("mf")?)? == orig
+    }
+}

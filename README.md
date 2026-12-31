@@ -403,7 +403,7 @@ Use `--root` when needed to reselect the original root.
 | 4 | The file contents or required mode have changed |
 | 5 | The disk failed. The message names any file that could not be put back and where its original is. |
 
-After 2, 3 and 4 no file has changed.
+In default atomic mode, exits `2`, `3`, and `4` leave every file unchanged. With `--partial` (or MCP `partial: true`), valid non-conflicting sibling edits commit while failed entries return guarded `retry_spec` items.
 
 LF in the old text matches CRLF in the file. New text takes the local line endings in either direction, including
 CRLF pasted into an LF file. An unterminated last line uses the previous line's style, or LF if there is none. All other bytes of
@@ -491,7 +491,7 @@ other messages are not recorded.
 
 ## Verify
 
-`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (108 tests), then `./bedit torture-check --all` (59 checks).
+`blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (110 tests), then `./bedit torture-check --all` (59 checks).
 Run `bsynth scan --repo . --json`, `blint check --repo . --pack blood` and `blint check --repo . --pack docs`. All must report zero findings.
 The suite needs Git for temporary worktrees of regular and bare repositories. It checks concurrent creation and worktree access. The batch
 checks include folder reuse, identical metadata with stale bytes, whole declarations, multi-file renames and a third file with an invalid line, a stale hash or a directory that refuses writes. See [AGENTS.md](AGENTS.md).
