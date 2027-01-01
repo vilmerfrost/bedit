@@ -41,7 +41,10 @@ fn scope_of(a: Access, paths: Vec<str>, globs: Vec<str>) -> Scope needs { std.sy
         let full = mac_alias(std.path.normalize(if p.starts_with("/") { p.clone() } else { child_path(a.base, p) }))
         if full == out.root { out.paths.push(""); continue }
         let start = under(out.root, full) ?? fail Refusal { file: p.clone(), ..Refusal.new("outside", "paths must lie inside ${out.root}") }
-        if entry(full)?.is_none() { fail Refusal { file: p.clone(), ..Refusal.new("no_such_file", "no such file or folder") } }
+        let .Some(st) = entry(full)? else { fail Refusal { file: p.clone(), ..Refusal.new("no_such_file", "no such file or folder") } }
+        if (p.ends_with("/") || p.ends_with("/.")) && !(st.kind is .Dir) {
+            fail Refusal { file: p.clone(), ..usage("expected a folder path") }
+        }
         out.paths.push(full[start..].clone())
     }
     out

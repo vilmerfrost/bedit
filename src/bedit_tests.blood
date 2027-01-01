@@ -800,3 +800,102 @@ test "batch explains overlaps and dependencies and refuses malformed guards" {
         assert code_of(Edit { file: "a", op: .Replace, old: "one", text: "two", line: 1, expected_matches: .Some(2) }) == "usage"
     }
 }
+
+priv layer CaptureOut(out_path: str, err_path: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let cur = try { std.sys.Fs.read(out_path)? } catch { std.sys.IoError { .. } => [] }
+        for b in bytes { cur.push(b) }
+        std.sys.Fs.write_atomic(out_path, cur)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let cur = try { std.sys.Fs.read(err_path)? } catch { std.sys.IoError { .. } => [] }
+        for b in bytes { cur.push(b) }
+        std.sys.Fs.write_atomic(err_path, cur)?
+    }
+    ..
+}
+
+test "trailing /. and / paths are refused consistently across CLI and MCP" {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-trailing-dot")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$base/dir")?
+        std.sys.Fs.write_atomic("$base/f", "hello\n")?
+        std.sys.Fs.write_atomic("$base/dir/file", "hello\n")?
+        let a = Access.open([base.clone()], true)?
+
+        // Direct load / read_input / scope_of checks.
+        for bad in ["f/.", "dir/file/.", "f/", "dir/file/", "f/./.", "dir/file/./", "$base/f/."] {
+            let err = try { let _ = load(a, bad)?; Refusal.new("ok", "") } catch { r => r }
+            assert err.code == "usage" && err.exit() == 2 && err.message == "expected a file name"
+            let in_err = try { let _ = read_input("$base/$bad")?; Refusal.new("ok", "") } catch { r => r }
+            assert in_err.code == "usage" && in_err.exit() == 2 && in_err.message == "expected a file name"
+        }
+        // Valid normalized paths still load cleanly.
+        assert load(a, "./f")?.rel == "f"
+        assert load(a, "dir/./file")?.rel == "dir/file"
+
+        // scope_of refuses non-directory trailing /. while allowing directories.
+        let scope_err = try { let _ = scope_of(a, ["f/."], [])?; Refusal.new("ok", "") } catch { r => r }
+        assert scope_err.code == "usage" && scope_err.exit() == 2
+        let ok_scope = scope_of(a, ["dir/."], [])?
+        assert ok_scope.paths.len() == 1 && ok_scope.paths[0] == "dir"
+
+        // CLI paths: replace, lines, create, batch input all refuse trailing /. with exit 2 usage.
+        let cli_cases: Vec<Vec<str>> = [
+            ["replace", "f/.", "--root", base.clone(), "--old", "hello", "--new", "world", "--json"],
+            ["replace", "dir/file/.", "--root", base.clone(), "--old", "hello", "--new", "world", "--json"],
+            ["lines", "f/.", "--root", base.clone(), "--start", "1", "--new", "world", "--json"],
+            ["create", "f/.", "--root", base.clone(), "--content", "world", "--json"],
+            ["batch", "$base/f/.", "--root", base.clone(), "--json"],
+        ]
+        for idx in 0..cli_cases.len() {
+            let out_p = "$base/.out_$idx"
+            let err_p = "$base/.err_$idx"
+            let exit_code = provide { CaptureOut(out_p, err_p) } { run(cli_cases[idx])? }
+            assert exit_code == 2
+            let body = std.json.Value.parse(std.sys.Fs.read_text(out_p)?) ?? .Null
+            let first = (body.get("errors") ?? .Null).at(0) ?? .Null
+            assert (body.get("ok") ?? .Null).as_bool() == Option.Some(false)
+            assert (body.get("exit") ?? .Null).as_u64() == Option.Some(2)
+            assert (first.get("code") ?? .Null).as_str() == Option.Some("usage")
+            assert (first.get("message") ?? .Null).as_str() == Option.Some("expected a file name")
+        }
+
+        // MCP paths: both without and with explicit per-call root refuse identically.
+        let mcp_reqs: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"f/.","old":"hello","new":"world"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":"dir/file/.","old":"hello","new":"world"}}}"#,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_replace\",\"arguments\":{\"root\":${std.json.encode(base)},\"file\":\"f/.\",\"old\":\"hello\",\"new\":\"world\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bedit_replace\",\"arguments\":{\"root\":${std.json.encode(base)},\"file\":\"dir/file/.\",\"old\":\"hello\",\"new\":\"world\"}}}",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bedit_create","arguments":{"file":"f/.","content":"world"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bedit_lines","arguments":{"file":"f/.","start":1,"new":"world"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bedit_batch","arguments":{"edits":[{"op":"replace","file":"f/.","old":"hello","new":"world"}]}}}"#,
+        ]
+        for req in mcp_reqs {
+            let ans = respond(a, req)
+            assert ans.failed
+            let parsed = std.json.Value.parse(ans.text) ?? .Null
+            let res = parsed.get("result") ?? .Null
+            assert (res.get("isError") ?? .Null).as_bool() == Option.Some(true)
+            let sc = res.get("structuredContent") ?? .Null
+            let first = (sc.get("errors") ?? .Null).at(0) ?? .Null
+            assert (sc.get("exit") ?? .Null).as_u64() == Option.Some(2)
+            assert (first.get("code") ?? .Null).as_str() == Option.Some("usage")
+            assert (first.get("message") ?? .Null).as_str() == Option.Some("expected a file name")
+        }
+
+        // Secret paths with trailing /. remain off-limits (exit 3, code "secret") across CLI and MCP.
+        let sec_exit = provide { CaptureOut("$base/.sec_out", "$base/.sec_err") } {
+            run(["replace", ".env/.", "--root", base.clone(), "--old", "a", "--new", "b", "--json"])?
+        }
+        assert sec_exit == 3
+        let sec_mcp = respond(a, r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bedit_replace","arguments":{"file":".env/.","old":"a","new":"b"}}}"#)
+        assert sec_mcp.failed && sec_mcp.text.contains("\"code\":\"secret\"") && sec_mcp.text.contains("\"exit\":3")
+
+        // Target files remain completely unmodified.
+        assert std.sys.Fs.read_text("$base/f")? == "hello\n"
+        assert std.sys.Fs.read_text("$base/dir/file")? == "hello\n"
+    }
+}
