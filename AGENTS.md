@@ -2,7 +2,7 @@
 
 ## Rule #1: run `blood guide` first
 
-Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide packages` and `blood guide list`, and
+Use Blood `0.0.30`. Before you write Blood code, run `blood guide`, `blood guide std`, `blood guide packages` and `blood guide list`, and
 `blood show <symbol>` for every signature you use. Never guess Rust, Zig or Go syntax.
 
 ## Use it

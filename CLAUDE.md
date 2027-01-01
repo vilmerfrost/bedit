@@ -1,6 +1,6 @@
 # CLAUDE.md: `bedit` v1.3.0
 
-1. **Rule #1:** use Blood `0.0.28`. Run `blood guide`, `blood guide std`, `blood guide packages` and `blood show <symbol>` before you write Blood code.
+1. **Rule #1:** use Blood `0.0.30`. Run `blood guide`, `blood guide std`, `blood guide packages` and `blood show <symbol>` before you write Blood code.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines
    or less, writes in `commit.blood` only.
 3. **Doubt is a refusal.** A near match is a hint, never an edit.

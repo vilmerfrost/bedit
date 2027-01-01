@@ -1,7 +1,7 @@
 # bedit 1.3.0
 
 Create files, edit text, lines or declarations, and rename, move and re-parameterize code across a repository. One binary, as a command line
-tool and as an MCP server. Pure Blood `0.0.28`; no Python. macOS (arm64) and Linux (x86_64).
+tool and as an MCP server. Pure Blood `0.0.30`; no Python. macOS (arm64) and Linux (x86_64).
 
 ```sh
 bedit create docs/notes.md --mkdir --content '# Notes'
@@ -20,7 +20,7 @@ bedit rename-symbol loadUser fetchUser --dry-run
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) `0.0.28` and `clang` (on Linux also `lld`).
+Needs [Blood](https://github.com/anomalyco/blood) `0.0.30` and `clang` (on Linux also `lld`).
 
 ```sh
 git clone https://github.com/vilmerfrost/bedit && cd bedit

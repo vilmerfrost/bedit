@@ -1,7 +1,7 @@
 # bedit Status
 
 - **Version:** `1.3.0`
-- **Toolchain:** Blood `0.0.28`, `bsafe 0.4.0`, `btelemetry 0.4.0` and the first-party package `walk`. No Python.
+- **Toolchain:** Blood `0.0.30`, `bsafe 0.4.0`, `btelemetry 0.4.0` and the first-party package `walk`. No Python.
 - **1.3.0** adds eight commands, each also an MCP tool: `add-import`, `remove-import`, `rename-symbol`, `propagate-param`,
   `move-block`, `edit-table-cell`, `split-string` and `scratch`. It adds `--mirror`, `--mirror-check` and notes about claims of
   other checkouts. Twenty creators of one file now always give the losers exit 2. Before, a loser could get exit 3 for a moment.
