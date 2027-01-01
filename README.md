@@ -293,7 +293,8 @@ still agrees. A file without a handle is never touched.
 
 Lines count from 1 and `--end` is inclusive. With only `--start`, replace one line. `--insert-after 0` is the top.
 Line replacement terminates the slice when the original ended in a newline. At an unterminated EOF, a
-replacement or append ends with a newline only if supplied. Appending there first adds the separator.
+replacement or append ends with a newline only if supplied. Appending there first adds the separator, unless another
+edit of the batch ends or removes that line already.
 Inserting into an empty file adds a newline. An empty replacement of a terminated line leaves a blank line.
 Use `--delete` to remove the line. It cannot be combined with any text input. MCP uses `start`, `end`,
 `insert_before`, `insert_after`, `delete` and inline `new`. Batch insertion uses the fields below.
@@ -408,7 +409,7 @@ Use `--root` when needed to reselect the original root.
 
 In default atomic mode, exits `2`, `3`, and `4` leave every file unchanged. Under `--partial` (or MCP `partial: true`), valid non-conflicting sibling edits commit and failed entries are returned in `retry_spec` (with pre-image or post-edit SHA-256 guards pinned on failed modify and overwrite-create entries, and a conflict sentinel SHA-256 on absent targets or structural/duplicate-key conflicts).
 
-LF in the old text matches CRLF in the file. New text takes the local line endings in either direction, including
+LF in the old text matches CRLF in the file, and an old text that begins with LF takes the whole CRLF. New text takes the local line endings in either direction, including
 CRLF pasted into an LF file. An unterminated last line uses the previous line's style, or LF if there is none. All other bytes of
 the file stay as they are, also when they are not UTF-8.
 

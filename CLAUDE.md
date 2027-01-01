@@ -4,7 +4,7 @@
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines
    or less, writes in `commit.blood` only.
 3. **Doubt is a refusal.** A near match is a hint, never an edit.
-4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`150/150`), a release build, `./bedit torture-check --all` (`59/59`), then
+4. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test` (`160/160`), a release build, `./bedit torture-check --all` (`59/59`), then
    `bsynth scan --repo . --json` and `blint check --repo .` with `--pack blood` and `--pack docs`. No findings. On macOS and on Linux.
 5. [README.md](README.md), [STATUS.md](STATUS.md) and the help text change with the behavior, in the same commit.
 6. `create` and `bedit_create` reject links and fence every parent. Use exclusive staging and no-clobber publication by default.
@@ -19,6 +19,7 @@
 11. A new command is a row in `request.blood`. Flags, help, MCP schemas and batch fields come from there. Plans never write: they give hash-bound ranges to `execute`.
 12. `rename-symbol` and `propagate-param` refuse uncertain places by default. An index snapshot is a shortcut, never the list of files to search.
 13. `scratch` touches a file only when its handle, path hash and SHA-256 agree. `clean` also needs an expired handle.
+14. `src/prop_laws_tests.blood` holds planning, dry run, undo and refusal against random values from `bsafe.prop`. Keep the smallest value of a failure as an exact case there.
 
 
 ## Edit contract

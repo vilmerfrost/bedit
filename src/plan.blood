@@ -38,8 +38,9 @@ pub struct Edit {
     spans: Vec<Span> = [],
 }
 
-/// Bytes `from..to` of the original become `text`.
-pub struct Span { from: u64, to: u64, text: Vec<u8>, edit: u64 = 0 }
+/// Bytes `from..to` of the original become `text`. Its first `lead` bytes only end an unterminated last line, and
+/// `settle` drops them when another edit of the batch does that already.
+pub struct Span { from: u64, to: u64, text: Vec<u8>, edit: u64 = 0, lead: u64 = 0 }
 
 fn hex_prefix(s: str) -> bool {
     if s.len() < 12 || s.len() > 64 { return false }
@@ -122,8 +123,9 @@ fn plan_lines(src: [u8], lines: Lines, e: Edit) -> Span fails { Refusal } {
     if at == src.len() && at > 0 && src[at - 1] != '\n' {
         // Behind a last line without a line end: give it one and leave the new last line without.
         let joined: Vec<u8> = if crlf { ['\r', '\n'] } else { ['\n'] }
+        let lead = joined.len()
         for b in text { joined.push(b) }
-        return Span { from: at, to: at, text: joined }
+        return Span { from: at, to: at, text: joined, lead }
     }
     if !ends { if crlf { text.push('\r') }; text.push('\n') }
     Span { from: at, to: at, text }
@@ -308,15 +310,21 @@ fn plan_replace(src: [u8], path: str, lines: Lines, e: Edit) -> Vec<Span> fails 
     // A replacement without LF needs no line lookup. For multiline text reuse both
     // spellings and the line index instead of scanning to EOF for every hit.
     if !has_byte(e.text, '\n') {
-        return [Span { from: at, to: at + needle.len(), text: std.bytes.of_str(e.text) } for at in hits]
+        return [Span { from: hit_start(src, lo, at, needle), to: at + needle.len(), text: std.bytes.of_str(e.text) } for at in hits]
     }
     if hits.len() == 1 {
         let at = hits[0]
-        return [Span { from: at, to: at + needle.len(), text: fit_ends(e.text, crlf_at(src, lines, lines.at(at))) }]
+        return [Span { from: hit_start(src, lo, at, needle), to: at + needle.len(), text: fit_ends(e.text, crlf_at(src, lines, lines.at(at))) }]
     }
     let lf = to_lf(e.text)
     let crlf = to_crlf(e.text)
-    [Span { from: at, to: at + needle.len(), text: if crlf_at(src, lines, lines.at(at)) { crlf.clone() } else { lf.clone() } } for at in hits]
+    [Span { from: hit_start(src, lo, at, needle), to: at + needle.len(), text: if crlf_at(src, lines, lines.at(at)) { crlf.clone() } else { lf.clone() } } for at in hits]
+}
+
+/// Where the replaced bytes of a match at `at` begin. An old text that begins with LF also matches inside a CRLF. Then it
+/// means the whole line end, or a lone CR would stay behind. An old text that ends with CR asks for single bytes.
+fn hit_start(src: [u8], lo: u64, at: u64, needle: [u8]) -> u64 {
+    if needle[0] == '\n' && needle[needle.len() - 1] != '\r' && at > lo && src[at - 1] == '\r' { at - 1 } else { at }
 }
 
 fn line_list(at: Vec<u64>) -> str {
@@ -339,6 +347,19 @@ fn span_conflict(accepted: Vec<Span>, candidate: Vec<Span>, lines: Lines) -> Opt
     try { settle(mut merged, lines)?; .None } catch { r => .Some(r) }
 }
 
+/// Whether what the edits in front of `spans[i]` leave is empty or ends with a line end.
+fn follows_line_end(spans: Vec<Span>, i: u64, lines: Lines) -> bool {
+    let at = spans[i].from
+    let k = i
+    while k > 0 && spans[k - 1].to == at {
+        k -= 1
+        let text = spans[k].text
+        if text.len() > 0 { return text[text.len() - 1] == '\n' }
+        at = spans[k].from
+    }
+    lines.begin(lines.at(at)) == at
+}
+
 /// Orders the spans and refuses two edits of the same bytes.
 fn settle(mut spans: Vec<Span>, lines: Lines) fails { Refusal } {
     spans.sort_by { (a: Span, b: Span) -> Ordering =>
@@ -353,6 +374,11 @@ fn settle(mut spans: Vec<Span>, lines: Lines) fails { Refusal } {
             r.edit = std.num.max(a.edit, b.edit)
             fail r
         }
+    }
+    for i in 0..spans.len() {
+        if spans[i].lead == 0 || !follows_line_end(spans, i, lines) { continue }
+        spans[i].text = spans[i].text.view_of()[spans[i].lead..spans[i].text.len()].to_vec()
+        spans[i].lead = 0
     }
 }
 

@@ -1,0 +1,381 @@
+namespace bedit
+
+// Laws of planning, writing and undo, held against random values from `bsafe.prop`. Everything follows from the seed, so a
+// failure comes back exactly and arrives as its smallest value. To look further, raise the runs or the seed, and keep what
+// you find as an exact case in this file.
+
+/// One edit in terms of any document: `at` and `len` wrap around its size, so that a smaller document keeps its steps.
+/// A `wild` step takes its numbers as they are, and mostly names lines that do not exist.
+@derive(Eq, Show)
+struct Step { kind: u64, at: u64, len: u64, text: str, wild: bool = false }
+
+const KINDS: u64 = 7
+/// Runs of a law that writes files. The others need no disk and run more often.
+const DISK_RUNS: u64 = 40
+const WORDS: [str; 12] = ["a", "b", "a b", "x = 1", "\u{E9}", "e\u{301}", "\u{1F512}", "\u{20AC}", "\t", "--a", "++b", "@@ -1,1 +1,1 @@"]
+
+/// Hostile text without NUL, which bedit refuses. One in three keeps its mixed line ends; the others have one kind.
+priv fn any_text(mut r: bsafe.prop.Rng, max: u64) -> str {
+    let s = r.utf8_string(max).replace("\0", "")
+    match r.range_u64(0, 3) { 0 => s, 1 => s.replace("\r", ""), _ => s.replace("\r", "").replace("\n", "\r\n") }
+}
+
+/// A document of short lines, many of them equal, with one or both kinds of line end and often none at the end.
+priv fn any_doc(mut r: bsafe.prop.Rng) -> str {
+    if r.range_u64(0, 4) == 0 { return any_text(mut r, 120) }
+    let ends = r.range_u64(0, 3)
+    let out: str = ""
+    let n = r.range_u64(0, 12)
+    for i in 0..n {
+        out.push(WORDS[r.range_u64(0, WORDS.len())])
+        if r.bool() { out.push("${r.range_u64(0, 9)}") }
+        if i + 1 == n && r.bool() { break }
+        out.push(if ends == 0 || (ends == 2 && r.bool()) { "\n" } else { "\r\n" })
+    }
+    out
+}
+
+priv fn any_step(mut r: bsafe.prop.Rng) -> Step {
+    let text = if r.bool() { ["", "x", "x\n", "x\ny", "\n", "\nx", "\u{1F512}\r\n"][r.range_u64(0, 7)].clone() } else { any_text(mut r, 12) }
+    Step { kind: r.range_u64(0, KINDS), at: r.range_u64(0, 200), len: r.range_u64(0, 8), text }
+}
+priv fn any_steps(mut r: bsafe.prop.Rng) -> Vec<Step> { [any_step(mut r) for _ in 0..r.range_u64(1, 4)] }
+
+/// Steps of which about half do not fit: lines past the end, line 0, an end before the start, and text that is not there.
+priv fn wild_steps(mut r: bsafe.prop.Rng) -> Vec<Step> {
+    let out = any_steps(mut r)
+    for i in 0..out.len() {
+        if r.bool() { continue }
+        out[i].wild = true
+        for big in [std.u64.MAX, std.i64.MAX.to_u64()] { if r.range_u64(0, 8) == 0 { out[i].len = big } }
+        out[i].at = match r.range_u64(0, 8) { 0 => std.u64.MAX, _ => r.range_u64(0, 14) }
+    }
+    out
+}
+
+priv fn smaller_step(s: Step, k: u64) -> Option<Step> {
+    for turn in 0u64..4 {
+        let n = k / 4
+        match (k + turn) % 4 {
+            0 => if bsafe.prop.shrink_str(s.text, n) is .Some(text) { return .Some(Step { text: text.clone(), ..s.clone() }) },
+            1 => if bsafe.prop.shrink_u64(s.at, n) is .Some(at) { return .Some(Step { at, ..s.clone() }) },
+            2 => if bsafe.prop.shrink_u64(s.len, n) is .Some(len) { return .Some(Step { len, ..s.clone() }) },
+            _ => if s.wild && n == 0 { return .Some(Step { wild: false, ..s.clone() }) },
+        }
+    }
+    .None
+}
+priv fn smaller_steps(steps: Vec<Step>, k: u64) -> Option<Vec<Step>> { bsafe.prop.shrink_vec(steps, k, smaller_step) }
+
+/// The nearest place at or before `at` where a character begins.
+priv fn floor_char(src: [u8], at: u64) -> u64 {
+    let i = std.num.min(at, src.len())
+    while i > 0 && i < src.len() && src[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+priv fn edit_of(src: [u8], s: Step) -> Edit {
+    let e = Edit { file: "a.txt", op: .Replace, text: s.text.clone() }
+    let count = Lines.of(src).count()
+    if s.kind < 3 {
+        let from = floor_char(src, s.at % (src.len() + 1))
+        let to = floor_char(src, from + 1 + s.len % 16)
+        let old = if s.wild { "zz${s.text}" } else { std.bytes.to_str(src[from..std.num.max(from, to)]) ?? "zz" }
+        return match s.kind { 0 => Edit { old, ..e }, 1 => Edit { old, all: true, ..e }, _ => Edit { old, line: if s.wild { s.at } else { Lines.of(src).at(from) }, ..e } }
+    }
+    if s.wild {
+        return match s.kind { 3 => Edit { op: .Lines, start: s.at, end: s.len, ..e }, 4 => Edit { op: .Delete, start: s.at, end: s.len, text: "", ..e },
+            5 => Edit { op: .Before, start: s.at, ..e }, _ => Edit { op: .After, end: s.at, ..e } }
+    }
+    let first = s.at % std.num.max(count, 1) + 1
+    let last = std.num.min(first + s.len % 3, std.num.max(count, 1))
+    match s.kind { 3 => Edit { op: .Lines, start: first, end: last, ..e }, 4 => Edit { op: .Delete, start: first, end: last, text: "", ..e },
+        5 => Edit { op: .Before, start: s.at % (count + 1) + 1, ..e }, _ => Edit { op: .After, end: s.at % (count + 1), ..e } }
+}
+priv fn edits_of(src: [u8], steps: Vec<Step>) -> Vec<Edit> { [edit_of(src, s) for s in steps] }
+
+/// What `prepare` works out for one file, without a disk.
+priv fn plan_all(src: [u8], edits: Vec<Edit>) -> Vec<u8> fails { Refusal } {
+    let lines = Lines.of(src)
+    let spans: Vec<Span> = []
+    for i in 0..edits.len() {
+        check_edit(edits[i])?
+        let definitions = Map.new<str, str>()
+        for s in move plan_edit(src, "a.txt", lines, edits[i], mut definitions)? { s.edit = i; spans.push(move s) }
+    }
+    settle(mut spans, lines)?
+    rebuild(src, spans)
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Equal }
+priv fn is_utf8(b: [u8]) -> bool { try { std.bytes.validate_utf8(b)?; true } catch { std.Malformed { .. } => false } }
+priv fn bad(reason: str) -> bsafe.prop.PropOutcome { .Fail { reason: reason.clone() } }
+
+// ---- Pure laws
+
+/// The line edits of a batch, worked out line by line from lists, without offsets. Only for LF.
+priv fn line_model(src: str, edits: Vec<Edit>) -> str {
+    let lines = Lines.of(src)
+    let count = lines.count()
+    let open = src != "" && !src.ends_with("\n")
+    let out: str = ""
+    let n: u64 = 0
+    loop {
+        for e in edits {
+            let above = match e.op { .Before => e.start - 1, .After => e.end, _ => continue }
+            if above == n { put(mut out, e.text, !(open && n == count)) }
+        }
+        n += 1
+        if n > count { return out }
+        let hit = for i in 0..edits.len() { if edits[i].op is .Lines | .Delete && edits[i].start == n { break Option.Some(i) } } else { .None }
+        let .Some(i) = hit else { put(mut out, src[lines.begin(n)..lines.end(n)], false); continue }
+        n = edits[i].end
+        if edits[i].op is .Lines { put(mut out, edits[i].text, !(open && n == count)) }
+    }
+}
+/// Adds `text` as lines of its own. With `close` the last one gets a line end.
+priv fn put(mut out: str, text: str, close: bool) {
+    if out != "" && !out.ends_with("\n") { out.push("\n") }
+    out.push(text)
+    if close && !text.ends_with("\n") { out.push("\n") }
+}
+
+priv fn follows_model(doc: str, steps: Vec<Step>) -> bsafe.prop.PropOutcome {
+    let src = doc.replace("\r", "")
+    let edits = edits_of(src, [Step { kind: 3 + s.kind % 4, text: s.text.replace("\r", ""), ..s.clone() } for s in steps])
+    let got = try { plan_all(src, edits)? } catch { Refusal { .. } => return .Pass }
+    bsafe.prop.equal(std.text.from_utf8_lossy(got), line_model(src, edits))
+}
+
+/// A file with CRLF gets the same edit as the same file with LF, also when the edit is written with LF.
+priv fn same_for_crlf(doc: str, steps: Vec<Step>) -> bsafe.prop.PropOutcome {
+    let src = doc.replace("\r", "")
+    // Without any line end there is none to follow.
+    if !src.contains("\n") { return .Pass }
+    let edits = edits_of(src, [Step { text: s.text.replace("\r", ""), ..s.clone() } for s in steps])
+    bsafe.prop.equal(plan_text(to_crlf(src), edits), std.text.from_utf8_lossy(to_crlf(plan_text(src, edits))))
+}
+priv fn plan_text(src: [u8], edits: Vec<Edit>) -> str { try { std.text.from_utf8_lossy(plan_all(src, edits)?) } catch { r => "refused: ${r.code}" } }
+
+/// Any edit of any bytes is refused or keeps every byte outside its own place, and never cuts a character.
+priv fn keeps_the_rest(src: [u8], steps: Vec<Step>) -> bsafe.prop.PropOutcome {
+    for s in steps {
+        let e = edit_of(src, s)
+        let out = try { plan_all(src, [e.clone()])? } catch { Refusal { .. } => continue }
+        if is_utf8(src) && !is_utf8(out) { return bad("${std.text.show(e.op)} cut a character") }
+        if s.kind < 3 { continue }
+        let lines = Lines.of(src)
+        let (from, to) = match e.op { .Before => (lines.begin(e.start), lines.begin(e.start)), .After => (lines.begin(e.end + 1), lines.begin(e.end + 1)), _ => (lines.begin(e.start), lines.end(e.end)) }
+        let tail = src.len() - to
+        if out.len() < from + tail { return bad("${std.text.show(e.op)} lost bytes outside its lines") }
+        if !same(out.view_of()[0..from], src[0..from]) || !same(out.view_of()[out.len() - tail..out.len()], src[to..src.len()]) { return bad("${std.text.show(e.op)} changed bytes outside its lines") }
+    }
+    .Pass
+}
+
+// ---- Laws on the disk
+
+/// The file as a reader of the diff would make it. `.None` when a line of the diff is not the line of the file.
+priv fn replay(src: [u8], diff: str) -> Option<Vec<u8>> {
+    let lines = Lines.of(src)
+    let rows = Lines.of(diff)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    // Behind the two lines with the names.
+    let n: u64 = 2
+    while n < rows.count() {
+        // `@@ -1,2 +1,3 @@ hunk_id=1`. An empty side counts from 0.
+        let parts = std.text.from_utf8_lossy(line_of(diff, rows, n)).split(" ")
+        if parts.len() < 4 || parts[0] != "@@" { return .None }
+        let old = parts[1][1..].clone().split(",")
+        let first = std.num.parse_u64(old[0]) ?? return .None
+        let gone = std.num.parse_u64(old[1]) ?? return .None
+        let come = std.num.parse_u64(parts[2].split(",")[1]) ?? return .None
+        let begin = if gone == 0 { first } else { first - 1 }
+        while at < begin { out.push_bytes(line_of(src, lines, at)); at += 1 }
+        n += 1
+        while gone + come > 0 {
+            if n >= rows.count() { return .None }
+            let row = line_of(diff, rows, n)
+            n += 1
+            let end = row.len()
+            if n < rows.count() && line_of(diff, rows, n)[0] == '\\' { end -= 1; n += 1 }
+            if row[0] != '+' {
+                if at >= lines.count() || gone == 0 || !same(row[1..end], line_of(src, lines, at)) { return .None }
+                at += 1
+                gone -= 1
+            }
+            if row[0] != '-' { if come == 0 { return .None }; out.push_bytes(row[1..end]); come -= 1 }
+        }
+    }
+    while at < lines.count() { out.push_bytes(line_of(src, lines, at)); at += 1 }
+    .Some(out)
+}
+
+/// The answer without what only a dry run says.
+priv fn plain(o: Outcome) -> str {
+    let c = o.clone()
+    c.dry_run = false
+    for i in 0..c.results.len() { c.results[i].current_sha256 = "" }
+    std.json.encode(c)
+}
+
+/// A dry run writes nothing, and its plan, its hashes and its diff are what the same edits then do to the file.
+priv fn dry_is_live(a: Access, path: str, doc: str, steps: Vec<Step>) -> bsafe.prop.PropOutcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    if steps.is_empty() { return .Pass }
+    let edits = edits_of(doc, steps)
+    std.sys.Fs.write_atomic(path, doc)?
+    let (dry, no) = try { (Option.Some(apply(a, edits, true)?), "") } catch { r => (Option.None<Outcome>, r.errors[0].code.clone()) }
+    if !same(std.sys.Fs.read(path)?, doc) { return bad("the dry run wrote") }
+    let live = try { apply(a, edits, false)? } catch { r => {
+        if !same(std.sys.Fs.read(path)?, doc) { return bad("a refused edit wrote") }
+        return bsafe.prop.equal(r.errors[0].code, no)
+    } }
+    let now = std.sys.Fs.read(path)?
+    let .Some(said) = dry else { return bad("only the dry run refused: $no") }
+    if plain(said) != plain(live) { return bsafe.prop.equal(plain(said), plain(live)) }
+    if said.results[0].sha256_before != digest(doc) || said.results[0].sha256_after != digest(now) { return bad("the dry run gave another hash") }
+    if replay(doc, said.diff) is .Some(made) { return bsafe.prop.equal(std.text.from_utf8_lossy(made), std.text.from_utf8_lossy(now)) }
+    bad("the diff does not fit the file: ${said.diff}")
+}
+
+/// Undo with the receipt of a batch gives back every byte, whatever bytes they are, and a second undo is refused.
+priv fn undo_restores(a: Access, path: str, doc: [u8], steps: Vec<Step>) -> bsafe.prop.PropOutcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    if steps.is_empty() { return .Pass }
+    std.sys.Fs.write_atomic(path, doc)?
+    let out = try { apply(a, edits_of(doc, steps), false)? } catch { Rejected { .. } => return .Pass }
+    let changed = !same(std.sys.Fs.read(path)?, doc)
+    let receipt = std.json.encode(out)
+    try { let _ = reverse_receipt(a, receipt, Options {})? } catch { r => return bad("undo refused: ${r.errors[0].message}") }
+    let back = std.sys.Fs.read(path)?
+    if !same(back, doc) { return bad("undo left ${std.enc.hex_str(back)}") }
+    let again = try { let _ = reverse_receipt(a, receipt, Options {})?; "" } catch { r => r.errors[0].code.clone() }
+    bsafe.prop.equal(again, if changed { "sha256_mismatch" } else { "" })
+}
+
+/// The edit as an entry of `batch`.
+priv fn entry_of(e: Edit) -> str {
+    let text = std.json.encode(e.text)
+    let op = match e.op {
+        .Lines => "\"op\":\"lines\",\"start\":${e.start},\"end\":${e.end},\"new\":$text",
+        .Delete => "\"op\":\"delete\",\"start\":${e.start},\"end\":${e.end}",
+        .Before => "\"op\":\"insert\",\"start\":${e.start},\"new\":$text",
+        .After => "\"op\":\"insert\",\"end\":${e.end},\"new\":$text",
+        _ => "\"op\":\"replace\",\"old\":${std.json.encode(e.old)},\"new\":$text,\"all\":${e.all}${if e.line > 0 { ",\"line\":${e.line}" } else { "" }}",
+    }
+    "{\"file\":\"a.txt\",$op}"
+}
+
+/// A batch with one bad edit writes nothing. With `partial` the file holds exactly the edits that the answer calls good.
+priv fn refused_is_untouched(a: Access, path: str, doc: [u8], steps: Vec<Step>) -> bsafe.prop.PropOutcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    // No batch is empty, and the shrinker tries that first.
+    if steps.is_empty() { return .Pass }
+    let edits = edits_of(doc, steps)
+    let items = try { parse_batch_items("[${std.text.join([entry_of(e) for e in edits], ",")}]")? } catch { r => return bad("no batch: ${r.errors[0].message}") }
+    std.sys.Fs.write_atomic(path, doc)?
+    let wrote = try { let _ = execute_batch(a, items, Options {})?; true } catch { Rejected { .. } => false }
+    let all = try { plan_all(doc, edits)? } catch { Refusal { .. } => doc.to_vec() }
+    if !same(std.sys.Fs.read(path)?, all) { return bad("the batch left ${std.enc.hex_str(std.sys.Fs.read(path)?)}, accepted: $wrote") }
+    if wrote { return .Pass }
+    let out = try { execute_batch(a, items, Options { partial: true })? } catch { Rejected { .. } => return bsafe.prop.holds(same(std.sys.Fs.read(path)?, doc), "a refused partial batch wrote") }
+    let good = out.ok_indices ?? []
+    let want = try { plan_all(doc, [edits[i].clone() for i in good])? } catch { r => return bad("the good edits do not fit: ${r.message}") }
+    let now = std.sys.Fs.read(path)?
+    if !same(now, want) { return bad("the partial batch left ${std.enc.hex_str(now)}") }
+    if is_utf8(doc) && !is_utf8(now) { return bad("the partial batch cut a character") }
+    bsafe.prop.equal((out.retry_spec ?? []).len() + good.len(), edits.len())
+}
+
+/// Random bytes, or text, without NUL.
+priv fn any_bytes(mut r: bsafe.prop.Rng) -> Vec<u8> {
+    if r.bool() { return std.bytes.of_str(any_doc(mut r)) }
+    [b for b in r.bytes(60) if b != 0]
+}
+
+// ---- What the laws found, as exact cases
+
+test "an old text that begins with LF takes the whole CRLF" {
+    let e = Edit { file: "a.txt", op: .Replace, old: "\nb", text: "\nX" }
+    assert planned("a\r\nb\r\n", "a.txt", e) == "a\r\nX\r\n"
+    assert planned("a\r\nb\r\n", "a.txt", Edit { text: "", ..e.clone() }) == "a\r\n"
+    assert planned("\r\n", "a.txt", Edit { old: "\n", text: "", ..e.clone() }) == ""
+    assert planned("a\r\nb\nc\r\n", "a.txt", Edit { old: "\n", text: " ", all: true, ..e.clone() }) == "a b c "
+    assert planned("\r\n\r\n", "a.txt", Edit { old: "\n", text: "\n-\n", all: true, ..e.clone() }) == "\r\n-\r\n\r\n-\r\n"
+    // A CR that the old text names itself is a single byte.
+    assert planned("a\r\nb\r\n", "a.txt", Edit { old: "\nb\r", text: "-", ..e.clone() }) == "a\r-\n"
+    assert planned("a\r\nb", "a.txt", Edit { old: "\r", text: "", ..e }) == "a\nb"
+}
+
+test "edits behind an unterminated last line add no blank line" {
+    let after = Edit { file: "a.txt", op: .After, end: 2, text: "x\n" }
+    let last = Edit { file: "a.txt", op: .Lines, start: 2, end: 2, text: "z\n" }
+    assert plan_text("a\nb", [after.clone(), Edit { text: "y\n", ..after.clone() }]) == "a\nb\nx\ny\n"
+    assert plan_text("a\r\nb", [after.clone(), Edit { text: "y", ..after.clone() }]) == "a\r\nb\r\nx\r\ny"
+    assert plan_text("a\nb", [after.clone(), last.clone()]) == "a\nz\nx\n"
+    assert plan_text("a\nb", [after.clone(), Edit { text: "z", ..last.clone() }]) == "a\nz\nx\n"
+    assert plan_text("a\nb", [after.clone(), Edit { op: .Delete, text: "", ..last }]) == "a\nx\n"
+    assert plan_text("a", [Edit { end: 1, text: "", ..after }, Edit { file: "a.txt", op: .Delete, start: 1, end: 1 }]) == ""
+}
+
+test "law: the random values reach the rules" {
+    let (fits, overlaps, missing, crlf, open, wide) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    for run in 0u64..300 {
+        let r = bsafe.prop.Rng.for_run(45, run)
+        let doc = any_doc(mut r)
+        let got = plan_text(doc, edits_of(doc, any_steps(mut r)))
+        if !got.starts_with("refused: ") { fits += 1 }
+        if got == "refused: overlap" { overlaps += 1 }
+        if plan_text(doc, edits_of(doc, wild_steps(mut r))) == "refused: no_such_line" { missing += 1 }
+        if doc.contains("\r\n") { crlf += 1 }
+        if doc != "" && !doc.ends_with("\n") { open += 1 }
+        if doc.contains("\u{1F512}") { wide += 1 }
+    }
+    for n in [fits, overlaps, missing, crlf, open, wide] { assert n >= 15 }
+    assert fits >= 100
+}
+
+test "law: a dry run says what the live run does" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-prop")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a.txt")?
+        let a = Access.open([tmp.path().clone()], true)?
+        bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("dry is live", 45, DISK_RUNS, any_doc, any_steps, bsafe.prop.shrink_str, smaller_steps,
+            { doc, steps => try { dry_is_live(a, path, doc, steps)? } catch { e => bad("the disk failed: ${e.kind.message()}") } }))
+    }
+}
+
+test "law: undo gives back every byte" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-prop")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a.txt")?
+        let a = Access.open([tmp.path().clone()], true)?
+        bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("undo", 46, DISK_RUNS, any_bytes, any_steps, bsafe.prop.shrink_bytes, smaller_steps,
+            { doc, steps => try { undo_restores(a, path, doc, steps)? } catch { e => bad("the disk failed: ${e.kind.message()}") } }))
+    }
+}
+
+test "law: a refused edit leaves the file as it was" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bedit-prop")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a.txt")?
+        let a = Access.open([tmp.path().clone()], true)?
+        bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("refused", 47, DISK_RUNS, any_bytes, wild_steps, bsafe.prop.shrink_bytes, smaller_steps,
+            { doc, steps => try { refused_is_untouched(a, path, doc, steps)? } catch { e => bad("the disk failed: ${e.kind.message()}") } }))
+    }
+}
+
+test "law: line edits give what a list of lines gives" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("line model", 41, 600, any_doc, any_steps, bsafe.prop.shrink_str, smaller_steps, follows_model))
+}
+
+test "law: CRLF and LF files get the same edit" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("same for CRLF", 42, 600, any_doc, any_steps, bsafe.prop.shrink_str, smaller_steps, same_for_crlf))
+}
+
+test "law: an edit keeps every byte outside its place" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("text outside", 43, 300, any_doc, wild_steps, bsafe.prop.shrink_str, smaller_steps, { s, steps => keeps_the_rest(s, steps) }))
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("bytes outside", 44, 300, { mut r => r.bytes(60) }, wild_steps, bsafe.prop.shrink_bytes, smaller_steps, { b, steps => keeps_the_rest(b, steps) }))
+}

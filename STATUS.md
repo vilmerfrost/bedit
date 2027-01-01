@@ -10,11 +10,13 @@
   `batch` now reports `ok_indices` and `failed_indices` on atomic failures and supports opt-in `--partial` / `--continue-on-error`
   (MCP `partial: true`) with per-edit status (`rolled_back` on clean commit rollback, `not_restored` on incomplete restoration)
   and a failed-only `retry_spec` payload.
+  Property laws with `bsafe.prop` then found two wrong edits, now fixed: an old text that begins with LF left a lone CR behind in
+  a CRLF file, and a batch with several edits behind an unterminated last line added blank lines.
 - **1.2.0** added receipts and `undo`, declaration edits, exact match counts, syntax checks and per-call MCP roots.
 
 ## Gate
 
-The same commands on macOS arm64 and Linux x86_64: 150 unit tests, 59 torture checks, no findings from `blood lint`, `bsynth` or
+The same commands on macOS arm64 and Linux x86_64: 160 unit tests, 59 torture checks, no findings from `blood lint`, `bsynth` or
 `blint`. [AGENTS.md](AGENTS.md) lists them.
 
 ## Known limits

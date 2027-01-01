@@ -54,6 +54,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 | `src/commit.blood` | Parent creation, temporary files, folder locks, publication, exchange and rollback. The only production code that writes edits |
 | `src/refusal.blood`, `src/report.blood` | Errors, exit status, text and JSON answers |
 | `src/syntax.blood` | Language selection and opt-in structural checks |
+| `src/prop_laws_tests.blood` | Laws of planning, dry run, undo and refusal, held against random values from `bsafe.prop` |
 | `src/torture.blood`, `src/torture_v120.blood`, `src/torture_v130.blood` | The torture suite. Checks 52 to 59 cover 1.3.0 and partial batch retry |
 
 ## Rules for changes
@@ -73,6 +74,9 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 - Telemetry labels are constants (`telemetry_command`, `tool_label`), never a word from outside.
 - **A new command is a row in `request.blood`**, never a list of flags of its own. A test compares flags, fields and schemas, and check 57 compares the bytes that CLI and MCP write.
 - **Plans never write.** `rename-symbol`, `propagate-param` and `move-block` give byte ranges bound to the full hash of each file (`Op.Spans`) to `execute`.
+- **A separator counts once.** `Span.lead` marks the line end that an insert gives to an unterminated last line. `settle` drops it when the edits in front already end or remove that line.
+- **A match never splits a CRLF.** `hit_start` takes the CR too when the old text begins with LF. Only an old text that names the CR itself may part them.
+- `prop_laws_tests.blood` uses fixed seeds and prints the smallest value that breaks a law. Fix the cause and keep that value as an exact case in the same file. Raise `DISK_RUNS` and the other runs for a while after a change of `plan.blood`, `diff.blood` or `commit.blood`.
 - **An index is only a shortcut.** Search every file, and use a fact only when the hash of the file agrees.
 - `spell` needs a token that is there. Guard it with `is_name`, and guard `k - 1` with `k > 0`: a file can end or begin anywhere. Check 58 holds such sources.
 - A parameter is judged only inside its own function (`Target.from` and `to`). `export` before an object does not make it a list of names (`is_specifiers`).
@@ -90,7 +94,7 @@ Use Blood `0.0.28`. Before you write Blood code, run `blood guide`, `blood guide
 ## Before you commit
 
 ```sh
-blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 150/150
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test   # 0 findings, 160/160
 blood build --release -o ./bedit && ./bedit torture-check --all    # 59/59, Git needed for the worktree fixture
 bsynth scan --repo . --json                                        # 0 hazards
 blint check --repo . --pack blood                                  # 0 findings
